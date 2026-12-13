@@ -14,6 +14,22 @@ add the correction and say what it overturns.
 ---
 
 
+## 2026-12-13 — README launch video and benchmark context
+
+- Replaced the 20-second screen recording at `docs/assets/mdclaw-demo.{gif,mp4}`
+  with a 25-second Brag / Hyperframes introduction. The opening illustration
+  rotates PDB 5AWL chain A. The solvated system and Molstar playback are crops
+  from the previous Codex recording. The video uses the first sentence of the
+  prompt documented on November 14. The README keeps the full request.
+- Used the corrected November 10 MDDataBench test-v7 tools + skills result.
+  Across 31 systems and four models, 119 of 124 pairs passed all three runs.
+  The 31 systems include the November 3 membrane supplement. This is a
+  workflow benchmark. Neither the benchmark nor the simulation was rerun.
+- Hyperframes checked 32 text samples for contrast and reported zero errors
+  and warnings. Verified the rendered scenes and decoded both files in full.
+  The H.264/AAC MP4 has 750 frames at 1920 × 1080. The silent GIF has 250
+  frames at 800 × 450 and opens on the settled title for static viewers.
+
 ## 2026-11-18 — Documentation translated to English; cluster account IDs replaced with placeholders
 
 - Every Japanese passage in tracked files was translated to English: this memo, the plans and notes under `docs/developer/` and `docs/research/`, the example user phrases in `skills/common/` and `skills/md-prepare/`, the slide builder's strings, and one test docstring. Entries keep their dates, numbers, paths and order. Person names are romanized.

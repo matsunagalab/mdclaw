@@ -26,11 +26,16 @@
 
 <p align="center">
   <a href="docs/assets/mdclaw-demo.mp4">
-    <img src="docs/assets/mdclaw-demo.gif" alt="Demo: Codex prepares and simulates chignolin, displays the trajectory and plots the analysis" width="880">
+    <img src="docs/assets/mdclaw-demo.gif" alt="Ask your coding agent to simulate chignolin in water. MDClaw handles setup, checks each stage and runs molecular dynamics on a laptop or supercomputer." width="800">
   </a>
 </p>
 
-<p align="center"><sub>A real Codex session, from a request to simulation, molecular playback and analysis.<br>The 20-second video is edited and accelerated. <a href="docs/assets/mdclaw-demo.mp4">Watch the full-resolution MP4</a> · <a href="#try-the-chignolin-demo">Try the demo</a></sub></p>
+<p align="center">
+  <strong><a href="#try-the-chignolin-demo">Try the demo</a></strong> &nbsp;·&nbsp;
+  <a href="docs/assets/mdclaw-demo.mp4">Watch with sound (25s)</a> &nbsp;·&nbsp;
+  <a href="#test-status">See the benchmark</a><br>
+  <sub>Animation with accelerated footage from a real Codex session.</sub>
+</p>
 
 MDClaw gives agents such as Claude Code and Codex two things: **skills**, which
 tell the agent what to do and why, and **command-line tools**, which do the work.
@@ -274,8 +279,9 @@ from an OPM homolog, with MEMEMBED, or pass `--preoriented`.
 
 ## Try the chignolin demo
 
-After installing the runtime and skills above, start Codex or Claude Code in an
-empty working directory and give it the prompt from the video:
+After installing the runtime and skills above, start your coding agent in an
+empty working directory. The video shows the first sentence of the original
+request. Use the full prompt for playback and analysis:
 
 ```text
 Run a short MD simulation of chignolin in water. Show the prepared system, play the trajectory in Molstar, and plot backbone RMSD and Cα RMSF.
@@ -392,6 +398,13 @@ should review that code as you would any other.
 
 ## Test status
 
+In **MDDataBench** (test-v7), **119 of 124 system–model pairs passed all three
+runs** with MDClaw's tools and skills. We tested four AI models on 31 molecular
+systems, including one supplementary membrane system. This measures repeatable
+completion under the benchmark's checks. Scientific conclusions still need
+their own validation. See the [evaluation notes](docs/memo.md) for the
+November 10, 2026 correction after a GPU fault.
+
 | Configuration | Automated | On real GPUs |
 |---|---|---|
 | Linux x86-64, CUDA 11.8 (image and `cuda118`) | CPU tests in CI | Acceptance runs on RTX A6000, TITAN X Pascal, GTX 1080 Ti and RTX 2080 Ti before a shared SIF is replaced |
@@ -476,6 +489,7 @@ reference data retain their respective licenses.
 |---|---|
 | Mol* viewer build | MIT. [License](mdclaw/visualization/molstar/vendor/LICENSE), [version and provenance](mdclaw/visualization/molstar/vendor/README.md). Notices embedded in the bundle are retained. |
 | MDDB workflow schema and constants | Apache-2.0. [License](mdclaw/evidence/mddb_schema_data/LICENSE), [upstream source and provenance](mdclaw/evidence/mddb_schema_data/README.md). |
+| README video soundtrack | “Happy Beats / Business Moves Vol. 10” by [Sascha Ende](https://ende.app/en), [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). Excerpt trimmed, faded and mixed with CC0 sound effects by [Kenney](https://kenney.nl/). |
 
 ### Scientific packages
 
