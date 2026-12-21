@@ -728,6 +728,55 @@ signature, update the relevant section here and the matching skill examples.
 
 ## `analyze/`
 
+- `analyze_mmpbsa(...)`: AmberTools-backed single-trajectory MM/GBSA or
+  MM/PBSA for one noncovalently bound ligand selection. In node mode it must
+  be parented directly on one completed `prod` node and resolves either that
+  segment or the complete production restart lineage according to
+  `analysis_data_scope`. Explicit input paths cannot override the resolved
+  topology or scoped trajectory lineage in node mode. It converts the canonical
+  OpenMM XML topology triple to Amber topologies with ParmEd, resolves the
+  partner selection on the
+  canonical topology and maps its atoms through solvent stripping, verifies
+  whole-residue ligand selection and receptor/ligand atom accounting, runs
+  `ante-MMPBSA.py` and `MMPBSA.py`, and
+  records raw output, per-frame terms, summary JSON, convergence plot,
+  converted topologies, and logs. Supported GB models are HCT, OBC1, OBC2,
+  GBn, and GBn2; each GB model is hard-paired to its validated radii set and a
+  mismatch is rejected. PB is selected with `solvation_method="pb"`. The tool
+  rejects recognized explicit water/ions left after stripping and verifies
+  that receptor/ligand atom parameters and charges are exact partitions of the
+  complex topology. It also writes receptor/ligand PDBs for visual review,
+  records AmberTools/MMPBSA.py runtime versions and a publication checklist,
+  resolves the physical snapshot interval from production metadata when
+  available, and reports autocorrelation-adjusted sampling diagnostics without
+  promoting them to inferential uncertainty. One-frame requests retain
+  MMPBSA.py intermediates for protocol checks. The current wrapper executes
+  serial `MMPBSA.py`; classic GB uses the Sander backend and verifies the
+  requested `intdiel`/`extdiel` in the generated mdin before evaluation. The
+  verified GB mdin is retained as provenance. This avoids silently ignoring
+  an internal-dielectric sensitivity request in the legacy NAB GB backend. PB
+  grid scale is fixed and recorded as `scale=2.0`.
+  Entropy and per-residue decomposition are not included. Schema-v2 summaries
+  label the result as an entropy-free endpoint score and expose frame-derived uncertainty
+  only as `naive_frame_sem`; inferential replicate SEM is intentionally null.
+  For constrained OpenMM systems, topology bonds absent from
+  `HarmonicBondForce` are restored only when an exact matching `System`
+  constraint exists, using its distance and a zero force constant under the
+  single-trajectory bonded-term-cancellation assumption. PDB-lost covalent
+  X-H bonds are recovered before radii assignment only from an unambiguous
+  same-residue X-H constraint plus a zero nonbonded exception; unresolved
+  unbonded hydrogens stop conversion. Water H-H constraints are not bonds.
+  The solvated topology retains its periodic box for trajectory processing;
+  stripped endpoint topologies are explicitly nonperiodic for GB/PB energy evaluation.
+- `aggregate_mmpbsa_replicates(...)`: study-level aggregation across completed
+  per-run `analyze_mmpbsa` nodes. It auto-discovers one node per registered job
+  or accepts explicit `job_id:node_id` references, rejects missing trajectory
+  provenance, overlapping trajectory sets and protocol/topology mismatches,
+  and uses independent-run means to report a between-replicate sample SD,
+  SEM, and Student-t 95% confidence
+  interval. Writes JSON, CSV, and a replicate plot under
+  `evidence/mmpbsa/`; it does not create cross-job DAG parents.
+
 - `concat_trajectory(...)`: walks the selected production continuation chain
   oldest first, applies atom selection and stride, and writes combined DCD,
   reference PDB, selection JSON, and (when available) combined energy CSV.

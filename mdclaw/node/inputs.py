@@ -971,12 +971,14 @@ def resolve_node_inputs(
 
         n_parents = len(parents)
         # Every analyze branch needs the same topology for atom-selection
-        # DSL evaluation — within one job_dir all prods share the topo.
-        # The modern XML triple's ``topology_pdb`` is mdtraj-compatible
-        # and is the only topology source the resolver returns.
-        topology = find_ancestor_artifact(
-            job_dir, node_id, "topo", "topology_pdb"
-        )
+        # DSL evaluation. Resolve the complete XML triple atomically so
+        # energy-based analyses (for example MM/PBSA) can consume the exact
+        # OpenMM System that generated the trajectory instead of rebuilding a
+        # force field from PDB residue names. ``topology_file`` remains the
+        # compatibility alias used by the mdtraj-based metrics.
+        topology_inputs = _resolve_topology_files(job_dir, node_id)
+        result.update(topology_inputs)
+        topology = topology_inputs.get("topology_pdb_file")
         if topology:
             result["topology_file"] = topology
         frame_times_ns = find_ancestor_artifact(
