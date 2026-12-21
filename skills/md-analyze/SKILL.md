@@ -1,6 +1,6 @@
 ---
 name: md-analyze
-description: "Molecular dynamics trajectory analysis using MDClaw CLI tools. Routes concat, metric, and troubleshooting workflows through focused guidance pages."
+description: "Molecular dynamics trajectory analysis using MDClaw CLI tools, including single-trajectory MM/PBSA and MM/GBSA. Inspect the job and explain each new analysis node before execution."
 ---
 
 # MD Analyze
@@ -32,11 +32,18 @@ Follow the canonical loop in `skills/common/run-loop.md`, specialized here as:
 1. `inspect_job` to confirm the job state and find the production/analysis
    node(s) that answer the question.
 2. Confirm the Step 0 fields below.
-3. Combine the production lineage into one analysis trajectory:
-   `skills/md-analyze/concat.md`.
-4. Create an `analyze` node per metric and run the tool with `--job-dir` /
-   `--node-id`: `skills/md-analyze/metrics.md`.
-5. Report results with node lineage, selection, and stride.
+3. Choose the analysis route:
+   - For ordinary trajectory metrics, follow `skills/md-analyze/concat.md`,
+     then select tools from `skills/md-analyze/metrics.md`.
+   - For MM/PBSA or MM/GBSA, follow `skills/md-analyze/mmpbsa.md` and parent
+     the analysis directly on the selected `prod`; do not insert concat.
+   - For a specialized method listed under **Read by task**, follow its leaf
+     page before creating nodes.
+4. Create one `analyze` node per calculation, then `explain_node`. Run the
+   selected tool with `--job-dir` / `--node-id` only when `ready_to_run=true`
+   and there are no blocking codes or missing inputs.
+5. Report results with node lineage, selections, sampling interval, and the
+   uncertainty appropriate to that analysis.
 
 ## Study Completion
 
@@ -61,6 +68,12 @@ a scientific-answer request:
 
 Read by task:
 
+- Single-trajectory MM/PBSA or MM/GBSA for one noncovalent binding partner:
+  `skills/md-analyze/mmpbsa.md`
+- Aggregation of independent MM/PB(GB)SA runs:
+  `skills/md-analyze/mmpbsa-replicates.md`
+- Interpretation and reporting of MM/PB(GB)SA results:
+  `skills/md-analyze/mmpbsa-reporting.md`
 - Calculation-history review, manuscript Methods/BibTeX or MDDB files:
   `skills/md-report/SKILL.md`.
 - Collective variables and bias energy from custom-force production runs:

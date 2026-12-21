@@ -19,6 +19,12 @@ from mdclaw.analyze.metrics import (
 from mdclaw.analyze.equilibration import (
     detect_equilibration,
 )
+from mdclaw.analyze.mmpbsa import (
+    analyze_mmpbsa,
+)
+from mdclaw.analyze.mmpbsa_replicates import (
+    aggregate_mmpbsa_replicates,
+)
 from mdclaw.analyze.registry import (
     register_analysis_result,
 )
@@ -39,6 +45,8 @@ TOOLS = {
         analyze_q_value,
         analyze_rmsf,
         analyze_contact_frequency,
+        analyze_mmpbsa,
+        aggregate_mmpbsa_replicates,
         detect_equilibration,
         register_analysis_result,
         analyze_tempering,

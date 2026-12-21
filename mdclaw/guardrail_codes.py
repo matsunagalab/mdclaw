@@ -529,6 +529,27 @@ GUARDRAIL_CODES: dict[str, str] = {
     "analyze_conditions_invalid": "Provide valid analyze conditions.",
     "comparison_requires_two_analyze": "Comparison needs exactly two analyze nodes.",
 
+    # --- MM/PBSA / MM/GBSA ---
+    "mmpbsa_backend_unavailable": "Run in an AmberTools runtime that provides MMPBSA.py and ante-MMPBSA.py.",
+    "mmpbsa_method_unsupported": "Use solvation_method gb or pb.",
+    "mmpbsa_radii_model_mismatch": "Use the required radii set for the selected GB model; do not override the validated pairing.",
+    "mmpbsa_scope_unsupported": "Use analysis_data_scope segment or production_chain with one prod parent.",
+    "mmpbsa_input_missing": "Resolve the XML topology triple and production trajectory from the DAG.",
+    "mmpbsa_topology_conversion_failed": "Inspect the OpenMM System and use an Amber-compatible force topology.",
+    "mmpbsa_topology_partition_mismatch": "Regenerate receptor and ligand topologies from the same complex with ante-MMPBSA.py.",
+    "mmpbsa_explicit_solvent_remaining": "Remove all explicit water and ions before GB/PB endpoint energy evaluation.",
+    "mmpbsa_ligand_selection_empty": "Use a ligand selection that matches at least one complete residue.",
+    "mmpbsa_ligand_selection_partial_residue": "Select complete ligand residues, not a subset of their atoms.",
+    "mmpbsa_covalent_ligand_unsupported": "Use a noncovalent ligand or a method designed for covalent binding.",
+    "mmpbsa_trajectory_topology_mismatch": "Use trajectories whose atom count and order match the topology ancestor.",
+    "mmpbsa_execution_failed": "Inspect the recorded AmberTools log and correct the input before branching a retry.",
+    "mmpbsa_output_parse_failed": "Inspect FINAL_RESULTS_MMPBSA.dat and per-frame CSV before retrying.",
+    "mmpbsa_replicates_insufficient": "Complete at least two independent MM/PBSA analyze nodes before aggregation.",
+    "mmpbsa_replicate_reference_invalid": "Pass registered job_id:analyze_node_id replicate references.",
+    "mmpbsa_replicate_summary_invalid": "Inspect the referenced MM/PBSA summary artifact and regenerate it if needed.",
+    "mmpbsa_replicate_duplicate": "Use distinct analyze nodes backed by distinct trajectory sets.",
+    "mmpbsa_replicate_method_mismatch": "Aggregate only replicas with matching MM/PBSA protocols and topology signatures.",
+
     # --- study logging ---
     "invalid_study_record_type": "Use record_study_log --record-type one of: decision, question, token_usage.",
     "study_dir_required": "Provide a non-empty study directory path.",
