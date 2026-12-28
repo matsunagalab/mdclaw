@@ -14,6 +14,36 @@ add the correction and say what it overturns.
 ---
 
 
+## 2026-12-28 — ZAFF zinc model added (`--metal-model zaff`)
+
+On 2CBA (carbonic anhydrase II, His3 + water) the plain zinc ion became six-coordinate within 3 ns: Glu106
+bound at 1.79 A and one more water entered. pdb2pqr also protonated the zinc-binding nitrogen of His119 and
+flipped bound histidine rings here and in seven other structures. Preparation now corrects both, and ZAFF
+(Peters et al. 2010) is available for its ten published zinc sites.
+
+All ten sites match tleap (bond, angle, torsion within 0.01 kcal/mol). Whole MDClaw workflow, ff14SB +
+TIP3P, 2 fs, 0.1-3 ns analysed; angle change is MD mean against the crystal, mean / largest:
+
+| Site | Structure | Runs | Zn-ligand mean (A) | Angle change (deg) |
+|---|---|---|---|---|
+| 1 | 1A5T, residues 1-258 | 1 | Cys 2.40-2.43 | 7 / 12 |
+| 2 | 1A73 without DNA | 1 | Cys 2.33-2.37, His 2.15-2.23 | 5 / 10 |
+| 3 | 2GIV, residues 4-201 | 1 | Cys 2.33-2.39, His 2.04 | 7 / 11 |
+| 4 | 1A1F without DNA | 1 | Cys 2.28-2.29, His 2.06-2.10 | 4 / 12 |
+| 5 | 1CK7, residues 31-449 | 1 | Cys 2.23, His 1.99-2.00 | 10 / 39, with its site 9 |
+| 6 | 2CBA | 3 | His 1.95-1.99, water 1.92-1.94 | 7 / 12 |
+| 7 | 2CBA, hydroxide | 1 | His 1.98-2.04, OH 1.85 | 7 / 12 |
+| 8 | 1U0A dimer | 1 | His 2.19-2.20, Asp 2.04-2.05 | **25 / 40** |
+| 9 | 2USN | 1 | His 2.03-2.08, Asp 1.98 | 10 / 16 |
+
+- Bonded ligands cannot leave, so angles and intruding ligands are the test. In 2CBA Glu106 stayed at
+  3.69-3.75 A and no water entered. Single 3 ns runs are a basic check.
+- Site 8: Asp-Zn-Asp opens from 119 to 159 degrees because the published value is 155.5. The build warns.
+- Site 10 was not simulated: 1PB0 lacks a loop next to a ligand, which needs MODELLER.
+- 4 fs with HMR matched 2 fs in 3 x 3 ns of 2CBA. One site only, so the tool refuses it.
+
+Decided: the default stays the plain ion; ZAFF is opt-in and does not cover other metals.
+
 ## 2026-12-13 — README launch video and benchmark context
 
 - Replaced the 20-second screen recording at `docs/assets/mdclaw-demo.{gif,mp4}`
