@@ -1,7 +1,7 @@
 ---
 title: MDClaw Working Memo
 category: development
-updated: 2026-12-28
+updated: 2026-12-29
 ---
 
 # Working Memo
@@ -13,6 +13,25 @@ add the correction and say what it overturns.
 
 ---
 
+
+## 2026-12-29 — Shared RIKYU SIF replaced with v0.6.16; 12-6-4 passes on CUDA
+
+- `/data1/$PROJECT/mdclaw.sif` -> `sif/mdclaw-0.6.16-d1c620d7-arm64-cuda13.sif`
+  (from `:0.6.16-rikyu`, sha256 `1a9827b5...310b`, revision `d1c620d7`).
+  Rollback: `mdclaw.pre-0.6.16.sif` -> the 0.6.15 `55c878b` image.
+- Acceptance (Slurm 715389, c152, GB200, driver 580.196.07), run by an agent on
+  RIKYU, all with the package inside the SIF: `test-container.sh` 28 passed / 0
+  failed, `test-rikyu-gpu.sh` PASS, `tests/test_ion_1264.py` 31 passed.
+- This closes the open GPU gate of the v0.6.16 entry. 8FNS (lanmodulin, 4 Nd3+,
+  56,832 atoms), short NPT: C4 forces CUDA vs CPU agree to 1.0e-6 (relative);
+  every Nd keeps 9-10 oxygens within 3.2 A (site means 2.36-2.45 A); 831 ns/day
+  with 12-6-4 against 900 with 12-6 (0.92x; 0.94-0.95x on an Apple laptop).
+- `apptainer pull` hung twice with its cache and temporary directory on Lustre:
+  0 CPU, all threads in `futex_do_wait`, last line an xattr `ENOTSUP` warning.
+  With the temporary directory on the login node's local XFS `/tmp` and the same
+  cache it finished in about 5 minutes. Which stage hung was not established.
+- The pi skills are at v0.6.16 too. A running chain of 8 extension jobs pins the
+  0.6.15 file by its real path and is unaffected.
 
 ## 2026-12-28 — Release v0.6.16 (12-6-4 ion model in the published images)
 
@@ -117,10 +136,10 @@ add the correction and say what it overturns.
 
 ## 2026-11-15 — Switched the shared RIKYU SIF to main 55c878b (with the position-based FEP mapping)
 
-- Request: "Rebuild the shared SIF." `/data1/rkp00079/mdclaw.sif` → `sif/mdclaw-0.6.15-55c878b3d368-arm64-cuda13.sif` (2026-11-15 17:08 JST, 7,425,392,640 bytes, sha256 `164ac0a5…19a5`).
+- Request: "Rebuild the shared SIF." `/data1/$PROJECT/mdclaw.sif` → `sif/mdclaw-0.6.15-55c878b3d368-arm64-cuda13.sif` (2026-11-15 17:08 JST, 7,425,392,640 bytes, sha256 `164ac0a5…19a5`).
 - Build: the same overwrite build as on 2026-11-01. The 0.6.15 image (6524d3e) was unpacked into a sandbox and the mdclaw package was reinstalled from a `git archive` of 55c878b. The only differences from 6524d3e are three files under `mdclaw/fep/` and `guardrail_codes.py`; `pixi.lock`, `recipes/`, `container/` and `pyproject.toml` are unchanged. The version stays 0.6.15.
 - Acceptance: the 255 package files in the image match 55c878b. `test-container.sh` 27 passed. GPU job 349312 (c286): `test-rikyu-gpu.sh` PASS, OpenMM 8.6.1 CUDA, MODELLER, POPC patch, and the 14 NcPNG1 hybrids rebuilt with the package inside the image, 14/14.
-- Rollback: `mdclaw.pre-sitepair-20261115.sif` → the 6524d3e image. "Current SIF" in `/data1/rkp00079/RIKYU.md` was updated. Procedure and records are in `/data1/rkp00079/rku00161/mdclaw-validation/sif-55c878b-20261115/`.
+- Rollback: `mdclaw.pre-sitepair-20261115.sif` → the 6524d3e image. "Current SIF" in `/data1/$PROJECT/RIKYU.md` was updated. Procedure and records are in `/data1/$PROJECT/$USER/mdclaw-validation/sif-55c878b-20261115/`.
 - No dispatcher was running at the switch. My own 12 `t1r92_*` jobs (started 17:01 through the old alias) were running; each runs `apptainer exec` once at start, so they continue on the old image they have open.
 - The pi skill checkout was updated the same day with `pi update git:github.com/matsunagalab/mdclaw@main`, cc39557 → 55c878b (no dispatcher; 14 skills, no difference from `~/mdclaw/skills`). Image and skills are both at 55c878b.
 - Not done: replacing `sif_sha256` in the campaign templates.

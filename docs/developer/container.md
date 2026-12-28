@@ -187,6 +187,9 @@ membership (the script falls back to rootless podman), and `/tmp` is often too
 small — the image is ~15 GB and the SIF conversion unpacks it again, so point
 `TMPDIR`, `APPTAINER_TMPDIR` and `APPTAINER_CACHEDIR` at a filesystem with ~60 GB
 free. The script warns when the scratch filesystem looks too small.
+Use a local disk for `TMPDIR` and `APPTAINER_TMPDIR`, not Lustre: on RIKYU
+`apptainer pull` hung twice with them on Lustre and finished in about 5 minutes
+with them on the login node's `/tmp` (2026-12-29). The cache can stay on Lustre.
 
 The environment takes conda-forge's CUDA 13 OpenMM 8.6.1 and PyTorch 2.10.0
 (`cuda130`) on linux-aarch64, so only `openmm-torch` has a dedicated recipe
