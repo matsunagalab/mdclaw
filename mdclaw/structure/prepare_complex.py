@@ -415,8 +415,10 @@ def _parse_pdb_glycan_link_records(structure_path: Path) -> list[dict]:
 
     protein_resnames = AMINO_ACIDS | AMBER_PROTEIN_RESIDUES
     for line in lines:
-        if not line.startswith("LINK"):
+        # The record name fills columns 1-6; mmCIF prose can start with "LINKAGE".
+        if line[:6].rstrip() != "LINK":
             continue
+        line = line.ljust(80)
         atom1 = line[12:16].strip()
         res1 = line[17:20].strip()
         chain1 = line[21].strip() or "A"

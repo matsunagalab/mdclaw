@@ -1123,3 +1123,12 @@ def test_glycan_linkage_mapping_failure_stops_before_cpptraj(monkeypatch, tmp_pa
     assert result["code"] == "glycan_linkage_mapping_failed"
     assert result["link_injection"]["missing_link_count"] == 1
     assert "Could not resolve glycan LINK endpoint atoms" in result["errors"][0]
+
+
+def test_prose_starting_with_linkage_is_not_a_link_record(tmp_path):
+    """1CK7's title text wraps to a line starting "LINKAGE"; it crashed the parser."""
+    from mdclaw.structure.prepare_complex import _parse_pdb_glycan_link_records
+
+    path = tmp_path / "x.cif"
+    path.write_text("LINKAGE BETWEEN CATALYTIC CORE AND C-TERMINAL HEMOPEXIN\nLINK\n")
+    assert _parse_pdb_glycan_link_records(path) == []
