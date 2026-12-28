@@ -21,6 +21,25 @@ the metal model in `applied.facts` (today it has no metal entry). On the
 benchmark side, deriving the exemption from the declared site instead of a
 coordinate frame is recorded in the MDDataBench memo.
 
+### Ion Residue Names Outside the Template List (fix candidates)
+
+Found 2026-12-28 while reviewing the 12-6-4 ion model; all predate it.
+
+1. `is_standard_bare_ion_resname` does not read the alias table, so
+   `prepare_complex` treats `ER3`, `CU2`, `FE3` or `Na+` as a ligand and
+   refuses it. `ER3` also needs a rename after the Pablo load: its template
+   name `Er` is not a CCD ID, and one such line sends the whole file to the
+   PDBFile fallback.
+2. `_rewrite_pablo_ion_pdb_line` has no atom-count check. CCD IDs that collide
+   with an alias (`CLA` chlorophyll A, `CO2` carbon dioxide, `FE3`, `MG2`,
+   `POT`, `SOD`: organic molecules) have their residue name and element
+   overwritten.
+3. A one-atom residue with no template name is matched by element and can get
+   the wrong oxidation state without a warning: `YB` is Yb(III) and gets +2;
+   `MN3`, `3CO`, `PT4` and `V` likewise. Prep refuses `YB`; solv and topo
+   called directly do not. Its charge is also missing from the counter-ion
+   estimate, so a neutralized cell stops at `neutralization_charge_mismatch`.
+
 ### Skill Text Fixes from the glm-5.3-flash Campaign (fix candidates)
 
 From the transcripts of the five cli_skill_sif failures (memo 2026-09-16):

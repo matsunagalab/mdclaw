@@ -232,6 +232,10 @@ def _recorded_conditions(record, topology_record):
     forcefield_xml = provenance.get("openmm_xml") or provenance.get("forcefield_xml") or topo.get("forcefield_xml")
     if forcefield_xml:
         params["ff"] = forcefield_xml
+    ion_model = _mapping(provenance.get("ion_lj_model"), "ion_lj_model")
+    if ion_model.get("model") == "12-6-4":
+        # These replaced the ion parameters of the water XML listed above.
+        params["ff"] = [*params.get("ff", []), *ion_model.get("parameter_files", [])]
     if topo.get("water_model"):
         params["wat"] = topo["water_model"]
     return params

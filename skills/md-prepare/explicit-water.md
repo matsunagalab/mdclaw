@@ -100,7 +100,8 @@ prep/solv DAG artifacts. It runs the resolved prepared/solvated PDB through
 OpenFF Pablo (with a validated OpenMM PDBFile fallback when needed), applies the resolved Amber XML
 bundle via `openmmforcefields.SystemGenerator` (`GAFFTemplateGenerator` from
 prep's `ligand_chemistry` artifact; NAGL charges are assigned internally, or
-AM1-BCC for every ligand with `--ligand-charge-method am1bcc`), and
+AM1-BCC for every ligand with `--ligand-charge-method am1bcc`; when the request
+names 12-6-4 ions, see `skills/common/solvent-regimes.md`), and
 emits the modern artifact triple
 `system.system.xml` +
 `system.topology.pdb` + `system.state.xml` on the topo node, with

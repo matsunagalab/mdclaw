@@ -476,6 +476,21 @@ def run_sst2(
                 return fail_node_from_result(job_dir, node_id, result)
             return result
 
+    from mdclaw.amber.ion_1264 import FORCE_NAME as _ION_C4_FORCE
+    if f'name="{_ION_C4_FORCE}"' in Path(system_xml_file).read_text():
+        # SST2 takes any CustomNonbondedForce for CHARMM NBFIX, fails to scale
+        # this one, and then dies setting a parameter it never added.
+        result["errors"].append(
+            "This topology uses the 12-6-4 ion model, whose C4 force SST2 cannot scale.")
+        result["code"] = "sst2_ion_1264_unsupported"
+        result["next_action"] = (
+            "Build a topo node with --ion-lj-model 12-6 from the same solv parent and run "
+            "min, eq and run_sst2 under it, or continue this topology with run_production.")
+        if _node_mode:
+            from mdclaw._node import fail_node_from_result
+            return fail_node_from_result(job_dir, node_id, result)
+        return result
+
     # Where and on which platform the run may integrate: refused before
     # begin_node, so the node stays pending for the corrected command.
     _refusal = md_preflight(run_sst2, _call, job_dir, node_id)

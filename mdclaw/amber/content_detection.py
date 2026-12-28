@@ -132,6 +132,14 @@ _PABLO_ION_RESNAME_RENAMES = {
     "CU2": "CU",
     "CO": "CO",
     "CO2": "CO",
+    # wwPDB component IDs whose water-XML template is spelled in mixed case.
+    # Only IDs with the template's charge belong here: PDB "SM" is Sm(III),
+    # which is template "SM", while template "Sm" is Sm(II). The template name
+    # must be a CCD ID too, or Pablo rejects the whole file (ER3 -> "Er" is not).
+    "ND": "Nd",
+    "DY": "Dy",
+    "TH": "Th",
+    "ZR": "Zr",
 }
 
 

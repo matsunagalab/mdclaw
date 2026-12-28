@@ -783,6 +783,7 @@ def _run_openmmforcefields_build(
     minimization_report_file: Optional[Path] = None,
     minimize_max_iterations: int = 10,
     ligand_charge_method: str = "nagl",
+    ion_lj_model: str = "12-6",
 ) -> Dict[str, Any]:
     """Build an OpenMM ``System`` for the given prepared PDB.
 
@@ -1765,6 +1766,22 @@ def _run_openmmforcefields_build(
         )
         return result
 
+    ion_model_report: Dict[str, Any] = {"model": "12-6"}
+    if ion_lj_model == "12-6-4":
+        from mdclaw.amber.ion_1264 import Ion1264Error, apply_ion_1264
+
+        _stage("ion_1264")
+        try:
+            ion_model_report = apply_ion_1264(
+                system, modeller.topology, sg.forcefield,
+                water_model=canon_water, residue_templates=ion_templates,
+            )
+        except Ion1264Error as exc:
+            result["errors"].append(str(exc))
+            result["code"] = exc.code
+            result["next_action"] = exc.next_action
+            return result
+
     # Verify the GB force is actually attached when implicit_solvent was
     # requested. If the catalog XML loaded but no Generalized-Born force
     # ended up in the System (e.g. the protein force field overrode the
@@ -2032,6 +2049,7 @@ def _run_openmmforcefields_build(
         "extra_xml": list(extra_xml),
         "small_molecule_forcefield": "gaff-2.11",
         "ligand_charge_method": ligand_charge_method,
+        "ion_lj_model": ion_model_report,
         "ligand_molecules": [
             {
                 "sdf": str(lig.get("sdf") or lig.get("sdf_file") or "")

@@ -427,7 +427,21 @@ signature, update the relevant section here and the matching skill examples.
   `invalid_parameter_value` with the node still pending). Each ligand's outcome
   (`nagl`, `am1bcc_fallback` or `am1bcc`, with `charge_engine`) is in
   `forcefield_provenance.ligand_charge_assignment`, the request in
-  `forcefield_provenance.ligand_charge_method`. For
+  `forcefield_provenance.ligand_charge_method`.
+  `--ion-lj-model 12-6-4` (default `12-6`) converts every bare ion (any
+  charged one-atom residue, salt included) to the Li-Merz 12-6-4 set of the water model
+  (`mdclaw/amber/ion_1264.py`): the ion LJ is replaced and a
+  `CustomNonbondedForce` named `IonC4Force` carries `-C4/r^4`, with C4 toward
+  other atoms scaled by the polarizabilities in AmberTools'
+  `lj_1264_pol.dat` as ParmEd's `add12_6_4` does. Explicit solvent with OPC,
+  OPC3, TIP3P, SPC/E or TIP4P-Ew only. Refusals: `ion_1264_*` codes, before the
+  node begins when the solvent, water model or a recognized ion rules it out
+  and on a sealed node when only the built System shows it; ff19SB
+  phospho-residues have oxygen types without a published polarizability
+  (`ion_1264_polarizability_unknown`). The values used are in
+  `forcefield_provenance.ion_lj_model`. `run_sst2` refuses such a topology
+  (`sst2_ion_1264_unsupported`), and the FEP / ABFE builders always build
+  12-6 end states. For
   glycoproteins,
   `cpptraj prepareforleap` is scoped to Amber/GLYCAM residue conversion and
   bond-plan generation; `build_amber_system` records
@@ -583,7 +597,8 @@ signature, update the relevant section here and the matching skill examples.
   `sst2_solute_required`, `sst2_solute_selection_invalid`,
   `sst2_solute_selection_empty`, `sst2_ladder_invalid`,
   `sst2_restart_missing`, `sst2_requires_pme`, `sst2_driver_failed`,
-  `sst2_charge_unscaled_invalid`, `sst2_charge_unscaled_unsupported`.
+  `sst2_charge_unscaled_invalid`, `sst2_charge_unscaled_unsupported`,
+  `sst2_ion_1264_unsupported` (12-6-4 topology; refused before the node begins).
 - `run_metadynamics(...)`: one walker of well-tempered metadynamics on a
   centre-of-mass distance as a `prod` node
   (`mdclaw/simulation/metadynamics.py`, OpenMM's built-in

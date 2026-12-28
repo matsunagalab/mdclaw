@@ -1,7 +1,7 @@
 ---
 title: MDClaw Working Memo
 category: development
-updated: 2026-10-26
+updated: 2026-12-28
 ---
 
 # Working Memo
@@ -13,6 +13,41 @@ add the correction and say what it overturns.
 
 ---
 
+
+## 2026-12-28 — 12-6-4 ion model in `build_amber_system`; wwPDB lanthanide names
+
+- `--ion-lj-model 12-6-4` (default stays `12-6`) replaces the LJ of every bare
+  ion and adds the C4 term (`mdclaw/amber/ion_1264.py`). Motivation: Nd3+ / Tb3+
+  apo / holo comparisons.
+- Reference: tleap + ParmEd `add12_6_4`, read by OpenMM. Peptide or pure water
+  with Mg2+, Ca2+, Zn2+, Nd3+ or Tb3+ plus salt, in OPC, OPC3, TIP3P, SPC/E and
+  TIP4P-Ew. C4 forces agree within 4.3e-4 kJ/mol/nm. C4 energies agree within
+  4e-5 kJ/mol without the long-range correction; with it they differ by a
+  constant of at most 0.15 kJ/mol (pair counting under interaction groups).
+- Atom types come from the XML atom *class*. ff19SB names a backbone CA type
+  `cmap-ASP-CA`, whose class is `XC` (1.061 A^3); reading the type name would
+  have given aromatic `CA` (1.352 A^3).
+- Found on PDB 8FNS (lanmodulin, 4 Nd3+): residue name `ND` was not recognized,
+  so solvation missed +12 e and topo refused the cell with
+  `neutralization_charge_mismatch`. `ND`, `DY`, `TH` and `ZR` now map to
+  their templates (charges checked against the CCD), and the solvation charge
+  uses the same alias table. Still open for `ER3`, `FE3`, `CU2`: prep takes them
+  for ligands (`docs/developer/roadmap-and-known-issues.md`).
+- Four review agents then found, before any commit: ions outside the name list
+  (`YT3`; `IOD` salt in OPC) silently stayed 12-6; a cell whose only ions are
+  packmol salt (the apo arm) was refused; the alias lookup double-counted
+  `Na+` / `Cl-`, which packmol-memgen already counts. All fixed: ions are now
+  taken from the topology, not from names. The MDDB export, the topo receipt
+  and the citations record the ion model.
+- 8FNS, OPC, 56,840 atoms, topo -> min -> eq -> prod with 20 ps production, one
+  run per model, O within 3.2 A of Nd. Crystal: 9, 9, 9, 10 oxygens per site, 2 of
+  them water, mean 2.51-2.54 A. 12-6-4: 9, 9, 10, 10, 0-1 water, 2.38-2.43 A.
+  12-6: 9 at every site, 0-1 water, 2.37-2.38 A. Too short to rank the models;
+  both hold the ions, with shorter Nd-O distances and less water than the crystal.
+- Cost: 0.95x the 12-6 speed (OpenCL on an Apple laptop; CUDA not measured).
+- Not supported: SST2 (its NBFIX path misreads the C4 force; refused with
+  `sst2_ion_1264_unsupported`), FEP / ABFE, ff19SB phospho-residues, per-pair C4
+  overrides such as the chelator-fitted carboxylate values.
 
 ## 2026-12-13 — README launch video and benchmark context
 

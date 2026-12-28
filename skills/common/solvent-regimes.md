@@ -73,6 +73,11 @@ Topology rejects ions absent from the selected water XML as
 models or use the equivalent template name. Custom metals need a converted XML via
 `build_openmm_system(forcefield_xml=...)`; do not parameterize standard bare ions.
 
+Bare ions use the 12-6 model by default. Pass `--ion-lj-model 12-6-4` to
+`build_amber_system` only when the request names 12-6-4 or asks to test the ion
+model; compare branches from the same `solv` node. Do not read binding strength
+from either model: 12-6-4 is fitted to water, not to protein ligands.
+
 ## Local-Execution / Platform Policy
 
 Before local topology/min/eq/prod on explicit water, run:

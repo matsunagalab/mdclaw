@@ -184,6 +184,12 @@ def select_citations(subjects):
                 elif gaff:
                     unresolved.append({**ident, "method": "small_molecule_forcefield", "value": small,
                                        "reason": "Exact parameter mapping not automated"})
+                ion_model = provenance.get("ion_lj_model")
+                if isinstance(ion_model, dict) and ion_model.get("model") == "12-6-4":
+                    add("Li2014IonInducedDipole", subject, record, field + "/ion_lj_model", "method", _AMBER)
+                    unresolved.append({**ident, "method": "ion_lj_model parameter set",
+                                       "value": ", ".join(ion_model.get("parameter_files", [])),
+                                       "reason": "The paper differs by ion charge and water model; see the frcmod comments"})
                 charges = [c for c in provenance.get("ligand_charge_assignment") or [] if isinstance(c, dict)]
                 for model in sorted({str(c.get("nagl_model")) for c in charges if c.get("method") == "nagl"}):
                     if model in _NAGL_MODELS:

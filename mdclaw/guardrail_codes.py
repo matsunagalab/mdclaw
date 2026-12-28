@@ -91,6 +91,7 @@ GUARDRAIL_CODES: dict[str, str] = {
     "sst2_charge_unscaled_invalid": "The charge-unscaled atoms must be a JSON list of indices inside the solute, with nonbonded scaling on; a continued walker must use the same set as its parent.",
     "sst2_charge_unscaled_unsupported": "The SST2 driver in use predates charge-unscaled solutes; point --sst2-home or MDCLAW_SST2_HOME at a matsunagalab/SST2 checkout (branch mdclaw) at commit ba48461 or later, or drop --charge-unscaled-indices-file.",
     "sst2_restart_missing": "The tempering sidecar of the parent node is missing; continue from a completed run_sst2 node or drop --restart-state-file.",
+    "sst2_ion_1264_unsupported": "SST2 cannot scale the 12-6-4 C4 force; use a 12-6 topology or run_production.",
     "sst2_requires_pme": "Solute tempering needs explicit solvent with PME; build the topology without implicit solvent.",
     "sst2_driver_failed": "Read artifacts/sst2_driver.log in the node, fix the cause (platform, memory, selection), then branch and rerun.",
 
@@ -359,6 +360,12 @@ GUARDRAIL_CODES: dict[str, str] = {
     "unsupported_modified_nucleic_residue": "A modified nucleotide linked into a DNA/RNA chain is unsupported by the standard nucleic libraries (supply modXNA parameters); a free nucleotide not linked into a chain is a ligand -- prepare it as one on a new prep node as next_action says, do not rename it.",
 
     # --- metals ---
+    "ion_1264_requires_explicit_solvent": "The 12-6-4 ion model needs explicit water; solvate first or run the node again with --ion-lj-model 12-6.",
+    "ion_1264_water_model_unsupported": "No 12-6-4 ion set for this water model; use a listed one or --ion-lj-model 12-6.",
+    "ion_1264_no_ions": "12-6-4 was requested but the system holds no bare ion; build a new topo node with --ion-lj-model 12-6.",
+    "ion_1264_parameters_unavailable": "An ion has no 12-6-4 parameters (or AmberTools files are missing); follow next_action: 12-6 on the same node while it is pending, else on a new topo node.",
+    "ion_1264_polarizability_unknown": "An atom type has no polarizability in lj_1264_pol.dat; build a new topo node with --ion-lj-model 12-6.",
+    "ion_1264_unsupported_system": "The System's LJ is not in one plain NonbondedForce; build a new topo node with --ion-lj-model 12-6.",
 
     # --- side-chain / hydrogen packing (HPacker / nucleic) ---
     "hpacker_not_available": "HPacker is unavailable; run in a runtime that ships it.",

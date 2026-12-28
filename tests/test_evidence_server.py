@@ -356,7 +356,7 @@ def test_packaged_bibliography_matches_verified_audit():
     source = audit.read_text()
     packaged = Path(citations.__file__).with_name("references.bib").read_text()
     entries = list(re.finditer(r"@\w+\{([^,]+),\n.*?^\}", packaged, re.M | re.S))
-    assert len(entries) == len({m[1] for m in entries}) == 37
+    assert len(entries) == len({m[1] for m in entries}) == 38
     assert all(m[0] in source for m in entries)
 
 

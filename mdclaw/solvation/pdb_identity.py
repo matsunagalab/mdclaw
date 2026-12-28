@@ -426,6 +426,8 @@ def _auto_lipid_packmol_charge_pdb_delta(
 _PACKMOL_RECOGNIZED_ION_CHARGES: dict[str, int] = {
     "MG": 2,
     "CA": 2,
+    "Na+": 1,
+    "Cl-": -1,
 }
 
 _PACKMOL_RECOGNIZED_RESIDUE_CHARGES: dict[str, int] = {
@@ -508,6 +510,7 @@ def _auto_metal_ion_packmol_charge_pdb_delta(pdb_path: Path) -> dict:
     residue and returns it as a ``--charge_pdb_delta`` so neutralization adds
     the missing counter-ions.
     """
+    from mdclaw.amber.content_detection import _standard_bare_ion_resname
     from mdclaw.chemistry_constants import BARE_ION_CHARGES
 
     residues = _iter_pdb_residues(pdb_path)
@@ -521,7 +524,8 @@ def _auto_metal_ion_packmol_charge_pdb_delta(pdb_path: Path) -> dict:
         atom_count = residue.get("atom_count", 0)
         track_resseq = _packmol_charge_tracking_resseq(residue)
         packmol_counts_this_residue = (
-            resname in charge_tracking_resnames
+            # packmol-memgen compares names case-sensitively.
+            exact_resname in charge_tracking_resnames
             and packmol_charge_track != track_resseq
         )
         if packmol_counts_this_residue:
@@ -534,10 +538,11 @@ def _auto_metal_ion_packmol_charge_pdb_delta(pdb_path: Path) -> dict:
         atom_names = _atom_names(residue)
         # Only monoatomic residues enter the bare-ion path. This avoids
         # misreading an ion-named atom that belongs to a larger cofactor.
-        if atom_count == 1 and exact_resname in BARE_ION_CHARGES:
-            formal_charge = int(BARE_ION_CHARGES[exact_resname])
+        ion_resname = _standard_bare_ion_resname(exact_resname) if atom_count == 1 else None
+        if ion_resname is not None:
+            formal_charge = int(BARE_ION_CHARGES[ion_resname])
             if packmol_counts_this_residue:
-                already_counted = int(_PACKMOL_RECOGNIZED_ION_CHARGES.get(resname, 0))
+                already_counted = int(_PACKMOL_RECOGNIZED_ION_CHARGES.get(exact_resname, 0))
             contribution = formal_charge - already_counted
             kind = "metal_ion" if formal_charge > 0 else "bare_ion"
         elif resname in _CANONICAL_PROTONATED_ACID_HYDROGENS and (
@@ -564,11 +569,7 @@ def _auto_metal_ion_packmol_charge_pdb_delta(pdb_path: Path) -> dict:
 
         entry = {
             "residue": _pdb_residue_label(residue),
-            "resname": (
-                exact_resname
-                if atom_count == 1 and exact_resname in BARE_ION_CHARGES
-                else resname
-            ),
+            "resname": exact_resname if ion_resname is not None else resname,
             "kind": kind,
             "formal_charge": formal_charge,
             "packmol_recognized_charge": already_counted,

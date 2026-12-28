@@ -479,6 +479,7 @@ def _facts_topo(result: dict) -> dict:
         "water_model": parameters.get("water_model"),
         "water_model_source": parameters.get("water_model_source"),
         "force_field_files": provenance.get("openmm_xml"),
+        "ion_lj_model": parameters.get("ion_lj_model"),
         "ligand_forcefield": provenance.get("small_molecule_forcefield") if ligand_molecules else None,
         "ligands_parameterized": len(ligand_molecules) or None,
         "hmr": result.get("hmr", _get(result, "system_signature.hmr", _get(provenance, "method.hmr"))),
@@ -502,6 +503,8 @@ def _summary_topo(facts: dict, result: dict) -> str:
         parts.append(f"{facts['forcefield']} + {facts.get('water_model', '?')}")
     if facts.get("water_model_source"):
         parts.append(f"water {facts.get('water_model')} ({facts['water_model_source']})")
+    if facts.get("ion_lj_model") == "12-6-4":
+        parts.append("12-6-4 ions")
     if facts.get("hmr") is not None:
         parts.append("HMR on" if facts["hmr"] else "HMR off")
     if facts.get("ligands_parameterized"):

@@ -74,6 +74,7 @@ from mdclaw.amber.glycam_topology import _prepare_glycam_pdb_with_cpptraj  # noq
 from mdclaw.amber.ligand_validation import implicit_ligand_diagnostics, validate_initial_ligand_contacts, validate_ligand_chemistry, validate_ligand_template_coverage, validate_modxna_params  # noqa: E402
 from mdclaw.amber.openmm_build import LIGAND_CHARGE_METHODS, _record_topology_build_stage, _run_openmmforcefields_build  # noqa: E402
 from mdclaw.amber.topology_bonds import _plan_glycan_topology_bonds  # noqa: E402
+from mdclaw.amber.ion_1264 import ION_LJ_MODELS, check_ion_1264_request  # noqa: E402
 from mdclaw.amber.water_utils import _canonical_forcefield_name, _canonical_water_model_name, _evaluate_forcefield_water_guardrails, fix_histidine_protonation_consistency, fix_ligand_residue_names, resolve_water_and_forcefield, strip_crystal_waters  # noqa: E402
 
 
@@ -182,6 +183,7 @@ def build_amber_system(
     hmr: bool = True,
     implicit_solvent: Optional[str] = None,
     ligand_charge_method: str = "nagl",
+    ion_lj_model: str = "12-6",
     pablo_auto_download: bool = True,
     output_name: str = "system",
     output_dir: Optional[str] = None,
@@ -280,6 +282,15 @@ def build_amber_system(
                      generator (AmberTools sqm unless OpenEye is licensed).
                      The outcome per ligand is in
                      ``forcefield_provenance.ligand_charge_assignment``.
+        ion_lj_model: Nonbonded model of the bare ions. ``"12-6"``
+                     (default): the ions of the water-model XML.
+                     ``"12-6-4"``: the Li-Merz set with the ion-induced
+                     dipole term, applied to every bare ion including the
+                     salt (explicit solvent only). It fits hydration free
+                     energy and ion-water distance together for ions of
+                     charge +2 and above; binding to protein ligands is not
+                     part of the fit. Values used are in
+                     ``forcefield_provenance.ion_lj_model``.
         pablo_auto_download: Allow OpenFF Pablo to auto-download missing CCD
                      residue definitions while loading the topology. Keep the
                      default ``True`` for general prepared structures; known
@@ -366,6 +377,18 @@ def build_amber_system(
             return fail_node_from_result(job_dir, node_id, blocked,
                                          default_error="build_amber_system unknown ligand_charge_method")
         return blocked
+    requested_ion_lj_model = ion_lj_model
+    ion_lj_model = str(ion_lj_model or "").strip()
+    if ion_lj_model not in ION_LJ_MODELS:
+        blocked = create_choice_error(
+            "ion_lj_model", requested_ion_lj_model, ION_LJ_MODELS,
+            hints=["Omit it for the default (12-6), or pass --ion-lj-model 12-6-4."],
+        )
+        if job_dir and node_id:
+            from mdclaw._node import fail_node_from_result
+            return fail_node_from_result(job_dir, node_id, blocked,
+                                         default_error="build_amber_system unknown ion_lj_model")
+        return blocked
     solvation_water_model = None
     solvation_node_id = None
     neutralization_expected = False
@@ -422,6 +445,7 @@ def build_amber_system(
                 "hmr": hmr,
                 "implicit_solvent": implicit_solvent,
                 "ligand_charge_method": ligand_charge_method,
+                "ion_lj_model": ion_lj_model,
                 "pablo_auto_download": pablo_auto_download,
                 "output_name": output_name,
             },
@@ -686,6 +710,7 @@ def build_amber_system(
             "forcefield_source": _ff_water["forcefield_source"],
             "ligand_count": len(ligand_chemistry) if ligand_chemistry else 0,
             "ligand_charge_method": ligand_charge_method,
+            "ion_lj_model": ion_lj_model,
             "modxna_param_count": len(modxna_params) if modxna_params else 0,
             "glycan_count": len((glycan_metadata or {}).get("glycans", [])) if isinstance(glycan_metadata, dict) else 0,
             "glycan_linkage_count": len(glycan_linkages) if glycan_linkages else 0,
@@ -1066,6 +1091,31 @@ def build_amber_system(
                     blocked,
                     default_error="build_amber_system unsupported ion for water_model",
                 )
+            return blocked
+
+    if ion_lj_model == "12-6-4":
+        refusal = check_ion_1264_request(
+            solvent_type=solvent_type,
+            water_model=_ff_catalog.normalize_water(actual_water_model),
+            ion_residue_names=retained_ion_residue_names,
+        )
+        if refusal is not None:
+            blocked = {
+                **result,
+                **create_validation_error(
+                    "ion_lj_model", str(refusal),
+                    expected="explicit solvent, a water model with a 12-6-4 ion set, and parameters for every ion",
+                    actual=f"solvent_type={solvent_type}, water_model={actual_water_model}, "
+                           f"ions={retained_ion_residue_names}",
+                    warnings=result["warnings"],
+                    code=refusal.code,
+                ),
+                "next_action": refusal.next_action,
+            }
+            if job_dir and node_id:
+                from mdclaw._node import fail_node_from_result
+                return fail_node_from_result(job_dir, node_id, blocked,
+                                             default_error="build_amber_system 12-6-4 ion model refused")
             return blocked
 
     nucleic_libraries = []
@@ -1519,6 +1569,7 @@ def build_amber_system(
             pablo_auto_download=bool(pablo_auto_download),
             minimize_max_iterations=minimize_max_iterations,
             ligand_charge_method=ligand_charge_method,
+            ion_lj_model=ion_lj_model,
             stage_callback=(
                 (lambda stage: _record_topology_build_stage(job_dir, node_id, stage))
                 if _node_mode else None
@@ -1679,6 +1730,7 @@ def build_amber_system(
                     "ion_parameter_water_model": result["parameters"].get(
                         "ion_parameter_water_model"
                     ),
+                    "ion_lj_model": ion_lj_model,
                     "solvent_type": solvent_type,
                     "implicit_solvent": canonical_implicit_solvent,
                     "hmr": bool(hmr),
