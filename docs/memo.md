@@ -14,6 +14,18 @@ add the correction and say what it overturns.
 ---
 
 
+## 2026-12-28 — Release v0.6.16 (12-6-4 ion model in the published images)
+
+- First images that contain `--ion-lj-model` and the `ND` / `DY` / `TH` / `ZR`
+  charge fix. `pixi.lock`, `recipes/` and `container/` are unchanged since
+  v0.6.15, so only the MDClaw package differs.
+- `:latest` and `:latest-rikyu` move with the tag, before any CUDA test of
+  12-6-4. The GPU gate (`test-rikyu-gpu.sh`, `tests/test_ion_1264.py`, a short
+  8FNS run) is still to be run on RIKYU before the shared SIF is replaced.
+- CI on the parent commit: macOS and arm64 Linux pass. x86-64 fails in
+  `test_bin_wrapper.py`: the hosted runner's multi-call coreutils reject the
+  test's renamed copies ("Requested utility ... does not match executable name").
+
 ## 2026-12-28 — 12-6-4 ion model in `build_amber_system`; wwPDB lanthanide names
 
 - `--ion-lj-model 12-6-4` (default stays `12-6`) replaces the LJ of every bare
