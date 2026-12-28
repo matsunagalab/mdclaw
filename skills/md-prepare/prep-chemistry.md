@@ -145,6 +145,11 @@ them in `metal_protonation_applied`. Keep the metal's chain in the selection.
 - A warning `Metal-bound histidine left to the protonation method` means the
   input does not show which nitrogen binds. Look at the structure and name the
   state with `--protonation-states`.
+- A warning `Metal-bound crystal water removed` names a water on the metal. If
+  the question concerns an active site, prepare with `--keep-metal-waters`; all
+  other crystal water is still removed. Add `--metal-water-state hydroxide` only
+  when the user or the literature says the site holds a hydroxide: that choice
+  also needs the ZAFF zinc model at the topology step.
 - `metal_ligand_protonation_conflict`: your requested state puts a proton on the
   bound nitrogen. Drop that residue and run the same node again.
 

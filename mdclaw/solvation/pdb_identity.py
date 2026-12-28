@@ -452,6 +452,7 @@ _NEUTRAL_HISTIDINE_RESNAMES = {"HIS", "HID", "HIE", "HSD", "HSE"}
 # Values are (true_formal_charge - packmol_estimated_charge).
 _PACKMOL_UNRECOGNIZED_RESIDUE_DELTAS: dict[str, int] = {
     "CYM": -1,
+    "OH": -1,       # metal-bound hydroxide (prepare_complex --metal-water-state)
 }
 
 def _packmol_charge_tracking_resnames() -> set[str]:

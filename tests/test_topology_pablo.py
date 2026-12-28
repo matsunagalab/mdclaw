@@ -265,3 +265,13 @@ class TestAbsentCcdNamesAreAskedOnce:
         )
         assert residue_names_in_pdb(pdb) == ["ALA", "PA", "HOH"]
         assert residue_names_in_pdb(tmp_path / "missing.pdb") == []
+
+
+@pytest.mark.parametrize("with_hydrogen, reported", [(True, False), (False, True)])
+def test_a_kept_hydroxide_is_not_taken_for_misnamed_water(tmp_path, with_hydrogen, reported):
+    """An ``OH`` is a hydroxide only with its hydrogen; a bare oxygen is still reported."""
+    lines = ["HETATM    1  O    OH W   1       0.000   0.000   0.000  1.00  0.00           O",
+             "HETATM    2  HO   OH W   1       0.960   0.000   0.000  1.00  0.00           H"]
+    path = tmp_path / "oh.pdb"
+    path.write_text("\n".join(lines[: 2 if with_hydrogen else 1]) + "\nEND\n")
+    assert bool(tp.load_topology(path, auto_download=False).unrecognised_water) is reported

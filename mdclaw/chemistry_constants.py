@@ -93,6 +93,9 @@ def protein_sequence_symbol(resname: str) -> str:
 # Water residue names (light and deuterated variants).
 WATER_NAMES = {"HOH", "WAT", "H2O", "DOD", "D2O"}
 
+# Hydroxide ion (atoms O, HO), kept on a metal by ``--metal-water-state hydroxide``.
+HYDROXIDE_RESNAME = "OH"
+
 # Bare monatomic ion residue names with templates in the default OpenMM water
 # XMLs shipped through openmmforcefields. These are exact ForceField template
 # names: mixed-case entries such as ``Ag`` or ``Be`` intentionally preserve the

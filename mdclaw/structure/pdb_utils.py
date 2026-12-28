@@ -620,6 +620,27 @@ def _heavy_atom_names(lines: list[str], block: list[int]) -> tuple[str, ...]:
     return tuple(names)
 
 
+def _same_place_in_solute(src_lines, src_blocks, tgt_lines, tgt_blocks, ordinal,
+                          tolerance: float = 0.1) -> bool:
+    """Residue ``ordinal`` is equally far from four other residues in both files.
+
+    Distances, not coordinates: the solvation writers move the solute as a whole.
+    """
+    import math
+
+    def xyz(lines, block):
+        line = lines[block[0]]
+        return float(line[30:38]), float(line[38:46]), float(line[46:54])
+
+    if ordinal == 0:
+        return False
+    anchors = {0, ordinal // 3, 2 * ordinal // 3, ordinal - 1}
+    return all(
+        abs(math.dist(xyz(src_lines, src_blocks[ordinal]), xyz(src_lines, src_blocks[anchor]))
+            - math.dist(xyz(tgt_lines, tgt_blocks[ordinal]), xyz(tgt_lines, tgt_blocks[anchor])))
+        <= tolerance for anchor in anchors)
+
+
 def restore_solute_identity_by_prefix(
     pdb_text: str,
     source_pdb: str | Path,
@@ -703,7 +724,13 @@ def restore_solute_identity_by_prefix(
                 "atom(s) in the source and %d in the written file.",
                 source_pdb, ordinal, len(src_block), len(tgt_block))
             return None
-        if out_lines[tgt_block[0]].ljust(21)[17:20].strip().upper() in WATER_NAMES:
+        # A metal-bound crystal water is solute, so its own counterpart may be
+        # water; the distances to the rest of the solute say it is that one.
+        kept_water = (
+            src_lines[src_block[0]].ljust(21)[17:20].strip().upper() in WATER_NAMES
+            and _same_place_in_solute(src_lines, src_blocks, out_lines, tgt_blocks, ordinal - 1))
+        if (not kept_water
+                and out_lines[tgt_block[0]].ljust(21)[17:20].strip().upper() in WATER_NAMES):
             logger.warning(
                 "Not restoring solute identity from %s: residue %d of the "
                 "written file is %s, so the solute prefix has run into the "

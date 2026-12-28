@@ -31,6 +31,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Sequence
 
+from mdclaw.chemistry_constants import HYDROXIDE_RESNAME
+
 logger = logging.getLogger(__name__)
 
 
@@ -427,16 +429,23 @@ __all__ = [
 ]
 
 
+def _is_hydroxide(residue: Any) -> bool:
+    elements = sorted(atom.element.symbol for atom in residue.atoms() if atom.element is not None)
+    return residue.name == HYDROXIDE_RESNAME and elements == ["H", "O"]
+
+
 def unrecognised_water_residues(topology: Any) -> list[str]:
     """``chain:NAMEid`` of residues that are water by composition but not named ``HOH``.
 
     Run after :func:`_canonicalise_water_names`; whatever is left would be
     parameterised as flexible water with 4 amu hydrogens under HMR, silently.
+    A hydroxide that preparation kept on a metal (``OH``, one O and one H) is
+    what it says it is; an ``OH`` with any other atoms is still reported.
     """
     return [
         f"{residue.chain.id}:{residue.name}{residue.id}"
         for residue in topology.residues()
-        if residue.name != "HOH" and _looks_like_water(residue)
+        if residue.name != "HOH" and _looks_like_water(residue) and not _is_hydroxide(residue)
     ]
 
 

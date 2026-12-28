@@ -34,12 +34,14 @@ faced the metal.  ``restore_metal_side_chains`` puts bound side chains back and
 
 from __future__ import annotations
 
+import math
 import os
 import sys
 from pathlib import Path
 
 sys.path.append(os.path.dirname(os.path.dirname(__file__)))
 from mdclaw._common import setup_logger  # noqa: E402
+from mdclaw.chemistry_constants import HYDROXIDE_RESNAME, WATER_NAMES  # noqa: E402
 
 logger = setup_logger(__name__)
 
@@ -91,6 +93,8 @@ HISTIDINE_MARGIN_ANGSTROM = 1.0
 # side chains are put back on their deposited coordinates, so more than rounding
 # means the ligand really moved.
 METAL_LIGAND_SHIFT_ANGSTROM = 0.1
+
+METAL_WATER_STATES = ("water", "hydroxide")
 
 _BACKBONE_ATOMS = frozenset({
     "N", "CA", "C", "O", "OXT", "H", "HN", "H1", "H2", "H3", "HA", "HA2", "HA3"})
@@ -475,3 +479,92 @@ def displaced_metal_ligands(sites: list[dict], prepared_files: list,
                     "prepared_angstrom": round(distance, 2),
                 })
     return displaced
+
+
+def find_metal_waters(structure_path: Path, sites: list[dict]) -> list[dict]:
+    """Crystal waters within coordination distance of ``sites``' metals.
+
+    Read-only; one record per water, nearest metal first, with the nearby heavy
+    atoms its hydrogens should avoid.
+    """
+    sites = [site for site in sites if site.get("position")]
+    if not sites:
+        return []
+    import gemmi
+
+    path = str(structure_path)
+    structure = (gemmi.make_structure_from_block(gemmi.cif.read(path)[0])
+                 if Path(path).suffix.lower() == ".cif" else gemmi.read_pdb(path))
+    heavy, waters = [], {}
+    for chain in structure[0]:
+        for residue in chain:
+            is_water = residue.name.strip().upper() in WATER_NAMES
+            for atom in residue:
+                if atom.element in (gemmi.Element("H"), gemmi.Element("D")):
+                    continue
+                xyz = (atom.pos.x, atom.pos.y, atom.pos.z)
+                if not is_water:
+                    heavy.append(xyz)
+                    continue
+                for site in sites:
+                    distance = math.dist(xyz, site["position"])
+                    if distance > METAL_CORE_ANGSTROM:
+                        continue
+                    record = {
+                        "metal": site["label"], "metal_resnum": str(site["resnum"]),
+                        "chain": chain.name,
+                        "resnum": residue.seqid.num,
+                        "icode": str(residue.seqid.icode or "").strip(),
+                        "distance_angstrom": round(distance, 2),
+                        "position": [round(value, 3) for value in xyz],
+                        "metal_position": site["position"],
+                        "occupancy": atom.occ,
+                    }
+                    key = (record["chain"], record["resnum"], record["icode"])
+                    # Alternate positions are one water: the fuller one is it.
+                    if key not in waters or atom.occ > waters[key]["occupancy"]:
+                        waters[key] = record
+    for record in waters.values():
+        record["neighbours"] = [
+            xyz for xyz in heavy
+            if math.dist(xyz, record["position"]) < 4.0 and xyz != tuple(record["metal_position"])]
+    return sorted(waters.values(), key=lambda record: (record["metal"], record["distance_angstrom"]))
+
+
+def _hydrogens_facing_away(oxygen, metal, neighbours, state: str) -> list:
+    """Hydrogen positions pointing off the metal, turned clear of the neighbours."""
+    import numpy as np
+
+    oxygen = np.array(oxygen, dtype=float)
+    away = oxygen - np.array(metal, dtype=float)
+    away /= np.linalg.norm(away)
+    side = np.cross(away, [1.0, 0.0, 0.0] if abs(away[0]) < 0.9 else [0.0, 1.0, 0.0])
+    side /= np.linalg.norm(side)
+    other = np.cross(away, side)
+    # TIP3P geometry for water; a bent M-O-H for hydroxide.
+    tilt = np.radians(104.52 / 2 if state == "water" else 65.0)
+    signs = (1.0, -1.0) if state == "water" else (1.0,)
+    best, best_gap = None, -1.0
+    for turn in np.radians(np.arange(0, 360, 10)):
+        across = np.cos(turn) * side + np.sin(turn) * other
+        hydrogens = [oxygen + 0.9572 * (np.cos(tilt) * away + sign * np.sin(tilt) * across)
+                     for sign in signs]
+        gap = min((float(np.linalg.norm(hydrogen - np.array(xyz)))
+                   for hydrogen in hydrogens for xyz in neighbours), default=0.0)
+        if gap > best_gap:
+            best, best_gap = hydrogens, gap
+    return best
+
+
+def write_metal_water(record: dict, path: Path, state: str = "water") -> None:
+    """Write one metal-bound water (HOH) or hydroxide (OH) with its hydrogens."""
+    hydrogens = _hydrogens_facing_away(
+        record["position"], record["metal_position"], record["neighbours"], state)
+    resname, names = ("HOH", ("H1", "H2")) if state == "water" else (HYDROXIDE_RESNAME, ("HO",))
+    lines = []
+    for serial, (name, xyz) in enumerate(zip(("O", *names), (record["position"], *hydrogens)), 1):
+        lines.append(
+            f"HETATM{serial:5d}  {name:<3s} {resname:>3s} {str(record['chain'])[:1]}"
+            f"{record['resnum']:4d}{record['icode'] or ' '}   "
+            f"{xyz[0]:8.3f}{xyz[1]:8.3f}{xyz[2]:8.3f}  1.00  0.00          {name[0]:>2s}")
+    Path(path).write_text("\n".join(lines) + "\nEND\n")

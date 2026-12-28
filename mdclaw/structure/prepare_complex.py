@@ -1669,6 +1669,8 @@ def prepare_complex(
     node_id: Optional[str] = None,
     ligand_components: Optional[List[Dict[str, str]]] = None,
     ligand_net_charges: Optional[Dict[str, int]] = None,
+    keep_metal_waters: bool = False,
+    metal_water_state: Optional[str] = None,
 ) -> dict:
     """Prepare a protein-ligand complex for MD simulation (complete workflow).
 
@@ -1794,6 +1796,12 @@ def prepare_complex(
                        Default (None) includes all five. Crystal waters are not supported:
                        "water" is refused (``crystal_waters_unsupported``) and water residues
                        are always removed; explicit solvent comes from solvate_structure.
+        keep_metal_waters: Keep the crystal waters bound to a retained metal
+                       (within 2.9 A); every other crystal water is still removed.
+        metal_water_state: ``"water"`` (default) or ``"hydroxide"`` for the kept
+                       metal-bound waters. Never inferred: crystal structures
+                       rarely show the hydrogens. Needs ``keep_metal_waters``.
+                       Only a ZAFF topology has parameters for the hydroxide.
         solvent_type: Prep-stage solvent intent. Defaults to ``"explicit"``.
                       Pass ``"implicit"`` when building an implicit-solvent
                       topology downstream so explicit ion components are
@@ -2375,13 +2383,16 @@ def prepare_complex(
         # it. Assigning thiolates to a metal that was dropped would leave a
         # -4 pocket with nothing in it.
         from mdclaw.structure.metal_site import (
+            METAL_WATER_STATES,
             detect_metal_sites,
             describe_sites,
             displaced_metal_ligands,
+            find_metal_waters,
             metal_ligand_residues,
             protonation_conflicts,
             protonation_states_for_metal_sites,
             undecided_histidines,
+            write_metal_water,
         )
         detected_metal_sites = detect_metal_sites(structure_path,
                                                   select_chains=ss_select_chains)
@@ -2412,6 +2423,17 @@ def prepare_complex(
             result["errors"].append(str(exc))
             result["code"] = exc.code
             result["hints"] = exc.hints
+            return _refused(result)
+
+        if metal_water_state is not None and (
+                metal_water_state not in METAL_WATER_STATES or not keep_metal_waters):
+            result["errors"].append(
+                f"--metal-water-state {metal_water_state}: expected one of "
+                f"{', '.join(METAL_WATER_STATES)}, together with --keep-metal-waters")
+            result["code"] = "invalid_metal_water_state"
+            result["next_action"] = (
+                "Give --keep-metal-waters with --metal-water-state water or hydroxide, or "
+                "neither, then run the same (still pending) node again.")
             return _refused(result)
 
         # Protonation-state names are an argument check: a name outside the
@@ -2810,6 +2832,38 @@ def prepare_complex(
                 f"Metal-bound histidine left to the protonation method: {line}. Check the "
                 "structure and set it with --protonation-states (HID when NE2 binds, HIE "
                 "when ND1 binds)")
+
+        metal_waters = find_metal_waters(structure_path, metal_sites)
+        water_names = [
+            f"{item['chain']}:HOH{item['resnum']}{item['icode']} "
+            f"({item['distance_angstrom']} A from {item['metal']})" for item in metal_waters]
+        if keep_metal_waters and not metal_waters:
+            result["errors"].append(
+                "--keep-metal-waters was given, but no crystal water lies within 2.9 A of a "
+                "transition metal that this preparation retains")
+            result["code"] = "metal_water_not_found"
+            result["next_action"] = (
+                "Drop --keep-metal-waters (and --metal-water-state), or select the chain that "
+                "holds the metal, then run the same (still pending) node again.")
+            return _refused(result)
+        if metal_water_state == "hydroxide":
+            crowded = sorted({
+                item["metal"] for item in metal_waters
+                if sum(other["metal"] == item["metal"] for other in metal_waters) > 1})
+            if crowded:
+                result["errors"].append(
+                    "--metal-water-state hydroxide would make every water on "
+                    + ", ".join(crowded) + " a hydroxide: " + "; ".join(water_names))
+                result["code"] = "metal_hydroxide_ambiguous"
+                result["next_action"] = (
+                    "Use --metal-water-state water, or remove the extra waters from the input "
+                    "structure, then run the same (still pending) node again.")
+                return _refused(result)
+        if metal_waters and not keep_metal_waters:
+            result.setdefault("warnings", []).append(
+                "Metal-bound crystal water removed: " + "; ".join(water_names)
+                + ". If it matters (for example in an active site), prepare again with "
+                "--keep-metal-waters")
 
         # The selection is delivered and the arguments are accepted: from here
         # on the node has run, and a failure seals it.
@@ -3604,6 +3658,18 @@ def prepare_complex(
                 if ion_pdb and Path(ion_pdb).exists():
                     pdb_files_to_merge.append(ion_pdb)
 
+            metal_water_files = []
+            for index, water in enumerate(metal_waters if keep_metal_waters else [], 1):
+                water_file = base_dir / f"metal_water_{index}.pdb"
+                write_metal_water(water, water_file, metal_water_state or "water")
+                metal_water_files.append(str(water_file))
+                result.setdefault("metal_waters", []).append({
+                    **{key: water[key] for key in (
+                        "metal", "metal_resnum", "chain", "resnum", "icode",
+                        "distance_angstrom")},
+                    "state": metal_water_state or "water"})
+            pdb_files_to_merge.extend(metal_water_files)
+
             if pdb_files_to_merge:
                 merge_result = merge_structures(
                     pdb_files=pdb_files_to_merge,
@@ -3694,6 +3760,7 @@ def prepare_complex(
                         glycans=result.get("glycans", []),
                         ligands=result.get("ligands", []),
                         ion_files=result.get("retained_ion_files", split_result.get("ion_files", [])),
+                        metal_waters=dict(zip(metal_water_files, result.get("metal_waters") or [])),
                     )
                     chain_identity_map = _enrich_chain_identity_map(
                         merge_result.get("chain_identity_map", {}),
@@ -4525,6 +4592,9 @@ def prepare_complex(
             # it; three days later `inspect_job` still has to be able to say
             # what protonation and disulfides this system was built with.
             node_metadata = dict(result.get("preparation_summary", {}))
+            for key in ("metal_sites", "metal_waters"):
+                if result.get(key):
+                    node_metadata[key] = result[key]
             if result.get("confirmation_needed"):
                 node_metadata["confirmation_needed"] = result["confirmation_needed"]
             complete_node(job_dir, node_id,

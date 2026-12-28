@@ -360,6 +360,9 @@ GUARDRAIL_CODES: dict[str, str] = {
 
     # --- metals ---
     "metal_ligand_protonation_conflict": "A requested histidine state puts a proton on the nitrogen that binds a metal. Drop that residue from the requested states (it is then set from the binding nitrogen: NE2 bound is HID, ND1 bound is HIE) and run the same (still pending) prep node again.",
+    "invalid_metal_water_state": "--metal-water-state takes water or hydroxide and needs --keep-metal-waters. Correct the options and run the same (still pending) prep node again.",
+    "metal_water_not_found": "--keep-metal-waters was given but no crystal water lies within 2.9 A of a retained transition metal. Drop the option or select the metal's chain, then run the same (still pending) prep node again.",
+    "metal_hydroxide_ambiguous": "--metal-water-state hydroxide on a metal that holds more than one water. Use water, or leave one water in the input, then run the same (still pending) prep node again.",
     "metal_ligand_displaced": "Preparation moved a side chain off the metal it binds in the input. Create a new prep node as next_action says; do not simulate the displaced site.",
 
     # --- side-chain / hydrogen packing (HPacker / nucleic) ---

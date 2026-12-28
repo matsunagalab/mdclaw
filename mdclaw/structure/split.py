@@ -1484,7 +1484,9 @@ def split_molecules(
                 hints=[
                     "Drop 'water' from --include-types; explicit solvent is added by "
                     "solvate_structure after prep.",
-                    "A structural water the result depends on (for example one bridging "
+                    "A water bound to a transition metal is kept with "
+                    "prepare_complex --keep-metal-waters.",
+                    "Any other structural water the result depends on (for example one bridging "
                     "a ligand) cannot be kept: report it as a limitation of the prepared model.",
                 ],
                 code="crystal_waters_unsupported",

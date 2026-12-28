@@ -104,7 +104,11 @@ signature, update the relevant section here and the matching skill examples.
   chains pdb2pqr turned off the metal are put back. A requested proton on the
   bound nitrogen is refused before the run (`metal_ligand_protonation_conflict`)
   and a ligand that still moved more than 0.1 A fails the prep
-  (`metal_ligand_displaced`). A cap on a polymer's own end (nothing of
+  (`metal_ligand_displaced`). `keep_metal_waters` keeps the crystal waters
+  within 2.9 A of a retained metal (named in a warning otherwise), with
+  `metal_water_state="hydroxide"` turning a single one into `OH` (-1, counted
+  by solvation); refusals `invalid_metal_water_state`, `metal_water_not_found`
+  and `metal_hydroxide_ambiguous` leave the node pending. A cap on a polymer's own end (nothing of
   the entity sequence beyond it) is refused (`terminal_cap_on_native_terminus`).
   `ligand_net_charges={"9V2": 0}` (residue name or instance id) states a
   ligand's net charge; Dimorphite-DL states of different charge with none

@@ -24,10 +24,12 @@ gemmi = pytest.importorskip("gemmi")
 from mdclaw.structure.metal_site import (  # noqa: E402
     detect_metal_sites,
     displaced_metal_ligands,
+    find_metal_waters,
     protonation_conflicts,
     protonation_states_for_metal_sites,
     restore_metal_side_chains,
     undecided_histidines,
+    write_metal_water,
 )
 
 DATA = Path(__file__).parent / "data"
@@ -161,6 +163,62 @@ def test_a_ligand_that_left_the_metal_is_reported(tmp_path):
     bad = write(tmp_path, "bad.pdb", his_ring(1, 10, "NE2") + [sg(20, "CYS", 20, -2.6, 0, 0)])
     (item,) = displaced_metal_ligands(sites, [bad])
     assert (item["resnum"], item["input_angstrom"], item["prepared_angstrom"]) == (20, 2.3, 2.6)
+
+
+def water(serial, resnum, xyz):
+    return atom(serial, "O", "HOH", resnum, xyz).replace("ATOM  ", "HETATM", 1)
+
+
+def water_site(tmp_path):
+    path = write(tmp_path, "w.pdb", his_ring(1, 10, "NE2") + [
+        sg(20, "CYS", 20, -2.3, 0, 0), zinc(21, 0, 0, 0),
+        water(22, 263, (0, 0, 2.05)), water(23, 338, (0, 0, -3.2))])
+    return find_metal_waters(path, detect_metal_sites(path))
+
+
+def test_only_a_water_at_coordination_distance_is_metal_bound(tmp_path):
+    assert [(item["resnum"], item["distance_angstrom"]) for item in water_site(tmp_path)] == [
+        (263, 2.05)]
+
+
+@pytest.mark.parametrize("state, resname, hydrogens", [("water", "HOH", 2), ("hydroxide", "OH", 1)])
+def test_a_kept_water_gets_hydrogens_that_face_away_from_the_metal(
+        tmp_path, state, resname, hydrogens):
+    import math
+
+    (record,) = water_site(tmp_path)
+    out = tmp_path / "kept.pdb"
+    write_metal_water(record, out, state)
+    rows = [line for line in out.read_text().splitlines() if line.startswith("HETATM")]
+    xyz = [[float(line[k:k + 8]) for k in (30, 38, 46)] for line in rows]
+    assert {line[17:20].strip() for line in rows} == {resname}
+    assert len(rows) == 1 + hydrogens
+    for hydrogen in xyz[1:]:
+        assert math.dist(hydrogen, xyz[0]) == pytest.approx(0.9572, abs=2e-3)
+        assert math.dist(hydrogen, (0, 0, 0)) > 2.5
+
+
+def test_solvation_keeps_a_metal_water_but_never_claims_a_bulk_one(tmp_path):
+    from mdclaw.structure.pdb_utils import restore_solute_identity_by_prefix
+
+    solute = [atom(k, "CA", "GLY", k, (3.8 * k, k % 2, 0)) for k in range(1, 7)]
+    kept = water(7, 263, (5, 3, 0))
+    source = write(tmp_path, "solute.pdb", solute + [kept])
+    moved = [atom(k, "CA", "GLY", k + 50, (3.8 * k + 10, k % 2 + 10, 10)) for k in range(1, 7)]
+    same = "".join(moved + [water(7, 57, (15, 13, 10)), water(8, 58, (40, 40, 40))])
+    restored = restore_solute_identity_by_prefix(same, source).splitlines()
+    assert restored[6][22:26].strip() == "263" and restored[7][22:26].strip() == "58"
+    bulk = "".join(moved + [water(8, 58, (40, 40, 40))])
+    assert restore_solute_identity_by_prefix(bulk, source) is None
+
+
+def test_a_metal_bound_hydroxide_counts_as_minus_one(tmp_path):
+    from mdclaw.solvation.pdb_identity import _auto_metal_ion_packmol_charge_pdb_delta
+
+    path = write(tmp_path, "oh.pdb", [zinc(1, 0, 0, 0),
+                                      atom(2, "O", " OH", 263, (0, 0, 2), chain="B"),
+                                      atom(3, "HO", " OH", 263, (0, 0, 3), chain="B", element="H")])
+    assert _auto_metal_ion_packmol_charge_pdb_delta(path)["charge_pdb_delta"] == 1
 
 
 # --- what the guard must NOT do ---------------------------------------------

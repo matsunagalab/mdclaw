@@ -499,6 +499,7 @@ def _index_prepared_component_sources(
     glycans: list[dict],
     ligands: list[dict],
     ion_files: list[str],
+    metal_waters: Optional[dict[str, dict]] = None,
 ) -> dict[str, dict]:
     """Build a path-keyed lookup from prepared fragments to source identity."""
     index: dict[str, dict] = {}
@@ -581,6 +582,18 @@ def _index_prepared_component_sources(
                 **source_metadata(chain_id, "ion"),
                 "prepared_fragment_role": "ion",
                 "prepared_input_file": ion_file,
+            },
+        )
+
+    for water_file, water in (metal_waters or {}).items():
+        add(
+            water_file,
+            {
+                **source_metadata(None, "water"),
+                "source_auth_asym_id": water["chain"],
+                "source_resnum": water["resnum"],
+                "prepared_fragment_role": "metal_water",
+                "prepared_input_file": water_file,
             },
         )
 
