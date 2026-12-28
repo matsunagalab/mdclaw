@@ -783,8 +783,11 @@ def _run_openmmforcefields_build(
     minimization_report_file: Optional[Path] = None,
     minimize_max_iterations: int = 10,
     ligand_charge_method: str = "nagl",
+    zaff: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Build an OpenMM ``System`` for the given prepared PDB.
+
+    ``zaff`` is ``mdclaw.amber.zaff.plan_zaff``'s plan: the zinc sites to bond.
 
     Replaces the legacy tleap path. Returns a dict shaped like the
     ``build_amber_system`` partial-result, with these keys:
@@ -1715,19 +1718,38 @@ def _run_openmmforcefields_build(
                 )
 
     _stage("modeller_prepare")
+    zaff_by_index: dict[int, str] = {}
+    if zaff:
+        from mdclaw.amber import zaff as _zaff
+
+        try:
+            _zaff.load_templates(sg.forcefield, _zaff.forcefield_xml(
+                zaff["paths"], sorted({site["site_id"] for site in zaff["plan"]["sites"]})))
+            zaff_by_index = {
+                residue.index: name for residue, name in
+                _zaff.bond_sites(omm_topology, omm_positions, zaff["plan"]).items()}
+        except Exception as exc:  # noqa: BLE001
+            result["errors"].append(f"ZAFF could not be applied: {type(exc).__name__}: {exc}")
+            result["code"] = "zaff_application_failed"
+            return result
+
+    def _pinned_templates(topology):
+        """Exact templates for bare ions and, over them, the ZAFF sites."""
+        ions = _standard_ion_residue_templates(topology, canon_water)
+        sites = {residue: zaff_by_index[residue.index] for residue in topology.residues()
+                 if residue.index in zaff_by_index}
+        return {residue: name for residue, name in ions.items() if residue not in sites}, sites
+
     modeller = Modeller(omm_topology, omm_positions)
     # Do not call Modeller.addHydrogens here. Prep owns atom/H completeness and
     # protonation-state labels; topology build only adds force-field-required
     # extra particles (for example OPC virtual sites) and then validates by
     # attempting SystemGenerator.create_system.
     try:
-        ion_templates = _standard_ion_residue_templates(
-            modeller.topology,
-            canon_water,
-        )
+        ion_templates, zaff_templates = _pinned_templates(modeller.topology)
         modeller.addExtraParticles(
             sg.forcefield,
-            residueTemplates=ion_templates,
+            residueTemplates={**ion_templates, **zaff_templates},
         )
         patch_summary["add_extra_particles_completed"] = True
     except Exception as exc:  # noqa: BLE001
@@ -1739,10 +1761,7 @@ def _run_openmmforcefields_build(
 
     _stage("system_generator_create_system")
     try:
-        ion_templates = _standard_ion_residue_templates(
-            modeller.topology,
-            canon_water,
-        )
+        ion_templates, zaff_templates = _pinned_templates(modeller.topology)
         if ion_templates:
             patch_summary["standard_ion_templates_pinned"] = sorted(
                 residue.name for residue in ion_templates
@@ -1752,7 +1771,7 @@ def _run_openmmforcefields_build(
                 sg,
                 modeller.topology,
                 molecules=ligand_molecules_for_gaff or None,
-                residue_templates=ion_templates,
+                residue_templates={**ion_templates, **zaff_templates},
             )
     except TimeoutError:
         # Propagate to ``build_amber_system``'s handler (code
@@ -1764,6 +1783,16 @@ def _run_openmmforcefields_build(
             f"{tail_for_agent(exc)}"
         )
         return result
+
+    zaff_check = None
+    if zaff:
+        try:
+            zaff_check = _zaff.verify_system(
+                system, modeller.topology, zaff_templates, zaff["plan"], zaff["paths"])
+        except Exception as exc:  # noqa: BLE001
+            result["errors"].append(f"{type(exc).__name__}: {exc}")
+            result["code"] = "zaff_application_failed"
+            return result
 
     # Verify the GB force is actually attached when implicit_solvent was
     # requested. If the catalog XML loaded but no Generalized-Born force
@@ -1848,6 +1877,22 @@ def _run_openmmforcefields_build(
         return result
 
     final_positions = state.getPositions(asNumpy=True)
+    if zaff:
+        distances = _zaff.check_relaxed_distances(
+            modeller.topology, final_positions, zaff_templates, zaff["paths"])
+        zaff_check["relaxed_distances"] = distances
+        strained = [item for item in distances if not item["within_tolerance"]]
+        if strained:
+            result["code"] = "zaff_site_strained"
+            result["errors"].append("After the first relaxation a zinc ligand is far from its ZAFF "
+                                    "bond length: " + "; ".join(
+                f"{item['ligand']} {item['atom']} {item['distance_angstrom']} A (published "
+                f"{item['published_angstrom']} A)" for item in strained))
+            result["next_action"] = (
+                "Look at the site in the input structure: a ligand this far off usually means a "
+                "wrong rotamer or a clash. Fix the preparation, or build with a plain ion, on a "
+                "new topo node. Do not simulate this one.")
+            return result
     position_count = _position_count_for_report(final_positions, unit)
     plausible, energy_per_particle, verdict = _built_energy_verdict(
         energy_final_kj_mol, position_count
@@ -2062,6 +2107,8 @@ def _run_openmmforcefields_build(
             "barostat": None,
             "includes_restraints": False,
         },
+        "metal_model": {**_zaff.describe_model(zaff), "check": zaff_check} if zaff else {
+            "model": "ion"},
         "addExtraParticles": True,
         "pablo": {
             "used": bool(pablo_result.used_pablo),

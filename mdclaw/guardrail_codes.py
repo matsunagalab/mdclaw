@@ -363,6 +363,17 @@ GUARDRAIL_CODES: dict[str, str] = {
     "invalid_metal_water_state": "--metal-water-state takes water or hydroxide and needs --keep-metal-waters. Correct the options and run the same (still pending) prep node again.",
     "metal_water_not_found": "--keep-metal-waters was given but no crystal water lies within 2.9 A of a retained transition metal. Drop the option or select the metal's chain, then run the same (still pending) prep node again.",
     "metal_hydroxide_ambiguous": "--metal-water-state hydroxide on a metal that holds more than one water. Use water, or leave one water in the input, then run the same (still pending) prep node again.",
+    "metal_hydroxide_requires_zaff": "The structure holds a metal-bound hydroxide, which has parameters only in the ZAFF zinc model. Pass --metal-model zaff on the same (still pending) topo node, or prepare again with water.",
+    "zaff_model_not_selected": "--zaff-site or --zaff-dir was given without --metal-model zaff. Add it or drop them; the topo node is still pending.",
+    "zaff_site_unsupported": "A zinc is not one of the ten ZAFF sites (or --zaff-site does not fit it). Keep it as a plain ion with --zaff-site CHAIN:RESNUM=ion or drop --metal-model zaff; the topo node is still pending.",
+    "zaff_site_ambiguous": "The two HID of a ZAFF site cannot be told apart by shape. Name their order with --zaff-site CHAIN:RESNUM=SITE/HIS,HIS; the topo node is still pending.",
+    "zaff_water_required": "A zinc held by three histidines needs its bound water or hydroxide for ZAFF. Prepare again with --keep-metal-waters, then new solv and topo nodes.",
+    "zaff_files_missing": "The ZAFF files are not in --zaff-dir / MDCLAW_ZAFF_DIR. MDClaw does not ship them: download ZAFF.prep and ZAFF.frcmod from the ZAFF page; the topo node is still pending.",
+    "zaff_files_mismatch": "A ZAFF file differs from the published one (SHA-256). Download it again, unmodified; the topo node is still pending.",
+    "zaff_forcefield_unsupported": "ZAFF needs ff14SB with explicit TIP3P water. Create a new solv node with --water-model tip3p and a new topo node without --forcefield.",
+    "zaff_timestep_unsupported": "A ZAFF zinc site is tested at 2 fs without HMR only. Omit --timestep-fs and --hmr; the node is still pending.",
+    "zaff_application_failed": "The built System does not carry the ZAFF parameters as published. This is a defect to report, not to work around; do not simulate the system.",
+    "zaff_site_strained": "After the first relaxation a zinc ligand is far from its ZAFF bond length. Inspect the site in the prepared structure, then build a new topo node.",
     "metal_ligand_displaced": "Preparation moved a side chain off the metal it binds in the input. Create a new prep node as next_action says; do not simulate the displaced site.",
 
     # --- side-chain / hydrogen packing (HPacker / nucleic) ---

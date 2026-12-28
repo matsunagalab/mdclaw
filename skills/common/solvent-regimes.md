@@ -70,7 +70,9 @@ HMR is baked into `system.xml`; a run-side mismatch raises
 path. OPC covers NA, CL, K, MG, CA, MN, ZN, FE/FE2, CU, CO, NI, CD, and HG.
 Topology rejects ions absent from the selected water XML as
 `unsupported_ion_for_water_model` (OPC uses `I`, TIP3P-like XMLs `IOD`); switch
-models or use the equivalent template name. Custom metals need a converted XML via
+models or use the equivalent template name. A coordinated zinc can be bonded with
+`--metal-model zaff` (TIP3P only; `skills/md-prepare/explicit-water.md`, "Zinc sites").
+Custom metals need a converted XML via
 `build_openmm_system(forcefield_xml=...)`; do not parameterize standard bare ions.
 
 ## Local-Execution / Platform Policy

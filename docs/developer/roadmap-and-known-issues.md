@@ -21,6 +21,12 @@ the metal model in `applied.facts` (today it has no metal entry). On the
 benchmark side, deriving the exemption from the declared site instead of a
 coordinate frame is recorded in the MDDataBench memo.
 
+Partly addressed 2026-12-28: preparation keeps bound side chains in place and
+sets their protonation, `build_amber_system` names such a metal in a warning,
+and `--metal-model zaff` bonds the zinc sites ZAFF covers (the receipt states
+it). Still open: every other metal, zinc sites outside ZAFF's ten (6W9C's
+three-cysteine record is refused), and force fields other than ff14SB + TIP3P.
+
 ### Skill Text Fixes from the glm-5.3-flash Campaign (fix candidates)
 
 From the transcripts of the five cli_skill_sif failures (memo 2026-09-16):

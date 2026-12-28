@@ -68,6 +68,10 @@ Notes:
   raise this variable — never to hand-roll a custom build script.
 - `MDCLAW_MODXNA_DIR` is a legacy/experimental modXNA hook only. Modified
   DNA/RNA is not supported by the standard MD-ready topology path.
+- `MDCLAW_ZAFF_DIR` is the folder with the published `ZAFF.prep` and
+  `ZAFF.frcmod`, read by `build_amber_system --metal-model zaff` when
+  `--zaff-dir` is not given. MDClaw does not ship these files. The tests that
+  need them are skipped when it is unset.
 - `MDCLAW_MODULE_LOADS` and `MDCLAW_MODULE_INIT` are used for HPC module setup.
 - Slurm clients are resolved from `PATH`, without an installation-prefix
   assumption. `MDCLAW_SLURM_PATH` optionally supplies a separate search path

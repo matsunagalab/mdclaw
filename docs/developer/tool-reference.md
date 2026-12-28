@@ -437,7 +437,20 @@ signature, update the relevant section here and the matching skill examples.
   `invalid_parameter_value` with the node still pending). Each ligand's outcome
   (`nagl`, `am1bcc_fallback` or `am1bcc`, with `charge_engine`) is in
   `forcefield_provenance.ligand_charge_assignment`, the request in
-  `forcefield_provenance.ligand_charge_method`. For
+  `forcefield_provenance.ligand_charge_method`.
+  `metal_model="zaff"` (`amber/zaff.py`) bonds each zinc that is one of the ten
+  ZAFF sites (Peters et al. 2010) and refuses any other coordinated zinc:
+  `zaff_site` (`CHAIN:RESNUM=SITE|ion`, or `=SITE/HIS,HIS`) states a choice,
+  `zaff_dir` / `MDCLAW_ZAFF_DIR` holds the user's `ZAFF.prep` and
+  `ZAFF.frcmod` (SHA-256 checked, never shipped). Every type those files define
+  is renamed `zaff-*`, because loaded as published they overwrite Amber's
+  `O2`, `N2` and `N3`. ff14SB + TIP3P only, `hmr` defaults to off, and MD at more
+  than 2 fs is refused (`zaff_timestep_unsupported`). The build checks bonds,
+  angles, site charge and relaxed distances; the result is in `metal_model` and
+  `forcefield_provenance.metal_model`. Refusals (`zaff_*`,
+  `metal_hydroxide_requires_zaff`) leave the node pending. Per-site energies
+  against tleap: `tests/test_zaff.py`. With the default `metal_model="ion"` a
+  metal held by three or more side chains is named in a warning. For
   glycoproteins,
   `cpptraj prepareforleap` is scoped to Amber/GLYCAM residue conversion and
   bond-plan generation; `build_amber_system` records

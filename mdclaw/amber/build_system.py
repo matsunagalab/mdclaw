@@ -54,6 +54,8 @@ from mdclaw import forcefield_catalog as _ff_catalog  # noqa: E402
 # Default output location, created when a tool writes there, not at import.
 WORKING_DIR = Path("outputs").resolve()
 
+METAL_MODELS = ("ion", "zaff")
+
 # Initialize tool wrappers.
 # ``tleap`` is no longer used: the curated build path runs through
 # ``openmmforcefields.SystemGenerator`` and emits the modern
@@ -179,13 +181,16 @@ def build_amber_system(
     nucleic_forcefield: str = "auto",
     glycan_forcefield: str = "auto",
     is_membrane: Optional[bool] = None,
-    hmr: bool = True,
+    hmr: Optional[bool] = None,
     implicit_solvent: Optional[str] = None,
     ligand_charge_method: str = "nagl",
     pablo_auto_download: bool = True,
     output_name: str = "system",
     output_dir: Optional[str] = None,
     minimize_max_iterations: int = 10,
+    metal_model: str = "ion",
+    zaff_site: Optional[List[str]] = None,
+    zaff_dir: Optional[str] = None,
     job_dir: Optional[str] = None,
     node_id: Optional[str] = None
 ) -> dict:
@@ -214,8 +219,9 @@ def build_amber_system(
 
     Standard bare ions in explicit-solvent systems are matched by the active
     water-model XML; exact residue-name mismatches return
-    ``unsupported_ion_for_water_model`` before System creation. Custom bonded
-    or coordination-specific metal-site chemistry is outside ``build_amber_system``; use
+    ``unsupported_ion_for_water_model`` before System creation. Zinc sites
+    ZAFF covers can be bonded with ``metal_model="zaff"``. Other bonded or
+    coordination-specific metal-site chemistry is outside ``build_amber_system``; use
     ``build_openmm_system(forcefield_xml=...)`` with a pre-converted OpenMM
     ForceField XML.
 
@@ -254,7 +260,19 @@ def build_amber_system(
                             ``"none"`` disables it.
         is_membrane: Loads lipid21 when ``True``; resolved from DAG
                      metadata in node mode.
-        hmr: When ``True`` (default), bakes ``hydrogenMass=4 amu`` into
+        metal_model: ``"ion"`` (default) keeps every metal a plain ion.
+             ``"zaff"`` gives each zinc site that is one of the ten ZAFF
+             sites its published bonded model (Peters et al. 2010), and
+             refuses any other coordinated zinc. Needs ff14SB, TIP3P and the
+             user's ZAFF files; built without HMR, run at 2 fs.
+        zaff_site: Per-zinc choices, ``CHAIN:RESNUM=SITE``: ``B:262=6``
+             asserts the site, ``B:262=ion`` keeps that zinc a plain ion, and
+             ``B:262=6/94,96`` names the two HID in the published order when
+             the tool cannot tell them apart. Usually omitted.
+        zaff_dir: Folder with the published ``ZAFF.prep`` and ``ZAFF.frcmod``
+             (default: ``$MDCLAW_ZAFF_DIR``). MDClaw does not ship them.
+        hmr: Omitted: ``True``, or ``False`` with ``metal_model="zaff"``.
+             When ``True``, bakes ``hydrogenMass=4 amu`` into
              ``system.xml`` so min/eq/prod can validate and run with the
              standard timestep settings. Defaults match ``run_minimization`` /
              ``run_equilibration`` / ``run_production`` so the standard
@@ -366,6 +384,37 @@ def build_amber_system(
             return fail_node_from_result(job_dir, node_id, blocked,
                                          default_error="build_amber_system unknown ligand_charge_method")
         return blocked
+    def _refuse(blocked: dict) -> dict:
+        """An argument or input refusal; the node stays pending."""
+        if job_dir and node_id:
+            from mdclaw._node import fail_node_from_result
+            return fail_node_from_result(job_dir, node_id, blocked,
+                                         default_error="build_amber_system refused the request")
+        return blocked
+
+    requested_metal_model = metal_model
+    metal_model = str(metal_model or "ion").strip().lower()
+    if metal_model not in METAL_MODELS:
+        return _refuse(create_choice_error(
+            "metal_model", requested_metal_model, METAL_MODELS,
+            hints=["Omit it for plain ions, or pass --metal-model zaff for a ZAFF zinc site."]))
+    if metal_model == "zaff" and hmr:
+        return _refuse({
+            **create_validation_error(
+                "hmr", "ZAFF is tested at 2 fs without hydrogen mass repartitioning only",
+                expected="--metal-model zaff without --hmr", actual="--hmr",
+                code="zaff_timestep_unsupported"),
+            "next_action": "Drop --hmr (ZAFF builds default to no HMR and run at 2 fs), then run "
+                           "the same (still pending) node again."})
+    if (zaff_site or zaff_dir) and metal_model != "zaff":
+        return _refuse({
+            **create_validation_error(
+                "metal_model", "--zaff-site and --zaff-dir only apply to --metal-model zaff",
+                expected="zaff", actual=metal_model, code="zaff_model_not_selected"),
+            "next_action": "Add --metal-model zaff, or drop --zaff-site and --zaff-dir, then run "
+                           "the same (still pending) node again."})
+    if hmr is None:
+        hmr = metal_model != "zaff"
     solvation_water_model = None
     solvation_node_id = None
     neutralization_expected = False
@@ -424,6 +473,7 @@ def build_amber_system(
                 "ligand_charge_method": ligand_charge_method,
                 "pablo_auto_download": pablo_auto_download,
                 "output_name": output_name,
+                "metal_model": metal_model,
             },
             pdb_file=pdb_file,
             ligand_chemistry=ligand_chemistry,
@@ -1186,6 +1236,42 @@ def build_amber_system(
                 )
             return blocked
     
+    # Metal model: matched on the input structure, so a site ZAFF does not
+    # cover is refused with the node still pending.
+    from mdclaw.amber import zaff as _zaff
+
+    zaff_build = None
+    metal_waters = None
+    if job_dir and node_id:
+        from mdclaw._node import find_ancestor_metadata
+
+        metal_waters = find_ancestor_metadata(job_dir, node_id, "prep", "metal_waters") or []
+    if metal_model == "zaff":
+        try:
+            zaff_build = _zaff.plan_zaff(
+                pdb_path, zaff_dir=zaff_dir, requests=zaff_site, waters=metal_waters,
+                forcefield=_ff_catalog.normalize_protein(forcefield) or forcefield,
+                water_model=(_ff_catalog.normalize_water(actual_water_model)
+                             if solvent_type == "explicit" else None),
+                solvent_type=solvent_type)
+        except _zaff.ZaffError as exc:
+            return _refuse({
+                **result, "success": False, "error_type": "ValidationError", "code": exc.code,
+                "message": str(exc), "errors": [str(exc)], "next_action": exc.next_action,
+                "context": exc.context})
+        result["metal_model"] = _zaff.describe_model(zaff_build)
+        result["warnings"].extend(_zaff.site_warnings(zaff_build))
+    elif _zaff.holds_hydroxide(pdb_path):
+        message = ("The input holds a metal-bound hydroxide, which only the ZAFF zinc model has "
+                   "parameters for")
+        return _refuse({
+            **result, "success": False, "error_type": "ValidationError",
+            "code": "metal_hydroxide_requires_zaff", "message": message, "errors": [message],
+            "next_action": "Pass --metal-model zaff and run the same (still pending) node again, "
+                           "or prepare again without --metal-water-state hydroxide."})
+    elif retained_ion_residue_names:
+        result["warnings"].extend(_zaff.plain_ion_warnings(pdb_path, metal_waters))
+
     # Setup output directory
     _node_mode = job_dir and node_id
     if _node_mode:
@@ -1519,6 +1605,7 @@ def build_amber_system(
             pablo_auto_download=bool(pablo_auto_download),
             minimize_max_iterations=minimize_max_iterations,
             ligand_charge_method=ligand_charge_method,
+            zaff=zaff_build,
             stage_callback=(
                 (lambda stage: _record_topology_build_stage(job_dir, node_id, stage))
                 if _node_mode else None
@@ -1682,6 +1769,7 @@ def build_amber_system(
                     "solvent_type": solvent_type,
                     "implicit_solvent": canonical_implicit_solvent,
                     "hmr": bool(hmr),
+                    "metal_model": metal_model,
                     "is_membrane": is_membrane,
                     "system_artifact_kind": "openmm_system_xml",
                     "forcefield_provenance": result.get("forcefield_provenance"),

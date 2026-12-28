@@ -129,6 +129,34 @@ if the request names a force field, pass it at topology
 topology pairs ff14SB with TIP3P by itself. This is a research / comparison
 choice, not a "legacy artifact format" toggle.
 
+### Zinc sites
+
+A plain zinc ion often loses or changes its ligands during MD. When the build
+warns `coordinated metal modelled as a plain ion`, or the request is about a
+zinc site, choose the zinc model with the user:
+
+- `--metal-model ion` (default): plain ion, any force field, 4 fs. Check the
+  site in the trajectory before interpreting it.
+- `--metal-model zaff`: the published bonded model for ten zinc sites (four Cys
+  and/or His, two His + two Asp, three His + Asp, or three His + water or
+  hydroxide). The site keeps its ligands; it cannot exchange them.
+
+ZAFF needs TIP3P chosen at solvation, and the user's own copy of the ZAFF files:
+
+```bash
+mdclaw --job-dir <job_dir> --node-id <solv_node_id> solvate_structure \
+  --water-model tip3p --dist 15.0 --salt --saltcon 0.15
+mdclaw --job-dir <job_dir> --node-id <topo_node_id> build_amber_system \
+  --metal-model zaff --zaff-dir <folder with ZAFF.prep and ZAFF.frcmod>
+```
+
+Three His and a water also need `--keep-metal-waters` at preparation. Pass no
+`--forcefield`, `--hmr` or `--timestep-fs`: the tools use ff14SB and 2 fs. The
+tool picks the site; on a refusal do what `next_action` says and never edit the
+ZAFF files. Report the model, the site number and its `validation` label from
+`metal_model`, with the citation given there. Two His + two Asp (site 8) builds with
+a warning: its published angles distort the site, so tell the user before using it.
+
 ### Protonation Notes
 - pH 7.4 is physiological default
 - pdb2pqr + propka assigns pH-dependent HIS states (HID/HIE/HIP)

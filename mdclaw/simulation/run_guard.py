@@ -447,6 +447,30 @@ def _record(job_dir: str, node_id: str, refusal: dict, status: Optional[str]) ->
     return fail_node_from_result(job_dir, node_id, refusal, default_error=refusal["message"])
 
 
+def _zaff_timestep_refusal(fn: Callable, call_args: dict, job_dir: str, node_id: str,
+                           status: Optional[str]) -> Optional[dict]:
+    """A ZAFF zinc site is tested at 2 fs without HMR; refuse anything longer."""
+    if call_args.get("timestep_fs") is None and call_args.get("hmr") is not True:
+        return None
+    from mdclaw._node import find_ancestor_metadata
+    from mdclaw.amber.zaff import timestep_problem
+
+    problem = timestep_problem(
+        {"metal_model": find_ancestor_metadata(job_dir, node_id, "topo", "metal_model")},
+        call_args.get("timestep_fs"), call_args.get("hmr"))
+    if problem is None:
+        return None
+    allowed = {k: v for k, v in call_args.items() if k not in ("timestep_fs", "hmr")}
+    refusal = _refusal(
+        code="zaff_timestep_unsupported", message=f"{problem}. Nothing ran.",
+        next_action=f"Omit both options (2 fs is then used): "
+                    f"{run_command(fn, allowed, job_dir, node_id)}",
+        hints=["The plain-ion model runs at 4 fs with HMR, but a zinc site may lose its ligands."],
+        context={"tool": fn.__name__, "timestep_fs": call_args.get("timestep_fs"),
+                 "node_id": node_id, "node_status": status})
+    return _record(job_dir, node_id, refusal, status)
+
+
 def md_preflight(fn: Callable, call_args: dict, job_dir: Optional[str], node_id: Optional[str],
                  environ: Optional[dict] = None) -> Optional[dict]:
     """The refusal of a node-mode MD run before ``begin_node``, or None.
@@ -461,6 +485,9 @@ def md_preflight(fn: Callable, call_args: dict, job_dir: Optional[str], node_id:
     status = node.get("status")
     tool = fn.__name__
     jd = str(Path(job_dir).resolve())
+    refusal = _zaff_timestep_refusal(fn, call_args, job_dir, node_id, status)
+    if refusal is not None:
+        return refusal
     evidence = outside_allocation(job_dir, environ)
     if evidence:
         if status in ("queued", "running"):

@@ -239,6 +239,7 @@
   "metadynamics_states_invalid",
   "metadynamics_walkers_incompatible",
   "metal_hydroxide_ambiguous",
+  "metal_hydroxide_requires_zaff",
   "metal_ligand_displaced",
   "metal_ligand_protonation_conflict",
   "metal_water_not_found",
@@ -531,5 +532,15 @@
   "we_start_in_target",
   "we_start_structure_missing",
   "we_target_exceeds_half_box",
-  "we_weights_invalid"
+  "we_weights_invalid",
+  "zaff_application_failed",
+  "zaff_files_mismatch",
+  "zaff_files_missing",
+  "zaff_forcefield_unsupported",
+  "zaff_model_not_selected",
+  "zaff_site_ambiguous",
+  "zaff_site_strained",
+  "zaff_site_unsupported",
+  "zaff_timestep_unsupported",
+  "zaff_water_required"
 ]

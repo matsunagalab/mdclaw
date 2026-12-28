@@ -482,6 +482,9 @@ def _facts_topo(result: dict) -> dict:
         "ligand_forcefield": provenance.get("small_molecule_forcefield") if ligand_molecules else None,
         "ligands_parameterized": len(ligand_molecules) or None,
         "hmr": result.get("hmr", _get(result, "system_signature.hmr", _get(provenance, "method.hmr"))),
+        "metal_model": _get(provenance, "metal_model.model"),
+        "zaff_sites": {site["zinc"]: site["site_id"]
+                       for site in _get(provenance, "metal_model.sites") or []} or None,
         "is_membrane": parameters.get("is_membrane"),
         "atoms": statistics.get("num_atoms"),
         "residues": statistics.get("num_residues"),
@@ -504,6 +507,9 @@ def _summary_topo(facts: dict, result: dict) -> str:
         parts.append(f"water {facts.get('water_model')} ({facts['water_model_source']})")
     if facts.get("hmr") is not None:
         parts.append("HMR on" if facts["hmr"] else "HMR off")
+    if facts.get("zaff_sites"):
+        parts.append("zinc bonded with ZAFF: " + ", ".join(
+            f"{zinc} site {number}" for zinc, number in facts["zaff_sites"].items()))
     if facts.get("ligands_parameterized"):
         parts.append(f"{facts['ligands_parameterized']} ligand(s) via {facts.get('ligand_forcefield', 'GAFF')}")
     if facts.get("atoms"):
