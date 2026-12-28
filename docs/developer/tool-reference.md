@@ -98,7 +98,13 @@ signature, update the relevant section here and the matching skill examples.
   pair reduced only by naming it with `form_bond: false`), and after the merge
   a deposit disulfide on the delivered chains, or two sulfurs within 2.3 A
   that no metal bridges, left unformed fails the prep
-  (`detected_disulfide_not_formed`). A cap on a polymer's own end (nothing of
+  (`detected_disulfide_not_formed`). Metal sites: a bound Cys becomes CYM, a
+  bound His carries its proton on the free nitrogen (NE2 bound: HID, ND1 bound:
+  HIE; left alone with a warning when the input does not settle it), and side
+  chains pdb2pqr turned off the metal are put back. A requested proton on the
+  bound nitrogen is refused before the run (`metal_ligand_protonation_conflict`)
+  and a ligand that still moved more than 0.1 A fails the prep
+  (`metal_ligand_displaced`). A cap on a polymer's own end (nothing of
   the entity sequence beyond it) is refused (`terminal_cap_on_native_terminus`).
   `ligand_net_charges={"9V2": 0}` (residue name or instance id) states a
   ligand's net charge; Dimorphite-DL states of different charge with none

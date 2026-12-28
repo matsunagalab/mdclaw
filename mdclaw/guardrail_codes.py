@@ -359,6 +359,8 @@ GUARDRAIL_CODES: dict[str, str] = {
     "unsupported_modified_nucleic_residue": "A modified nucleotide linked into a DNA/RNA chain is unsupported by the standard nucleic libraries (supply modXNA parameters); a free nucleotide not linked into a chain is a ligand -- prepare it as one on a new prep node as next_action says, do not rename it.",
 
     # --- metals ---
+    "metal_ligand_protonation_conflict": "A requested histidine state puts a proton on the nitrogen that binds a metal. Drop that residue from the requested states (it is then set from the binding nitrogen: NE2 bound is HID, ND1 bound is HIE) and run the same (still pending) prep node again.",
+    "metal_ligand_displaced": "Preparation moved a side chain off the metal it binds in the input. Create a new prep node as next_action says; do not simulate the displaced site.",
 
     # --- side-chain / hydrogen packing (HPacker / nucleic) ---
     "hpacker_not_available": "HPacker is unavailable; run in a runtime that ships it.",

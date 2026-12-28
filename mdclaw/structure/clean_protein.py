@@ -2812,6 +2812,7 @@ def clean_protein(
     strip_input_caps: bool = False,
     missing_residue_method: str = "auto",
     context_pdb_files: Optional[list[str]] = None,
+    metal_ligands: Optional[list[dict]] = None,
 ) -> dict:
     """Clean a monomer protein PDB/mmCIF file for MD simulation using PDBFixer.
 
@@ -2837,6 +2838,10 @@ def clean_protein(
                                  Modeller cap-hydrogen completion. Defaults
                                  to ff19SB; pass the planned topology protein
                                  force field when it differs.
+        metal_ligands: Residues that bind a metal, as ``{"chain", "resnum",
+                         "icode"}`` records (``prepare_complex`` passes what it
+                         detected). A side chain pdb2pqr moves off the metal is
+                         put back and its hydrogens rebuilt.
         missing_residue_method: How to rebuild requested missing residues.
             ``"none"`` records but does not rebuild internal gaps;
             ``"auto"`` routes short gaps to PDBFixer and longer gaps to
@@ -4079,11 +4084,33 @@ def clean_protein(
                         })
 
                     if amber_output_file.exists():
-                        if requested_protonation_states:
+                        # pdb2pqr flips rings and amides for hydrogen bonds and
+                        # cannot see the metal: it turned 2CBA's zinc-bound
+                        # His94 so that a carbon faced the zinc.
+                        restored_side_chains = []
+                        if metal_ligands:
+                            from mdclaw.structure.metal_site import restore_metal_side_chains
+
+                            restored_side_chains = restore_metal_side_chains(
+                                amber_output_file, pdb2pqr_input_file, metal_ligands)
+                        if restored_side_chains:
+                            result["metal_side_chains_restored"] = restored_side_chains
+                            result["operations"].append({
+                                "step": "metal_side_chain_restoration",
+                                "status": "success",
+                                "details": (
+                                    "side chain(s) moved by pdb2pqr put back on the metal: "
+                                    + ", ".join(
+                                        f"{item['chain']}:{item['resname']}{item['resnum']} "
+                                        f"({item['moved_angstrom']} A)"
+                                        for item in restored_side_chains)),
+                            })
+                        if requested_protonation_states or restored_side_chains:
                             protonation_result = _apply_protonation_states_with_modeller(
                                 amber_output_file,
                                 requested_protonation_states,
                                 ph=ph,
+                                rebuild_residues=restored_side_chains,
                             )
                             if not protonation_result["success"]:
                                 result["errors"].extend(protonation_result["errors"])

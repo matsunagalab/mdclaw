@@ -58,12 +58,24 @@ class TestPipelineMetalDag:
         # The zinc's own cysteines come out as CYM: a cysteine ligating a metal
         # is a thiolate, and preparation assigns that rather than leaving
         # pdb2pqr to decide without knowing the metal is there. 4ZNF is
-        # Cys2His2, so the two histidines are deliberately left alone -- which
-        # nitrogen coordinates decides the tautomer and a distance does not say.
+        # Cys2His2 with both histidines bound through NE2, so their proton is
+        # on ND1 (HID).
         assert " CYM " in merged_text, "the metal's cysteines are thiolates"
         assert result["metal_protonation_applied"], "and the assignment is recorded"
-        assert all(state["state"] == "CYM"
-                   for state in result["metal_protonation_applied"])
+        assert {state["resnum"]: state["state"]
+                for state in result["metal_protonation_applied"]} == {
+                    "5": "CYM", "8": "CYM", "21": "HID", "27": "HID"}
+        # pdb2pqr flips His27 off the zinc; preparation puts it back.
+        import math
+
+        def xyz(line):
+            return [float(line[start:start + 8]) for start in (30, 38, 46)]
+        lines = [line for line in merged_text.splitlines() if line.startswith(("ATOM", "HETATM"))]
+        zinc = next(xyz(line) for line in lines if line[17:20].strip() == "ZN")
+        bound = [math.dist(xyz(line), zinc) for line in lines
+                 if (line[22:26].strip(), line[12:16].strip()) in {
+                     ("5", "SG"), ("8", "SG"), ("21", "NE2"), ("27", "NE2")}]
+        assert len(bound) == 4 and max(bound) < 2.5, bound
 
     def test_step3_topology_builds_with_standard_zinc_ion(self, job_dir):
         """Default OPC water XML provides a bare ZN template."""

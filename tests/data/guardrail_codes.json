@@ -237,6 +237,8 @@
   "metadynamics_shared_bias_mismatch",
   "metadynamics_states_invalid",
   "metadynamics_walkers_incompatible",
+  "metal_ligand_displaced",
+  "metal_ligand_protonation_conflict",
   "minimization_iterations_invalid",
   "minimization_restraint_atoms_invalid",
   "minimized_state_implausible",

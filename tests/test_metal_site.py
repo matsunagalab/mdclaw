@@ -7,9 +7,10 @@ four-cysteine structural zinc with one thiolate and three neutral thiols, and
 across 1 ns the three neutral sulfurs move to 5-12 A while the thiolate holds
 at 2.03 +/- 0.06 A.
 
-What is deliberately *not* assigned matters as much as what is.  A histidine
-ligand is reported and left to propka, because which nitrogen coordinates
-decides the tautomer and a distance does not say.
+A metal-bound histidine has the same problem twice over: propka may protonate the
+nitrogen that binds, and pdb2pqr may flip the ring off the metal (2CBA, 4ZNF).
+What is deliberately *not* assigned matters as much as what is: a histidine whose
+binding nitrogen the deposit leaves in doubt is reported and left alone.
 """
 
 from __future__ import annotations
@@ -22,7 +23,11 @@ gemmi = pytest.importorskip("gemmi")
 
 from mdclaw.structure.metal_site import (  # noqa: E402
     detect_metal_sites,
+    displaced_metal_ligands,
+    protonation_conflicts,
     protonation_states_for_metal_sites,
+    restore_metal_side_chains,
+    undecided_histidines,
 )
 
 DATA = Path(__file__).parent / "data"
@@ -60,24 +65,102 @@ def test_chain_selection_is_honoured():
         ("C", "189", "CYM"), ("C", "192", "CYM"), ("C", "224", "CYM")]
 
 
-def test_a_histidine_ligand_is_reported_and_not_assigned(tmp_path):
-    """Which nitrogen coordinates decides the tautomer; a distance does not say."""
-    lines = [
-        "ATOM      1  ND1 HIS A   1      10.000  10.000  10.000  1.00  0.00           N\n",
-        "ATOM      2  NE2 HIS A   1      12.100  10.000  10.000  1.00  0.00           N\n",
-        "ATOM      3  SG  CYS A   2       8.000   9.000  10.000  1.00  0.00           S\n",
-        "HETATM    4 ZN    ZN A 101       8.200  10.400  10.000  1.00  0.00          ZN\n",
-        "END\n",
-    ]
-    path = tmp_path / "znhis.pdb"
-    path.write_text("".join(lines))
+def atom(serial, name, resname, resnum, xyz, chain="A", element=None):
+    x, y, z = xyz
+    return (f"ATOM  {serial:5d} {name:^4s} {resname} {chain}{resnum:4d}    "
+            f"{x:8.3f}{y:8.3f}{z:8.3f}  1.00  0.00          {(element or name[0]):>2s}\n")
+
+
+def his_ring(serial, resnum, zn_on, metal=(0.0, 0.0, 0.0), sign=1, resname="HIS"):
+    """An idealised imidazole on the x axis with ``zn_on`` 2.1 A from the metal."""
+    far = {"NE2": "ND1", "ND1": "NE2"}
+    rows = {zn_on: (2.1, 0.0), "CE1": (2.9, 1.1), far.get(zn_on, "ND1"): (4.2, 0.7),
+            "CG" if zn_on != "ND1" else "CD2": (4.2, -0.7),
+            "CD2" if zn_on != "ND1" else "CG": (2.9, -1.1)}
+    return [atom(serial + k, name, resname, resnum,
+                 (metal[0] + sign * x, metal[1] + y, metal[2]))
+            for k, (name, (x, y)) in enumerate(rows.items())]
+
+
+@pytest.mark.parametrize("donor, state", [("NE2", "HID"), ("ND1", "HIE")])
+def test_a_histidine_takes_its_proton_on_the_free_nitrogen(tmp_path, donor, state):
+    path = write(tmp_path, "his.pdb", his_ring(1, 10, donor)
+                 + [sg(20, "CYS", 20, -2.3, 0, 0), zinc(21, 0, 0, 0)])
     sites = detect_metal_sites(path)
-    assert len(sites) == 1
-    site = sites[0]
-    assert assigned(sites) == [("A", "2", "CYM")], "the cysteine is assigned"
-    assert [item["resname"] for item in site["deferred_ligands"]] == ["HIS"], \
-        "the histidine is reported, not assigned"
-    assert "other" in site["motif"], site["motif"]
+    assert assigned(sites) == [("A", "10", state), ("A", "20", "CYM")]
+    assert sites[0]["motif"] == "ZN-Cys1+1 other", "the motif counts ligands, not assignments"
+    assert undecided_histidines(sites) == []
+
+
+def test_a_ring_deposited_backwards_is_reported_and_not_assigned(tmp_path):
+    """A carbon nearest the metal: the deposit itself may have the ring flipped."""
+    rows = [atom(1, "CE1", "HIS", 10, (2.0, 0, 0)), atom(2, "NE2", "HIS", 10, (2.8, 1.1, 0)),
+            atom(3, "ND1", "HIS", 10, (2.9, -1.1, 0)), atom(4, "CD2", "HIS", 10, (4.1, 0.7, 0)),
+            atom(5, "CG", "HIS", 10, (4.1, -0.7, 0))]
+    sites = detect_metal_sites(write(tmp_path, "back.pdb", rows + [
+        sg(20, "CYS", 20, -2.3, 0, 0), zinc(21, 0, 0, 0)]))
+    assert assigned(sites) == [("A", "20", "CYM")]
+    assert "ring carbon" in sites[0]["deferred_ligands"][0]["undecided"]
+    assert len(undecided_histidines(sites)) == 1
+
+
+def test_a_histidine_between_two_metals_is_not_assigned(tmp_path):
+    rows = his_ring(1, 10, "NE2") + [
+        zinc(20, 0, 0, 0), zinc(21, 6.2, 1.2, 0, resnum=902),
+        sg(22, "CYS", 20, -2.3, 0, 0), sg(23, "CYS", 30, 8.5, 1.2, 0)]
+    sites = detect_metal_sites(write(tmp_path, "bridge.pdb", rows))
+    assert assigned(sites) == [("A", "20", "CYM"), ("A", "30", "CYM")]
+    assert all("bridges two metals" in line for line in undecided_histidines(sites))
+
+
+@pytest.mark.parametrize("donor, requested, refused", [
+    ("NE2", "HIP", True), ("NE2", "HIE", True), ("NE2", "HID", False),
+    ("ND1", "HIP", True), ("ND1", "HID", True), ("ND1", "HIE", False)])
+def test_a_requested_proton_on_the_bound_nitrogen_is_a_conflict(
+        tmp_path, donor, requested, refused):
+    sites = detect_metal_sites(write(tmp_path, "c.pdb", his_ring(1, 10, donor) + [
+        sg(20, "CYS", 20, -2.3, 0, 0), zinc(21, 0, 0, 0)]))
+    record = [{"chain": "A", "resnum": "10", "icode": "", "state": requested}]
+    assert bool(protonation_conflicts(sites, record)) is refused
+
+
+def test_a_flipped_side_chain_is_put_back_without_its_hydrogens(tmp_path):
+    """The ring goes back on the metal; hydrogens placed for the flip are dropped."""
+    reference = write(tmp_path, "ref.pdb", his_ring(1, 10, "NE2") + his_ring(11, 11, "NE2"))
+    flipped = tmp_path / "flipped.pdb"
+    flipped.write_text("".join(
+        [atom(1, "CA", "HID", 10, (6, 0, 0)), atom(2, "HA", "HID", 10, (6, 1, 0))]
+        # The other nitrogen where NE2 should be: a ring turned over.
+        + his_ring(3, 10, "ND1", resname="HID")
+        + [atom(9, "HD1", "HID", 10, (5, 1, 0))]
+        + his_ring(11, 11, "NE2", resname="HID") + [atom(17, "HD1", "HID", 11, (5, 1, 0))]
+    ) + "END\n")
+    moved = restore_metal_side_chains(flipped, reference, [
+        {"chain": "A", "resnum": "10", "icode": ""}, {"chain": "A", "resnum": "11", "icode": ""}])
+    assert [item["resnum"] for item in moved] == ["10"], "only the residue that moved"
+    rows = {(line[22:26].strip(), line[12:16].strip()): line for line in
+            flipped.read_text().splitlines() if line.startswith("ATOM")}
+    assert float(rows["10", "NE2"][30:38]) == 2.1
+    assert ("10", "HD1") not in rows and ("10", "HA") in rows
+    assert ("11", "HD1") in rows
+
+
+def test_restoring_leaves_an_unmoved_file_untouched(tmp_path):
+    path = write(tmp_path, "same.pdb", his_ring(1, 10, "NE2"))
+    before = path.read_bytes()
+    assert restore_metal_side_chains(path, path, [{"chain": "A", "resnum": "10"}]) == []
+    assert restore_metal_side_chains(path, path, []) == []
+    assert path.read_bytes() == before
+
+
+def test_a_ligand_that_left_the_metal_is_reported(tmp_path):
+    rows = his_ring(1, 10, "NE2") + [sg(20, "CYS", 20, -2.3, 0, 0)]
+    sites = detect_metal_sites(write(tmp_path, "in.pdb", rows + [zinc(21, 0, 0, 0)]))
+    good = write(tmp_path, "good.pdb", rows)
+    assert displaced_metal_ligands(sites, [good]) == []
+    bad = write(tmp_path, "bad.pdb", his_ring(1, 10, "NE2") + [sg(20, "CYS", 20, -2.6, 0, 0)])
+    (item,) = displaced_metal_ligands(sites, [bad])
+    assert (item["resnum"], item["input_angstrom"], item["prepared_angstrom"]) == (20, 2.3, 2.6)
 
 
 # --- what the guard must NOT do ---------------------------------------------

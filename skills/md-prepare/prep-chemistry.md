@@ -130,8 +130,23 @@ Input protonation names are a separate choice. By default they do not override
 the selected baseline, so `no-prediction` really means all-fixed. Add
 `--preserve-input-protonation` only when deposited ASH/GLH/LYN or histidine
 variants are part of the requested chemical state. This switch never controls
-CYX disulfides or metal-site CYM: those come from the disulfide and metal
-coordination contracts and remain structural chemistry in either mode.
+CYX disulfides or the states of metal-bound Cys and His: those come from the
+disulfide and metal coordination contracts and remain structural chemistry in
+either mode.
+
+### Residues that bind a metal
+
+Pass nothing. For Zn, Fe, Cu, Ni, Co, Mn, Cd and the other transition metals it
+detects, `prepare_complex` makes a bound Cys a thiolate (CYM), puts a bound
+His's proton on the nitrogen that does not bind (NE2 bound: HID; ND1 bound:
+HIE), and keeps bound side chains where the input has them. The result lists
+them in `metal_protonation_applied`. Keep the metal's chain in the selection.
+
+- A warning `Metal-bound histidine left to the protonation method` means the
+  input does not show which nitrogen binds. Look at the structure and name the
+  state with `--protonation-states`.
+- `metal_ligand_protonation_conflict`: your requested state puts a proton on the
+  bound nitrogen. Drop that residue and run the same node again.
 
 `--protonation-states` still wins where it is given, so the two combine: ask
 for fixed states, then name the handful of sites that genuinely differ.

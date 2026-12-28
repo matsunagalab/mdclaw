@@ -1854,8 +1854,9 @@ def prepare_complex(
         preserve_input_protonation: Preserve explicit input ASH/GLH/LYN and
                          histidine variants as overrides on the selected
                          baseline. False makes ``standard`` genuinely
-                         all-standard. Structural CYX and metal-site CYM are
-                         derived independently and survive either setting.
+                         all-standard. Structural CYX and the states of
+                         metal-bound CYS and HIS are derived independently and
+                         survive either setting.
         strip_input_caps: Remove ACE/NME terminal caps the deposit arrived
                          with. They are kept by default and counted as protein
                          residues, which is right when the deposit means them;
@@ -2376,7 +2377,11 @@ def prepare_complex(
         from mdclaw.structure.metal_site import (
             detect_metal_sites,
             describe_sites,
+            displaced_metal_ligands,
+            metal_ligand_residues,
+            protonation_conflicts,
             protonation_states_for_metal_sites,
+            undecided_histidines,
         )
         detected_metal_sites = detect_metal_sites(structure_path,
                                                   select_chains=ss_select_chains)
@@ -2704,13 +2709,6 @@ def prepare_complex(
                 "node again.")
             return _refused(result)
 
-        # The selection is delivered and the arguments are accepted: from here
-        # on the node has run, and a failure seals it.
-        if _node_mode:
-            from mdclaw._node import begin_node
-
-            begin_node(job_dir, node_id)
-
         # Which metals survived the split, identified by residue name, chain and
         # number rather than by element: 6W9C chain C carries two zincs, one on
         # the Cys4 site and one shared between three copies at Cys270, and
@@ -2773,6 +2771,52 @@ def prepare_complex(
         result["metal_sites"] = metal_sites
         for line in describe_sites(metal_sites):
             logger.info(f"Metal site: {line}")
+
+        # A proton on the nitrogen that holds the metal is wrong chemistry, not a
+        # choice. Known from the split and the arguments, so the node stays pending.
+        requested_states = []
+        analysis = structure_analysis or {}
+        for generic, histidine in (
+            (protonation_states, dict(histidine_states) if histidine_states else None),
+            (analysis.get("protonation_states"), {
+                f"{item.get('chain')}:{item.get('resnum')}": item.get("state")
+                for item in analysis.get("histidine_states") or []
+                if item.get("chain") and item.get("resnum") and item.get("state")}),
+        ):
+            try:
+                requested_states = _normalize_protonation_state_overrides(
+                    protonation_states=generic or None, histidine_states=histidine or None)
+            except (TypeError, ValueError):
+                requested_states = []          # reported by its own check
+            if requested_states:
+                break
+        conflicts = protonation_conflicts(metal_sites, requested_states)
+        if conflicts:
+            result["errors"].append("Requested histidine state puts a proton on a metal-bound "
+                                    "nitrogen: " + "; ".join(
+                f"{item['residue']} as {item['requested']}, but its {item['binding_nitrogen']} "
+                f"binds {item['metal']}" for item in conflicts))
+            result["code"] = "metal_ligand_protonation_conflict"
+            result["context"] = {"conflicts": conflicts}
+            result["next_action"] = (
+                "Drop " + ", ".join(item["residue"] for item in conflicts)
+                + " from the requested protonation states (the state is then set from the "
+                "nitrogen that binds: " + ", ".join(
+                    f"{item['residue']} {item['required']}" for item in conflicts)
+                + ") and run the same (still pending) node again.")
+            return _refused(result)
+        for line in undecided_histidines(metal_sites):
+            result.setdefault("warnings", []).append(
+                f"Metal-bound histidine left to the protonation method: {line}. Check the "
+                "structure and set it with --protonation-states (HID when NE2 binds, HIE "
+                "when ND1 binds)")
+
+        # The selection is delivered and the arguments are accepted: from here
+        # on the node has run, and a failure seals it.
+        if _node_mode:
+            from mdclaw._node import begin_node
+
+            begin_node(job_dir, node_id)
 
         # Build lookup for chain info
         # Create a lookup from chain_id to all_chain_data (match by chain_id, not index)
@@ -2956,9 +3000,10 @@ def prepare_complex(
                                 sa_histidine_states[f"{chain}:{resnum}"] = state
                         logger.info(f"Using {len(sa_histidine_states)} pre-defined histidine state(s)")
 
-            # Metal-bound cysteines are thiolates. Added last and never over an
-            # explicit choice: a caller who names a residue has decided it, and
-            # the deprotonation here is only for residues nobody spoke for.
+            # Metal-bound cysteines are thiolates, and a bound histidine carries its
+            # proton on the other nitrogen. Added last and never over an explicit
+            # choice: a caller who names a residue has decided it (a choice that
+            # contradicts the metal was refused above).
             if metal_protonation_states:
                 def _site_key(chain, resnum, icode=""):
                     return (str(chain).strip(), str(resnum).strip(),
@@ -2987,7 +3032,7 @@ def prepare_complex(
                         return result
                     sa_histidine_states = None
                     logger.info(
-                        f"Metal coordination: {len(pending)} cysteine(s) assigned "
+                        f"Metal coordination: {len(pending)} ligand(s) assigned "
                         f"{', '.join(sorted({s['state'] for s in pending}))} "
                         f"({', '.join(s['chain'] + ':' + s['resnum'] for s in pending)})"
                     )
@@ -3115,6 +3160,10 @@ def prepare_complex(
                             )
                             if other != protein_file
                         ],
+                        metal_ligands=_states_for_chain(
+                            metal_ligand_residues(metal_sites), component_info.get("author_chain"),
+                            component_info.get("chain_id"),
+                            _window_for_component(split_result, component_info)),
                     )
                     escalation_warnings = [
                         warning
@@ -3160,7 +3209,8 @@ def prepare_complex(
                         # force field's fixed state (campaign failures 2026-09-16
                         # went unnoticed because nothing surfaced HIP/ASH/GLH).
                         for key in ("protonation_method", "protonation_states",
-                                    "histidine_states", "requested_ph"):
+                                    "histidine_states", "requested_ph",
+                                    "metal_side_chains_restored"):
                             if clean_result.get(key) is not None:
                                 protein_result[key] = clean_result[key]
                         protein_result["success"] = True
@@ -3202,6 +3252,24 @@ def prepare_complex(
                     logger.error(f"  ✗ Protein {chain_id} error: {e}")
 
                 result["proteins"].append(protein_result)
+
+            displaced = displaced_metal_ligands(metal_sites, [
+                item["output_file"] for item in result["proteins"]
+                if item.get("success") and item.get("output_file")])
+            if displaced:
+                result["errors"].append("Preparation moved a metal ligand: " + "; ".join(
+                    f"{item['chain']}:{item['resname']}{item['resnum']} {item['atom']} to "
+                    f"{item['metal']} was {item['input_angstrom']} A, now "
+                    f"{item['prepared_angstrom']} A" for item in displaced))
+                result["code"] = "metal_ligand_displaced"
+                result["context"] = {"displaced": displaced}
+                result["next_action"] = (
+                    "Create a new prep node (this one is sealed). If missing residues were "
+                    "rebuilt next to the metal, prepare without them: narrow --residue-ranges, "
+                    "or use --missing-residue-method pdbfixer. If the ligand still moves, "
+                    "report it; do not simulate this structure.")
+                result["overall_status"] = "failed"
+                return result
 
         # Step 4: Rebuild standard DNA/RNA hydrogens during prep. Topology
         # generation deliberately validates atom/H completeness without doing

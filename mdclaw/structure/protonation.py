@@ -526,8 +526,13 @@ def _apply_protonation_states_with_modeller(
     pdb_file: Path,
     protonation_states: list[dict[str, str]],
     ph: float = 7.4,
+    rebuild_residues: Optional[list[dict]] = None,
 ) -> dict:
     """Rebuild user-specified residue protonation states with OpenMM Modeller.
+
+    ``rebuild_residues`` names residues whose side-chain hydrogens were taken
+    off (a side chain put back on its deposited position). They keep the state
+    they have unless ``protonation_states`` names them too.
 
     The input PDB is modified in place.  Residue names are canonicalized only
     transiently so ``Modeller.addHydrogens(variants=...)`` can apply the
@@ -540,7 +545,7 @@ def _apply_protonation_states_with_modeller(
         "errors": [],
         "warnings": [],
     }
-    if not protonation_states:
+    if not protonation_states and not rebuild_residues:
         result["success"] = True
         return result
 
@@ -585,6 +590,22 @@ def _apply_protonation_states_with_modeller(
                 str(getattr(residue, "insertionCode", "") or "").strip(),
             )
             residue_by_site[site] = residue
+
+        rebuild_sites = {
+            (str(item["chain"]).strip(), str(item["resnum"]).strip(),
+             str(item.get("icode") or "").strip())
+            for item in rebuild_residues or []
+        }
+        named = {(str(record["chain"]).strip()[:1], record["resnum"], record.get("icode", ""))
+                 for record in protonation_states}
+        protonation_states = list(protonation_states)
+        for site in sorted(rebuild_sites):
+            residue = residue_by_site.get(site)
+            state = _name_on_disk(on_disk, residue) if residue is not None else None
+            if state in _PROTONATION_STATE_SPECS and (site[0][:1], *site[1:]) not in named:
+                protonation_states.append(
+                    {"chain": site[0], "resnum": site[1], "icode": site[2], "state": state,
+                     "source": "auto_detected"})
 
         variants: list[Optional[str]] = [None] * len(residues)
         matched: dict[int, dict[str, str]] = {}
@@ -654,7 +675,9 @@ def _apply_protonation_states_with_modeller(
             # downstream validates. The atoms alone cannot tell CYX from CYM:
             # their signatures are identical, and a metal-ligating cysteine
             # arriving as CYX would never be stamped.
-            if current_name == state and _atoms_match(spec, atom_names):
+            stripped = (str(residue.chain.id).strip(), str(residue.id).strip(),
+                        str(getattr(residue, "insertionCode", "") or "").strip()) in rebuild_sites
+            if current_name == state and _atoms_match(spec, atom_names) and not stripped:
                 result["applied_states"].append({
                     "chain": record["chain"],
                     "resnum": record["resnum"],
