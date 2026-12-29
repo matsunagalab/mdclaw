@@ -1636,7 +1636,7 @@ def _add_crystal_waters(result: dict, water_plan: dict, *, structure_path: Path,
     return str(waters_pdb)
 
 
-def _record_crystal_waters(result: dict, waters_pdb: Optional[str], chain_mapping_entries, base_dir: Path) -> None:
+def _record_crystal_waters(result: dict, waters_pdb: Optional[str], chain_mapping_entries, record_dir: Path) -> None:
     """Complete the crystal-water record in merged ids and write its artifact.
 
     ``crystal_waters.json`` lists every kept and dropped water; downstream
@@ -1654,7 +1654,7 @@ def _record_crystal_waters(result: dict, waters_pdb: Optional[str], chain_mappin
     for water in (*block["kept"], *block["dropped"]):
         water["oxygen_xyz_angstrom"] = [round(v, 3) for v in water.pop("xyz")]
         water.pop("hydrogens", None)
-    path = base_dir / cw.CRYSTAL_WATERS_FILE
+    path = record_dir / cw.CRYSTAL_WATERS_FILE
     path.write_text(json.dumps({"schema_version": "mdclaw.crystal_waters.v1", **block}, indent=2))
     result["crystal_waters_file"] = str(path)
     if block["kept"] or block["dropped"]:
@@ -3752,8 +3752,10 @@ def prepare_complex(
                         ion_files=result.get("retained_ion_files", split_result.get("ion_files", [])),
                         water_file=waters_pdb,
                     )
+                    # Direct calls may reuse output_dir. Each merge has its own PDB and record.
                     _record_crystal_waters(
-                        result, waters_pdb, merge_result.get("chain_mapping_entries") or [], base_dir)
+                        result, waters_pdb, merge_result.get("chain_mapping_entries") or [],
+                        base_dir if _node_mode else Path(merge_result["output_file"]).parent)
                     chain_identity_map = _enrich_chain_identity_map(
                         merge_result.get("chain_identity_map", {}),
                         prepared_source_index,

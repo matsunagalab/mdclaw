@@ -47,13 +47,19 @@ signature, update the relevant section here and the matching skill examples.
   within 3.2 Å of a retained bare ion of charge +2 or higher, regardless of
   chain. `all` also keeps waters associated with the selected components.
   `none` disables retention. Use this option instead of adding `water` to
-  `--include-types`. Prep adds two H atoms per O, reports clashes and
-  alternative sites, and appends WAT residues to the prepared PDB.
+  `--include-types`. For each water, prep checks all positive-occupancy
+  oxygen positions against the requested mode and rejects clashes. Among
+  eligible positions it prefers higher occupancy, then lower isotropic B
+  factor, then the first altloc label in lexical order. A water with no
+  occupied position is excluded with reason `zero_occupancy`. Prep adds
+  two H atoms per retained O and appends WAT residues to the prepared PDB.
   `crystal_waters.json` records author and merged IDs, oxygen positions,
-  exclusions and reasons. Results and metadata show up to 50 per list.
-  Keep the PDB and its record together. Direct variant calls write a
-  separate `<stem>.crystal_waters.json` per output. A mismatch at preflight
-  returns `crystal_water_record_invalid` and leaves the node pending.
+  altloc, occupancy, B factor, exclusions and reasons. Results and metadata
+  show up to 50 per list. Keep the PDB and its record together. Direct
+  `prepare_complex` calls write the record beside each `merge[_N]/merged.pdb`.
+  Direct variant calls write a separate `<stem>.crystal_waters.json` per
+  output. An incomplete or mismatched record at preflight returns
+  `crystal_water_record_invalid` and leaves the node pending.
   Mutations, phosphorylation and modXNA carry the record forward and drop
   overlapping waters. Fragment and ligand extraction report removal of all
   parent waters. Implicit, vacuum, membrane and FEP/ABFE plans default to
@@ -250,7 +256,12 @@ signature, update the relevant section here and the matching skill examples.
   resolves from the nearest prep ancestor. The solv receipt distinguishes
   crystal waters by zero-based residue position from bulk solvent. Solvation
   checks that their oxygens move with the solute and protects them from
-  periodic overlap removal. `solute_heavy` excludes them. It first tries the requested salt
+  periodic overlap removal. `solute_heavy` excludes them. The solv node
+  records `crystal_waters.count` even when zero. For older solv nodes
+  without a count, the free-energy builders check the record against the
+  original prep PDB so that bulk solvent cannot affect the check. The OpenMM
+  fallback uses Amber water files with ion templates for TIP3P, TIP4P-Ew
+  and SPC/E. The packmol-memgen path first tries the requested salt
   concentration and records a warning if it must rerun packmol-memgen with
   `--salt_override` to satisfy neutralization. Results expose the prepared
   `solute_net_charge_e` and output-PDB `ion_counts` at top level. Before
@@ -434,6 +445,9 @@ signature, update the relevant section here and the matching skill examples.
   each metal. A change of donor residues or loss of a specific crystal water
   warns (`metal_site_coordination_changed`) without failing the node.
   Exchanging the two carboxylate oxygens of one residue gives no warning.
+  Protein nitrogen donors include neutral lysine NZ and unprotonated
+  histidine ring nitrogens. The check uses both histidine tautomer names
+  and explicit ring hydrogens, including for residues exported as HIS.
   `water_model` and `forcefield` default to `None`: in node mode the water
   model is inherited from the solv node (`parameters.water_model_source`)
   and an explicit different value is `solvation_topology_water_model_mismatch`

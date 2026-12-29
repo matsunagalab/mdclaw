@@ -624,7 +624,7 @@ def solvate_structure(
                             "solute_net_charge_e"
                         ),
                         "ion_counts": fallback_result.get("ion_counts"),
-                        "crystal_waters": fallback_result.get("crystal_waters"),
+                        "crystal_waters": fallback_result.get("crystal_waters", {"count": 0}),
                         "total_atoms": fallback_result.get("statistics", {}).get("total_atoms"),
                     },
                     warnings=fallback_result.get("warnings", []))
@@ -1011,7 +1011,7 @@ def solvate_structure(
                         "solute_net_charge_e"
                     ),
                     "ion_counts": result.get("ion_counts"),
-                    "crystal_waters": result.get("crystal_waters"),
+                    "crystal_waters": result.get("crystal_waters", {"count": 0}),
                     "auto_charge_pdb_delta": result.get("auto_charge_pdb_delta"),
                     "auto_charge_pdb_delta_applied": result.get(
                         "auto_charge_pdb_delta_applied"

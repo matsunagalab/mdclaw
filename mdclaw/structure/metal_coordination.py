@@ -32,6 +32,22 @@ SHELL_ANGSTROM = METAL_WATER_ANGSTROM
 _DONOR_ELEMENTS = frozenset({"O", "N", "S", "SE"})
 
 
+def _protein_nitrogen_donors(resname: str, atom_names: set[str]) -> set[str]:
+    """Exclude amide, indole and cationic N. Keep neutral lysine and free His N."""
+    if resname == "LYN":
+        return {"NZ"}
+    if resname not in {"HIS", "NHIS", "CHIS", "HID", "HIE", "HSD", "HSE"}:
+        return set()
+    # OpenMM can write the generic HIS label. Use the ring hydrogens too,
+    # and retain the tautomer information if the writer omitted hydrogens.
+    donors = set()
+    if resname not in {"HID", "HSD"} and "HD1" not in atom_names:
+        donors.add("ND1")
+    if resname not in {"HIE", "HSE"} and "HE2" not in atom_names:
+        donors.add("NE2")
+    return donors
+
+
 def _read(pdb_file: str | Path) -> dict:
     """Residues of an exported PDB, waters apart, and the unit cell."""
     import numpy as np
@@ -53,10 +69,14 @@ def _read(pdb_file: str | Path) -> dict:
             if element in ("H", "D", "EP") or (is_water and element != "O"):
                 continue
             atoms.append((name, element, (float(line[30:38]), float(line[38:46]), float(line[46:54]))))
-        (waters if is_water else residues).append({
+        residue = {
             "ordinal": ordinal, "resname": resname, "atoms": atoms,
             "label": f"{resname} {first[21].strip()}:{first[22:27].strip()}",
-            "size": len(block)})
+            "size": len(block)}
+        if resname.upper() in INSPECTED_PROTEIN_RESNAMES:
+            residue["donor_nitrogens"] = _protein_nitrogen_donors(
+                resname.upper(), {lines[i][12:16].strip() for i in block})
+        (waters if is_water else residues).append(residue)
     cell = None
     for line in lines:
         if line.startswith("CRYST1"):
@@ -89,9 +109,9 @@ def _shells(structure: dict, n_solute: int) -> dict[int, dict]:
     owners, names, points, elements = [], [], [], []
     for position, residue in enumerate(residues):
         for name, element, xyz in residue["atoms"]:
-            # The backbone amide nitrogen is never a metal ligand.
-            if element not in _DONOR_ELEMENTS or (
-                    name == "N" and residue["resname"].upper() in INSPECTED_PROTEIN_RESNAMES):
+            if element not in _DONOR_ELEMENTS:
+                continue
+            if element == "N" and "donor_nitrogens" in residue and name not in residue["donor_nitrogens"]:
                 continue
             owners.append(position)
             elements.append(element)

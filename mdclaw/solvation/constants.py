@@ -20,10 +20,11 @@ from mdclaw.chemistry_constants import (  # noqa: E402
 from mdclaw.forcefield_catalog import LIPID_XML, OPENMM_APP_LIPID_XML
 from mdclaw.forcefield_templates import load_lipid_template_contract
 
+# The Amber variants include ion templates for the solute and added salt.
 OPENMM_FALLBACK_WATER_MAP = {
-    "tip3p": "tip3p.xml",
-    "tip4pew": "tip4pew.xml",
-    "spce": "spce.xml",
+    "tip3p": "amber14/tip3p.xml",
+    "tip4pew": "amber14/tip4pew.xml",
+    "spce": "amber14/spce.xml",
 }
 OPENMM_FALLBACK_WATER_MODELS = set(OPENMM_FALLBACK_WATER_MAP)
 

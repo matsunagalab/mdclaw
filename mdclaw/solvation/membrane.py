@@ -2915,7 +2915,7 @@ def embed_in_membrane(
                 complete_node(job_dir, node_id,
                     artifacts=artifacts,
                     metadata={
-                        "crystal_waters": result.get("crystal_waters"),
+                        "crystal_waters": result.get("crystal_waters", {"count": 0}),
                         "water_model": water_model,
                         "lipid_type": lipids,
                         "is_membrane": True,
@@ -3449,7 +3449,7 @@ def embed_in_membrane(
             complete_node(job_dir, node_id,
                 artifacts=artifacts,
                 metadata={
-                    "crystal_waters": result.get("crystal_waters"),
+                    "crystal_waters": result.get("crystal_waters", {"count": 0}),
                     "water_model": water_model,
                     "lipid_type": lipids,
                     "is_membrane": True,

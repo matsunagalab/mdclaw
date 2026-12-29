@@ -1,7 +1,7 @@
 ---
 title: MDClaw Working Memo
 category: development
-updated: 2026-12-29
+updated: 2026-12-30
 ---
 
 # Working Memo
@@ -13,6 +13,41 @@ add the correction and say what it overturns.
 
 ---
 
+
+## 2026-12-30 — Correct crystal water handling after pre-merge review
+
+The 2026-12-29 free-energy check covered refusal of retained waters. It
+missed a regression when prep kept zero waters. Both builders compared
+bulk solvent with the empty prep record. Solv now records a zero count.
+For older jobs the builders check the record against its own prep PDB.
+Local OPC builds completed for a peptide mutation and for ligand
+decoupling. These tests stopped at topology construction.
+
+- Repeated direct prep calls now keep a separate record in each merge
+  directory. An incomplete record leaves a derived prep pending.
+  A protonated histidine N can no longer hide the loss of the other
+  ring N from a metal site.
+- Among eligible water positions, prep prefers higher occupancy, then
+  lower isotropic B factor. Eight alternate-location and occupancy cases
+  gave the same choices or exclusions in PDB and mmCIF. The OpenMM
+  fallback retained the site waters with Mg, Zn and 8FNS Nd using TIP3P,
+  TIP4P-Ew and SPC/E.
+- On 8FNS, PDB and mmCIF agreed on all oxygen positions for the eight
+  default waters and for all 167 with `--keep-waters all`. The OpenCL
+  rerun with OPC and both 12-6 and 12-6-4 preserved the original water
+  IDs at Nd 201–204. Independent coordinate counts were 7+2, 7+2, 7+2
+  and 8+2 after topo, min and short eq (10,000 NVT and 10,000 NPT
+  steps). The default restraints covered 778 protein atoms and four Nd.
+- For 1UBQ and 3PTB the non-water prep coordinates again matched the
+  main-branch controls. Both Ca waters in 3PTB remained in the shell.
+  Glu77 joined at min and triggered the expected warnings at min and eq.
+- All 28 new regression cases failed before the fixes and passed after
+  them. The 65 focused tests, both OPC pipeline tests and five related
+  server smoke tests passed. The non-slow run had 3,214 passes and
+  18 skips. The macOS Slurm path failure and missing MCP dependency
+  during collection both reproduced on main. The version test passed.
+
+---
 
 ## 2026-12-29 — Correct the ligand count in the solvent-leg receipt
 

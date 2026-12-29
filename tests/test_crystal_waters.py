@@ -370,3 +370,160 @@ def test_recording_failure_cannot_succeed(tmp_path, monkeypatch):
         pdb, dict(success=False, errors=[], warnings=[]), str(tmp_path), "out",
         8, True, False, "Na+", "Cl-", 0, "tip3p", kept_waters={("W", "1", "")})
     assert not result["success"] and "failed water audit" in result["errors"][0]
+
+
+@pytest.mark.parametrize("builder", ["hybrid", "decoupled"])
+def test_bulk_water_passes_free_energy_preflight_with_empty_prep_record(tmp_path, builder):
+    """Legacy solv nodes omitted the count when all deposited waters were excluded."""
+    from mdclaw.fep.abfe import build_decoupled_system
+    from mdclaw.fep.build import build_hybrid_system
+
+    job = str(tmp_path / "job")
+    prep = create_node(job, "prep")["node_id"]
+    solute = _atom_line(1, "CA", "ALA", "A", 1, 0, 0, 0, "C")
+    base = Path(job, "nodes", prep, "artifacts")
+    base.mkdir(parents=True, exist_ok=True)
+    (base / "merged.pdb").write_text(solute)
+    (base / cw.CRYSTAL_WATERS_FILE).write_text(json.dumps({
+        "kept": [], "kept_count": 0, "dropped": [], "dropped_count": 0,
+        "mode": "none", "mode_source": "default for fep", "not_selected_count": 1,
+    }))
+    complete_node(job, prep, artifacts={"merged_pdb": "artifacts/merged.pdb",
+                                       "crystal_waters": "artifacts/crystal_waters.json"})
+    solv = create_node(job, "solv", parent_node_ids=[prep])["node_id"]
+    box = Path(job, "nodes", solv, "artifacts/solvated.pdb")
+    box.parent.mkdir(parents=True, exist_ok=True)
+    box.write_text(solute + _water(1, 15))
+    complete_node(job, solv, artifacts={"solvated_pdb": "artifacts/solvated.pdb"},
+                  metadata={"water_model": "opc", "crystal_waters": None})
+    node = create_node(job, "topo", parent_node_ids=[solv])["node_id"]
+    # Stop at the next guard, before launching either end-state build.
+    if builder == "hybrid":
+        result = build_hybrid_system(job_dir=job, node_id=node, mutation="A:A1A")
+        assert result["code"] == "fep_mutation_spec_invalid", result
+    else:
+        result = build_decoupled_system(job_dir=job, node_id=node)
+        assert result["code"] == "abfe_ligand_not_found", result
+    assert read_node(job, node)["status"] == "pending"
+    assert cw.topology_water_count(box, job, node) == 0
+
+
+@pytest.mark.parametrize("second_mode", [None, "none"])
+def test_direct_prep_keeps_each_merged_water_record(tmp_path, second_mode):
+    from mdclaw.structure.prepare_complex import prepare_complex
+
+    source = tmp_path / "ion.pdb"
+    source.write_text("HETATM    1 ZN    ZN A   1      11.000  12.000  13.000  1.00 20.00          ZN\n"
+                      "HETATM    2  O   HOH B   2      11.000  12.000  15.400  1.00 20.00           O\nEND\n")
+    kwargs = dict(structure_file=str(source), output_dir=str(tmp_path / "out"),
+                  include_types=["ion"], process_proteins=False, process_ligands=False)
+    first = prepare_complex(**kwargs, keep_waters="metal-site")
+    second = prepare_complex(**kwargs, keep_waters=second_mode)
+    assert first["success"] and second["success"]
+    assert first["crystal_waters_file"] != second["crystal_waters_file"]
+    record = cw.prepared_water_record(first["merged_pdb"], None, None, require_record=True)
+    assert record["kept_count"] == 1
+    assert cw.dry_topology_refusal(record)["code"] == "crystal_waters_route_unsupported"
+    later = cw.prepared_water_record(second["merged_pdb"], None, None, require_record=True)
+    assert later["kept_count"] == (0 if second_mode == "none" else 1)
+    assert cw.dry_topology_refusal(later) is None
+
+
+@pytest.mark.parametrize("fault", ["missing_dropped", "wrong_type", "missing_author", "bad_metal", "no_mode_source"])
+def test_incomplete_record_leaves_derived_prep_pending(tmp_path, fault):
+    from mdclaw.structure.phosphorylation import phosphorylate_residues
+
+    src = tmp_path / "ser.pdb"
+    _write_ser_pdb(src)
+    job, prep = _job(tmp_path, src.read_text())
+    path = Path(job, "nodes", prep, "artifacts", cw.CRYSTAL_WATERS_FILE)
+    record = json.loads(path.read_text())
+    if fault == "missing_dropped":
+        del record["dropped"]
+    elif fault == "wrong_type":
+        record["dropped"] = {}
+    elif fault == "missing_author":
+        del record["kept"][0]["author_chain"]
+    elif fault == "bad_metal":
+        record["kept"][0]["metal"] = {"resname": "MG"}
+    else:
+        del record["mode_source"]
+    path.write_text(json.dumps(record))
+    node = create_node(job, "prep", parent_node_ids=[prep])["node_id"]
+    result = phosphorylate_residues(job_dir=job, node_id=node, sites_str="A:65:SEP")
+    assert result.get("code") == "crystal_water_record_invalid" and result["next_action"]
+    assert read_node(job, node)["status"] == "pending"
+
+
+@pytest.mark.parametrize("resname,proton", [("HIE", "HE2"), ("HIS", "HE2"), ("HID", "HD1"), ("HSE", None)])
+def test_protonated_histidine_nitrogen_cannot_mask_a_lost_donor(tmp_path, resname, proton):
+    free, blocked = ("NE2", "ND1") if proton == "HD1" else ("ND1", "NE2")
+
+    def site(path, a, b):
+        path.write_text(_atom_line(1, "ZN", "ZN", "M", 1, 0, 0, 0, "ZN")
+                        + _atom_line(2, free, resname, "A", 3, a, 0, 0, "N")
+                        + _atom_line(3, blocked, resname, "A", 3, b, 0, 0, "N")
+                        + (_atom_line(4, proton, resname, "A", 3, b, 1, 0, "H") if proton else ""))
+        return path
+
+    ref = site(tmp_path / "before.pdb", 2.1, 4)
+    current = site(tmp_path / "after.pdb", 4, 3.05)
+    report = compare_metal_sites(ref, current)["sites"][0]
+    assert report["changed"] and report["donor_residues_lost"] == [f"{resname} A:3"]
+    assert not report["donors"]
+
+
+def test_protein_amide_and_cationic_nitrogens_are_not_metal_donors(tmp_path):
+    path = tmp_path / "site.pdb"
+    atoms = [("ASN", "ND2"), ("GLN", "NE2"), ("LYS", "NZ"), ("ARG", "NH1"),
+             ("TRP", "NE1"), ("HIP", "ND1"), ("LYN", "NZ"), ("LIG", "N1")]
+    path.write_text(_atom_line(1, "ZN", "ZN", "M", 1, 0, 0, 0, "ZN")
+                    + "".join(_atom_line(i, atom, res, "A", i, 2.5, 0, 0, "N")
+                              for i, (res, atom) in enumerate(atoms, 2)))
+    assert compare_metal_sites(path, path)["sites"][0]["donors"] == ["LYN A:8 NZ", "LIG A:9 N1"]
+
+
+@pytest.mark.parametrize("model", ["tip3p", "tip4pew", "spce"])
+@pytest.mark.parametrize("ion", ["MG", "ZN"])
+def test_openmm_fallback_keeps_metal_and_site_water(tmp_path, model, ion):
+    from mdclaw.solvation.water import _solvate_with_openmm
+    from tests.test_openmm_system_server import _hydrogenated_dipeptide
+
+    pdb = _hydrogenated_dipeptide(tmp_path)
+    metal = _atom_line(50, ion, ion, "X", 3, 12.5, 0, 0, ion).replace("ATOM  ", "HETATM")
+    pdb.write_text(pdb.read_text().split("END")[0] + metal + _water(1, 15) + "END\n")
+    result = _solvate_with_openmm(
+        pdb, dict(success=False, errors=[], warnings=[]), str(tmp_path), "box",
+        8, True, True, "Na+", "Cl-", 0.15, model, kept_waters={("W", "1", "")})
+    assert result["success"], result["errors"]
+    assert result["crystal_waters"]["residue_indices"] == [3]
+    assert result["statistics"]["bulk_waters"] > 0
+    assert compare_metal_sites(pdb, result["output_file"])["sites"][0]["crystal_waters_in_shell"] == 1
+
+
+def _water_position(serial, altloc, x, occupancy, b_iso):
+    line = _atom_line(serial, "O", "HOH", "W", 42, x, 0, 0, "O").replace("ATOM  ", "HETATM")
+    return line[:16] + altloc + line[17:54] + f"{occupancy:6.2f}{b_iso:6.2f}" + line[66:]
+
+
+@pytest.mark.parametrize("x_a,occ_a,b_a", [(2.8, .3, 10), (2.8, .5, 40), (4.2, .6, 10),
+                                         (1.0, .6, 10), (2.8, 0, 10)])
+def test_water_altloc_uses_best_eligible_position(tmp_path, x_a, occ_a, b_a):
+    path = tmp_path / "zinc.pdb"
+    path.write_text(_atom_line(1, "ZN", "ZN", "M", 1, 0, 0, 0, "ZN")
+                    + _water_position(2, "A", x_a, occ_a, b_a)
+                    + _water_position(3, "B", 2.4, 1 - occ_a, 20))
+    result = cw.select_crystal_waters(path, [path], mode="metal-site")
+    assert result["found"] == 1
+    assert [w["xyz"] for w in result["kept"]] == [(2.4, 0, 0)]
+    assert result["kept"][0]["altloc"] == "B"
+
+
+@pytest.mark.parametrize("mode", ["metal-site", "all"])
+def test_zero_occupancy_water_is_reported_and_excluded(tmp_path, mode):
+    path = tmp_path / "zinc.pdb"
+    path.write_text(_atom_line(1, "ZN", "ZN", "M", 1, 0, 0, 0, "ZN")
+                    + _water_position(2, " ", 2.4, 0, 10))
+    result = cw.select_crystal_waters(path, [path], mode=mode)
+    assert result["found"] == 1 and not result["kept"]
+    assert result["dropped"][0]["reason"] == "zero_occupancy"
