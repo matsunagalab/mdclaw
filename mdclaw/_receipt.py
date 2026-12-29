@@ -304,6 +304,21 @@ def _facts_prep(result: dict) -> dict:
     return facts
 
 
+def _facts_ligand_prep(result: dict) -> dict:
+    """extract_ligand returns the solvent leg's single ligand as a record."""
+    ligand = result.get("ligand") or {}
+    name = ligand.get("residue_name") or ligand.get("ligand_id")
+    chain = ligand.get("author_chain") or ligand.get("chain_id")
+    resnum = ligand.get("resnum")
+    instance = f"{chain}:{name}:{resnum}" if chain and name and resnum is not None else None
+    return _compact({
+        "ligands": [_compact({"id": ligand.get("ligand_id") or name, "instance": instance,
+                              "net_charge": ligand.get("net_charge")})] if name else [],
+        "atoms": result.get("n_atoms"),
+        "leg_role": result.get("leg_role"),
+    })
+
+
 def _facts_fragment_prep(result: dict) -> dict:
     """extract_tripeptide: the unfolded-state fragment, not a cleaned complex."""
     caps = result.get("caps") if isinstance(result.get("caps"), dict) else {}
@@ -729,6 +744,7 @@ _SUMMARY: dict[str, Callable[[dict, dict], str]] = {
 
 # Tools whose result shape differs from their stage's normal-path tool.
 _TOOL_FACTS: dict[str, tuple[Callable[[dict], dict], Callable[[dict, dict], str]]] = {
+    "extract_ligand": (_facts_ligand_prep, _summary_prep),
     "extract_tripeptide": (_facts_fragment_prep, _summary_fragment_prep),
     "estimate_ddg": (_facts_ddg, _summary_ddg),
 }

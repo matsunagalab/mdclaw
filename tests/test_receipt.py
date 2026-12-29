@@ -254,6 +254,17 @@ class TestCliReceipt:
 
 
 class TestFepDdgReceipts:
+    def test_extracted_ligand_and_crystal_water_counts_are_independent(self):
+        result = {"success": True, "leg_role": "solvent", "n_atoms": 9,
+                  "ligand": {"ligand_id": "LIG", "residue_name": "LIG", "net_charge": 0},
+                  "crystal_waters": {"kept_count": 0, "dropped_in_step": 2}}
+        receipt = build_receipt(tool_name="extract_ligand", node_type="prep", result=result, node_mode=True)
+        assert "1 ligand(s): LIG (+0)" in receipt["summary"]
+        assert "0 crystal waters kept, 2 dropped" in receipt["summary"]
+        assert receipt["facts"]["ligands"] == [{"id": "LIG", "net_charge": 0}]
+        assert receipt["facts"]["atoms"] == 9
+        assert receipt["facts"]["leg_role"] == "solvent"
+
     def test_fragment_prep_receipt_names_the_fragment(self):
         result = {"success": True, "mutation": "A:W6A", "residues": ["A:GLN5", "A:TRP6", "A:LEU7"], "n_residues": 3,
                   "n_atoms": 72, "caps": {"n_terminal": "ACE", "c_terminal": "NME"}, "leg_role": "unfolded",

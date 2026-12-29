@@ -1065,7 +1065,8 @@ Absolute binding free energy of a ligand (`fep/abfe.py`, `fep/decouple.py`,
 - `extract_ligand(ligand)` (`prep` child of the complex's `prep`): the
   ligand's atoms by residue name and number (merge relabels chains; `--ligand`
   accepts the author chain), its `ligand_chemistry` record, `leg_role =
-  solvent`.
+  solvent`. The receipt lists only the extracted ligand in
+  `applied.facts.ligands`, using the author chain for its instance when available.
 - `estimate_binding_dg(...)` (`comparison` analyze over two `analyze_fep`
   nodes; legs identified from each leg's manifest): `dG_bind = dG_solvent -
   dG_complex + dG_restraint - kT ln(sigma)` with the analytic Boresch term

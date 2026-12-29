@@ -330,6 +330,24 @@ def test_extract_ligand_derives_the_solvent_leg_prep(tmp_path):
     assert refused["code"] == "abfe_ligand_prep_required" and "--abandon" in refused["hints"][-1]
 
 
+def test_extract_ligand_cli_receipt_counts_only_the_selected_ligand(tmp_path, capsys):
+    from mdclaw._cli import main
+    from mdclaw._node import create_node
+
+    job, _, prep = _job_with_complex_prep(tmp_path)
+    node = create_node(str(job), "prep", parent_node_ids=[prep])["node_id"]
+    with pytest.raises(SystemExit) as exit_info:
+        main(["--job-dir", str(job), "--node-id", node, "extract_ligand", "--ligand", "A:GOL:483"])
+    assert exit_info.value.code == 0, capsys.readouterr().out
+    output = json.loads(capsys.readouterr().out)
+    saved = json.loads((job / "nodes" / node / "result.json").read_text())
+    for result in (output, saved):
+        receipt = result["applied"]
+        assert "1 ligand(s): GOL (+0)" in receipt["summary"]
+        assert receipt["summary"] in result["message"]
+        assert receipt["facts"]["ligands"] == [{"id": "GOL", "instance": "A:GOL:483", "net_charge": 0}]
+
+
 def test_restraint_topology_hangs_under_eq_and_unrestrained_complex_refuses_fep(tmp_path):
     from mdclaw._node import create_node, resolve_node_inputs
 

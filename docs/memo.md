@@ -14,6 +14,17 @@ add the correction and say what it overturns.
 ---
 
 
+## 2026-12-29 — Correct the ligand count in the solvent-leg receipt
+
+`extract_ligand` returns one `ligand` record. The complex prep receipt looked
+for a `ligands` list and reported zero. Two regression tests reproduced the
+error with and without crystal waters. The corrected CLI and saved result
+both reported one neutral nine-atom ligand and two waters dropped in the
+ethanol fixture, with explicit and automatic ligand selection. The extracted
+PDB matched the pre-fix output byte for byte.
+
+---
+
 ## 2026-12-29 — Retain first-shell crystal waters in aqueous preparation
 
 This overturns the 2026-09-26 decision to leave crystal waters out of scope.
