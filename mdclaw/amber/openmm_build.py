@@ -51,6 +51,7 @@ from mdclaw._common import (  # noqa: E402
 )
 from mdclaw._lock import file_lock  # noqa: E402
 from mdclaw import forcefield_catalog as _ff_catalog  # noqa: E402
+from mdclaw.forcefield_catalog import standard_ion_residue_templates as _standard_ion_residue_templates  # noqa: E402
 from mdclaw.chemistry_constants import AMBER_RESTORED_VARIANT_BASES  # noqa: E402
 from mdclaw.forcefield_templates import (  # noqa: E402
     load_lipid_template_contract,
@@ -241,18 +242,6 @@ def _system_net_charge_e(system: Any) -> float | None:
             total += float(charge.value_in_unit(unit.elementary_charge))
         return total
     return None
-
-
-def _standard_ion_residue_templates(topology: Any, water_model: str | None) -> dict:
-    """Pin monoatomic standard ions to their exact water-XML templates."""
-    supported = _ff_catalog.standard_ion_resnames_for_water(water_model)
-    if not supported:
-        return {}
-    return {
-        residue: residue.name
-        for residue in topology.residues()
-        if residue.name in supported and sum(1 for _ in residue.atoms()) == 1
-    }
 
 
 def _create_system_with_residue_templates(

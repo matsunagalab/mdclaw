@@ -188,8 +188,8 @@ GUARDRAIL_CODES: dict[str, str] = {
     "disulfide_site_not_selected": "A declared --disulfide-pairs cysteine is not in the selected chains/ranges; name it as <chain>:<resnum> of a selected chain or drop the pair, then run the same (still pending) node again.",
     "residue_range_endpoint_unobserved": "A requested range ends in residues the deposit does not resolve and nothing would build them; ask for the observed span the error names (or --build-terminal-missing-residues for up to 10 residues at a true chain end), then run the same (still pending) node again.",
     "crystal_waters_unsupported": "Remove water from --include-types. Use prepare_complex --keep-waters none, metal-site (default) or all.",
-    "crystal_water_record_invalid": "Restore the matching prep structure and crystal water record or branch from a new prep.",
-    "crystal_waters_route_unsupported": "Use prepare_complex --keep-waters none for implicit, vacuum, membrane and free-energy jobs.",
+    "crystal_water_record_invalid": "Restore the PDB and its matching prep or solvation record, or branch from a new prep.",
+    "crystal_waters_route_unsupported": "Use prepare_complex --keep-waters none for implicit, vacuum, membrane and free-energy jobs. Skip solv for implicit and vacuum builds.",
     "crystal_waters_tool_unsupported": "Use --drop-crystal-waters for membrane embedding or branch from prepare_complex --keep-waters none for FEP and ABFE.",
     "crystal_water_site_clash": "A metal-bound water overlapped the prepared solute and was excluded. Inspect the site.",
     "metal_site_coordination_changed": "Review the metal site against prep before interpreting the simulation.",
@@ -455,7 +455,7 @@ GUARDRAIL_CODES: dict[str, str] = {
     "implicit_solvent_topology_mismatch": "Match the run-time implicit solvent to the topology build.",
     "implicit_solvent_xml_ambiguous": "Implicit-solvent XML is ambiguous; disambiguate the inputs.",
     "implicit_solvent_xml_missing": "Provide the implicit-solvent XML input.",
-    "implicit_solvent_explicit_box_conflict": "Implicit solvent conflicts with an explicit box; choose one regime.",
+    "implicit_solvent_explicit_box_conflict": "Use a periodic topology for an explicit box or build directly from prep for implicit solvent or vacuum.",
 
     # --- topology / system build ---
     "missing_xml_topology_inputs": "Run or repair the topo node that emits the XML triple.",

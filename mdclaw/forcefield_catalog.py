@@ -17,7 +17,7 @@ the legacy ``leaprc.*`` paths are kept here as informational metadata only.
 import os
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal, Optional, Union
+from typing import Any, Literal, Optional, Union
 
 from mdclaw._common import create_guardrail_result, normalize_choice
 from mdclaw.chemistry_constants import (
@@ -793,6 +793,18 @@ def standard_ion_resnames_for_water(water: Optional[str]) -> frozenset[str]:
     return STANDARD_ION_RESNAMES_BY_WATER.get(canon, frozenset())
 
 
+def standard_ion_residue_templates(topology: Any, water_model: str | None) -> dict:
+    """Pin monoatomic standard ions to their exact water-XML templates."""
+    supported = standard_ion_resnames_for_water(water_model)
+    if not supported:
+        return {}
+    return {
+        residue: residue.name
+        for residue in topology.residues()
+        if residue.name in supported and sum(1 for _ in residue.atoms()) == 1
+    }
+
+
 def water_model_supports_standard_ion(water: Optional[str], resname: str) -> bool:
     """Return True when ``resname`` is a bare ion template for ``water``."""
     return str(resname or "").strip() in standard_ion_resnames_for_water(water)
@@ -823,5 +835,6 @@ __all__ = [
     "resolve_xml_bundle",
     "resolve_internal_frcmod_path",
     "standard_ion_resnames_for_water",
+    "standard_ion_residue_templates",
     "water_model_supports_standard_ion",
 ]

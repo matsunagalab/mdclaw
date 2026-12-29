@@ -14,6 +14,7 @@ from mdclaw._common import (
     create_validation_error_from_guardrails,
     generate_job_id,
     guardrail_messages,
+    sha256_file,
     split_guardrail_results,
 )
 from mdclaw._common import get_timeout, installed_version
@@ -21,6 +22,7 @@ from mdclaw.chemistry_constants import (  # noqa: E402
     CANONICAL_WATER_MODELS,
 )
 from mdclaw._tool_meta import node_tool
+from mdclaw.forcefield_catalog import standard_ion_residue_templates
 from mdclaw.solvation.box import (
     _write_box_dimensions_json,
     extract_box_size_from_cryst1,
@@ -109,12 +111,21 @@ def _record_waters(result: dict, input_pdb: Path, output_pdb: Path, kept_waters:
     """
     kept = water_residue_indices(input_pdb, kept_waters) if kept_waters else []
     total = len(water_residue_indices(output_pdb))
+    result["output_pdb_sha256"] = sha256_file(output_pdb)
     result.setdefault("statistics", {})["bulk_waters"] = total - len(kept)
     if not kept_waters:
         return
     result["statistics"]["crystal_waters"] = len(kept)
     result["crystal_waters"] = {"count": len(kept), "recorded_by_prep": len(kept_waters),
                                 "residue_indices": kept}
+
+
+def _write_solvation_metadata(out_dir: Path, result: dict) -> None:
+    """Persist an explicit zero in dry records without changing the CLI receipt."""
+    metadata = dict(result)
+    if result["success"]:
+        metadata.setdefault("crystal_waters", {"count": 0})
+    (out_dir / "solvation_metadata.json").write_text(json.dumps(metadata, indent=2, default=str))
 
 
 def _solvate_with_openmm(
@@ -173,9 +184,12 @@ def _solvate_with_openmm(
 
         solute_residues = modeller.topology.getNumResidues()
         if kept_waters:
-            modeller.addExtraParticles(ff)     # a 4-site water needs its M site here
+            # A four-site water needs its M site before adding bulk water.
+            modeller.addExtraParticles(
+                ff, residueTemplates=standard_ion_residue_templates(modeller.topology, water_model))
 
-        # Add solvent with padding
+        # Modeller rebuilds the topology. Resolve templates on the current
+        # residue objects at each step so e.g. FE and FE2 retain their charges.
         padding_nm = dist / 10.0  # Convert Angstrom to nm
         modeller.addSolvent(
             ff,
@@ -185,6 +199,7 @@ def _solvate_with_openmm(
             positiveIon=salt_c,
             negativeIon=salt_a,
             neutralize=salt,
+            residueTemplates=standard_ion_residue_templates(modeller.topology, water_model),
         )
 
         if kept_waters:
@@ -250,8 +265,7 @@ def _solvate_with_openmm(
         _record_waters(result, pdb_path, output_file, kept_waters or set())
         result["ion_counts"] = _count_requested_ions(output_file, salt_c, salt_a)
         result["warnings"].append("Used OpenMM fallback (packmol-memgen not available)")
-        if kept_waters:
-            (out_dir / "solvation_metadata.json").write_text(json.dumps(result, indent=2))
+        _write_solvation_metadata(out_dir, result)
         logger.info(f"OpenMM solvation complete: {output_file}")
 
     except Exception as e:
@@ -974,9 +988,8 @@ def solvate_structure(
             result["errors"].append("Hint: Solvation timed out. Try reducing box size or simplifying the structure.")
     
     # Save metadata
-    metadata_file = out_dir / "solvation_metadata.json"
     try:
-        metadata_file.write_text(json.dumps(result, indent=2, default=str))
+        _write_solvation_metadata(out_dir, result)
     except OSError as exc:
         result["success"] = False
         result["errors"].append(f"Could not save solvation metadata: {exc}")

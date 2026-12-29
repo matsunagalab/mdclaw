@@ -273,7 +273,7 @@ def build_openmm_system(
         },
     }
 
-    from mdclaw.structure.crystal_waters import dry_topology_refusal, prepared_water_record
+    from mdclaw.structure.crystal_waters import dry_topology_refusal, topology_water_record
 
     _node_mode = bool(job_dir and node_id)
     dry = (nonbonded_method in ("NoCutoff", "CutoffNonPeriodic")
@@ -370,8 +370,8 @@ def build_openmm_system(
                     "simulate another water model, solvate a new solv node with it first."),
             })
 
-        if dry and not solvation_node_id:
-            water_record = prepared_water_record(pdb_file, job_dir, node_id)
+        if dry and pdb_file:
+            water_record = topology_water_record(pdb_file, job_dir, node_id)
             refusal = dry_topology_refusal(water_record)
             if refusal:
                 return _emit_failure(refusal)
@@ -487,7 +487,7 @@ def build_openmm_system(
         })
 
     if dry and not _node_mode:
-        water_record = prepared_water_record(pdb_path, job_dir, node_id)
+        water_record = topology_water_record(pdb_path, job_dir, node_id)
         refusal = dry_topology_refusal(water_record)
         if refusal:
             return _emit_failure(refusal)

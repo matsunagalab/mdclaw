@@ -14,6 +14,57 @@ add the correction and say what it overturns.
 ---
 
 
+## 2026-12-30 — Recheck crystal waters across topology routes and metal sites
+
+The second review found that a topology could combine implicit solvent
+with a box containing one Ca-bound water and 1,734 bulk waters. Both
+builders now check the input stage before a nonperiodic build. The same
+OBC2 request from either prep or solv left the topology pending.
+
+- Solvation records the output PDB digest. Both free-energy builders
+  refused a copied OPC box containing a retained water, including the
+  A3G hybrid build that had previously run to completion. Older records
+  work after a directory move with the original PDB basename. Malformed
+  counts and inconsistent residue positions fail validation.
+- Mutations and phosphorylation use distinct output names on reuse and
+  check the parent PDB before starting a child. Numeric workflow step
+  counts in custom plans no longer interfere with route detection.
+- Each alternate water position competes at its own occupancy and B
+  factor. Using PDB precision for both partners kept the 3.200 Å boundary
+  consistent. PDB and mmCIF agreed on the eight default waters and all
+  167 waters of 8FNS. Site reports now track gains as well as losses,
+  including a water that starts bridging two metals.
+- The OpenMM fallback matched ion templates on each new topology.
+  With and without a prepared water, FE and FE2 required three and two
+  chloride ions respectively for TIP3P, TIP4P-Ew and SPC/E. For 1UBQ
+  and 3PTB, non-water prep coordinates matched main and the water-free
+  controls. Both Ca waters in 3PTB stayed bound through short eq. Glu77
+  joined the site at min and triggered the expected warning.
+
+The earlier 8FNS result below describes one run. A repeat with OPC on
+OpenCL showed why the site check must remain advisory. Both 12-6 and
+12-6-4 had 7+2, 7+2, 7+2 and 8+2 protein and water oxygens at Nd 201–204
+through min. After 10,000 NVT and 10,000 NPT steps, 12-6 kept all eight
+waters. In 12-6-4, water 342 moved from 2.529 Å at min to 4.173 Å from
+Nd 204, leaving 8+1 with no change in protein donors. The warning matched
+an independent count from the saved state. Repeating eq from that same
+min state with the same seed gave 2.544 Å and 8+2. A second full run
+from source retained the original eight waters through both eq branches
+(2.576 Å for water 342 in 12-6-4). The prep and solv PDBs and both
+serialized systems matched the previous revision byte for byte. The
+default restraints covered 778 protein atoms and four Nd ions. No water
+was restrained. One endpoint cannot establish long-term retention.
+
+All 50 added regression cases failed on `9b7ce2e8` and passed after the
+fixes, alongside the 65 existing focused tests. Both OPC pipelines,
+five related smoke tests and five 12-6-4 force comparisons against
+tleap and ParmEd passed. CLI discovery and lint passed. The non-slow
+suite had 3,264 passes, 18 skips, one failure in the macOS Slurm path
+test and one collection error from the missing MCP dependency. Both
+issues reproduced on main. The version test passed.
+
+---
+
 ## 2026-12-30 — Correct crystal water handling after pre-merge review
 
 The 2026-12-29 free-energy check covered refusal of retained waters. It

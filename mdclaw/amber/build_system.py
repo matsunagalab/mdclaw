@@ -640,12 +640,13 @@ def build_amber_system(
             "errors": [
                 "implicit_solvent and box_dimensions are mutually exclusive."
             ],
+            "next_action": "Remove --implicit-solvent for this box, or build directly from a prep "
+                           "with --keep-waters none and skip solv.",
             "warnings": [],
         }
-        if job_dir and node_id:
-            from mdclaw._node import fail_node
-            fail_node(job_dir, node_id, errors=blocked["errors"])
-        return blocked
+        from mdclaw._node import fail_node_from_result
+
+        return fail_node_from_result(job_dir, node_id, blocked)
 
     # Normalize the GB model name against the catalog. Unknown / typo'd
     # names fail-fast with a structured code so callers can surface a
@@ -688,9 +689,9 @@ def build_amber_system(
         else ("implicit" if canonical_implicit_solvent else "vacuum")
     )
     if solvent_type != "explicit":
-        from mdclaw.structure.crystal_waters import dry_topology_refusal, prepared_water_record
+        from mdclaw.structure.crystal_waters import dry_topology_refusal, topology_water_record
 
-        refusal = dry_topology_refusal(prepared_water_record(pdb_path, job_dir, node_id))
+        refusal = dry_topology_refusal(topology_water_record(pdb_path, job_dir, node_id))
         if refusal:
             from mdclaw._node import fail_node_from_result
 

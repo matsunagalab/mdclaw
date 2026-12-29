@@ -896,7 +896,7 @@ def phosphorylate_residues(
         result["errors"].append(f"Input PDB file not found: {pdb_file}")
         return result
 
-    from mdclaw.structure.crystal_waters import derive_water_record, prepared_water_record
+    from mdclaw.structure.crystal_waters import derive_water_record, prepared_water_record, variant_output_path
 
     water_record = prepared_water_record(pdb_path, job_dir, node_id)
     if "refusal" in water_record:
@@ -917,7 +917,7 @@ def phosphorylate_residues(
     ensure_directory(base_dir)
 
     pref = f"{name}_" if name else ""
-    output_path = (base_dir / f"{pref}phosphorylated.pdb").resolve()
+    output_path = variant_output_path(base_dir, f"{pref}phosphorylated", node_mode=_node_mode)
 
     edit_result = _apply_phosphorylation_to_pdb(
         pdb_path, output_path, resolved_sites

@@ -328,7 +328,7 @@ def create_mutated_structure(
             )
         return result
 
-    from mdclaw.structure.crystal_waters import derive_water_record, prepared_water_record
+    from mdclaw.structure.crystal_waters import derive_water_record, prepared_water_record, variant_output_path
 
     water_record = prepared_water_record(pdb_path, job_dir, node_id)
     if "refusal" in water_record:
@@ -365,7 +365,7 @@ def create_mutated_structure(
                 fail_node(job_dir, node_id, errors=result["errors"])
             return result
 
-    output_path = (base_dir / f"{pref}mutated.pdb").resolve()
+    output_path = variant_output_path(base_dir, f"{pref}mutated", node_mode=_node_mode)
 
     from mdclaw.sidechain_packer import run_hpacker_mutation
 

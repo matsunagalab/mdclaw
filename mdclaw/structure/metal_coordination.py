@@ -168,6 +168,10 @@ def compare_metal_sites(reference_pdb: str | Path, current_pdb: str | Path,
         return report
 
     before, after = _shells(reference, n_solute), _shells(current, n_solute)
+    # A prepared water can bridge two sites, transfer to another site, or
+    # enter the first shell for the first time. Bulk water follows the prep
+    # prefix and must never stand in for a missing crystal water.
+    crystal = {w["ordinal"] for w in reference["waters"]} if waters_expected else set()
     for position, old in before.items():
         new = after.get(position)
         label = reference["residues"][position]["label"]
@@ -182,24 +186,27 @@ def compare_metal_sites(reference_pdb: str | Path, current_pdb: str | Path,
 
         lost = old["in_shell"].keys() - new["in_shell"].keys()
         gained = new["in_shell"].keys() - old["in_shell"].keys()
-        # A bulk replacement must not hide loss of the original water.
-        original = set(old["waters"]) if waters_expected else set()
-        missing = sorted(original.difference(new["waters"]))
+        original = crystal.intersection(old["waters"])
+        present = crystal.intersection(new["waters"])
+        missing = sorted(original - present)
+        added = sorted(present - original)
         site = {
             "metal": label,
             "solute_donor_atoms": {"prepared": sum(map(len, old["in_shell"].values())),
                                    "current": sum(map(len, new["in_shell"].values()))},
             "waters": {"prepared": len(old["waters"]), "current": len(new["waters"])},
             "protein_oxygens": {"prepared": old["protein_oxygens"], "current": new["protein_oxygens"]},
-            "crystal_waters_in_shell": len(original) - len(missing),
+            "crystal_waters_in_shell": len(present),
             "crystal_water_residue_indices_lost": missing,
+            "crystal_water_residue_indices_gained": added,
             "donors": [f"{reference['residues'][o]['label']} {'/'.join(names)}"
                        for o, names in sorted(new["in_shell"].items())],
             "donor_residues_gained": spelled(gained),
             "donor_residues_lost": spelled(lost),
             "waters_lost": len(missing),
+            "waters_gained": len(added),
         }
-        site["changed"] = bool(gained or lost or site["waters_lost"])
+        site["changed"] = bool(gained or lost or missing or added)
         report["sites"].append(site)
     return report
 
@@ -244,6 +251,8 @@ def record_metal_coordination(result: dict, current_pdb: Optional[str], *,
             changes.append("lost " + ", ".join(site["donor_residues_lost"]))
         if site["waters_lost"]:
             changes.append(f"lost {site['waters_lost']} of {site['waters']['prepared']} crystal water(s)")
+        if site["waters_gained"]:
+            changes.append(f"gained {site['waters_gained']} crystal water(s)")
         result.setdefault("warnings", []).append(
             f"{code}: {site['metal']} {'; '.join(changes)} compared with the prepared structure "
             f"(shell {SHELL_ANGSTROM} A). Check the site before reading anything from it.")
