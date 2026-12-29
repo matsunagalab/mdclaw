@@ -273,7 +273,12 @@ def build_openmm_system(
         },
     }
 
+    from mdclaw.structure.crystal_waters import dry_topology_refusal, prepared_water_record
+
     _node_mode = bool(job_dir and node_id)
+    dry = (nonbonded_method in ("NoCutoff", "CutoffNonPeriodic")
+           or implicit_solvent or _detect_implicit_solvent_xml(forcefield_xml or [])[0])
+    water_record = {}
 
     # Helper that surfaces a structured error AND, when running under a node,
     # marks the node as failed so the DAG never sees a half-built artifact.
@@ -365,6 +370,11 @@ def build_openmm_system(
                     "simulate another water model, solvate a new solv node with it first."),
             })
 
+        if dry and not solvation_node_id:
+            water_record = prepared_water_record(pdb_file, job_dir, node_id)
+            refusal = dry_topology_refusal(water_record)
+            if refusal:
+                return _emit_failure(refusal)
         out_dir = (Path(job_dir) / "nodes" / node_id / "artifacts").resolve()
         out_dir.mkdir(parents=True, exist_ok=True)
         begin_node(job_dir, node_id)
@@ -475,6 +485,21 @@ def build_openmm_system(
             **result,
             "code": "openmm_version_too_old",
         })
+
+    if dry and not _node_mode:
+        water_record = prepared_water_record(pdb_path, job_dir, node_id)
+        refusal = dry_topology_refusal(water_record)
+        if refusal:
+            return _emit_failure(refusal)
+    # A user-supplied nonperiodic water cluster is a valid custom XML
+    # system. Only strip the default waters in an unsolvated prep.
+    if dry and water_record.get("kept"):
+        from mdclaw.amber.water_utils import dry_topology_input
+
+        try:
+            pdb_path = dry_topology_input(result, pdb_path, out_dir / f"{output_name}.dry.pdb")
+        except OSError as exc:
+            return _emit_failure({**result, "errors": [str(exc)]})
 
     system_xml_file = out_dir / f"{output_name}.system.xml"
     topology_pdb_file = out_dir / f"{output_name}.topology.pdb"
@@ -956,6 +981,10 @@ def build_openmm_system(
     # Amber force field.
     result["forcefield_provenance"].setdefault(
         "openmm_xml", list(forcefield_xml))
+    if _node_mode:
+        from mdclaw.structure.metal_coordination import record_metal_coordination
+
+        record_metal_coordination(result, str(topology_pdb_file), job_dir=job_dir, node_id=node_id)
     metadata_file = out_dir / "amber_metadata.json"
     result["amber_metadata"] = str(metadata_file)
     metadata_file.write_text(json.dumps(result, indent=2, default=str))
@@ -982,6 +1011,8 @@ def build_openmm_system(
             warnings=result.get("warnings") or None,
             artifacts=artifacts,
             metadata={
+                "metal_coordination": result.get("metal_coordination"),
+                "crystal_waters": result.get("crystal_waters"),
                 "system_artifact_kind": "openmm_system_xml",
                 "forcefield_provenance": provenance,
                 "forcefield_xml": list(forcefield_xml),

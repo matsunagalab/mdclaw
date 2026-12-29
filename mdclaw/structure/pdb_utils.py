@@ -590,6 +590,8 @@ def _pdb_residue_blocks(lines: list[str]) -> list[list[int]]:
     blocks: list[list[int]] = []
     marker = None
     for index, line in enumerate(lines):
+        if line.startswith("TER"):
+            marker = None
         if not line.startswith(("ATOM  ", "HETATM")):
             continue
         padded = line.ljust(27)
@@ -625,6 +627,7 @@ def restore_solute_identity_by_prefix(
     source_pdb: str | Path,
     *,
     restore_numbering: bool = True,
+    kept_waters: Optional[set[tuple[str, str, str]]] = None,
 ) -> Optional[str]:
     """Put a solute's identity back onto the leading residues of a solvated file.
 
@@ -671,6 +674,12 @@ def restore_solute_identity_by_prefix(
     overlay is refused, because a silent off-by-one smears names down the rest of
     the chain.
 
+    ``kept_waters`` names, as ``(chain, number, icode)`` of the source, the
+    crystal waters prep recorded. A water anywhere else in the source is still
+    refused. Because a bulk water looks just like a kept one, each kept water
+    must also sit where the rest of the solute says it should: the writer moves
+    the solute as one rigid translation.
+
     Returns the rewritten text, or ``None`` when the source cannot be read, the
     target holds fewer residues than the source, or a residue disagrees.
     """
@@ -688,6 +697,11 @@ def restore_solute_identity_by_prefix(
             "that solute with solvent appended.",
             source_pdb, len(src_blocks), len(tgt_blocks))
         return None
+    def _first_xyz(lines: list[str], block: list[int]) -> tuple[float, ...]:
+        line = lines[block[0]]
+        return tuple(float(line[a:a + 8]) for a in (30, 38, 46))
+
+    shift: Optional[tuple[float, ...]] = None
     for ordinal, (src_block, tgt_block) in enumerate(zip(src_blocks, tgt_blocks), 1):
         src_names = _heavy_atom_names(src_lines, src_block)
         tgt_names = _heavy_atom_names(out_lines, tgt_block)
@@ -703,7 +717,20 @@ def restore_solute_identity_by_prefix(
                 "atom(s) in the source and %d in the written file.",
                 source_pdb, ordinal, len(src_block), len(tgt_block))
             return None
-        if out_lines[tgt_block[0]].ljust(21)[17:20].strip().upper() in WATER_NAMES:
+        kept_water = False
+        if kept_waters:
+            head = src_lines[src_block[0]].ljust(27)
+            kept_water = (head[17:20].strip().upper() in WATER_NAMES
+                          and (head[21], head[22:26].strip(), head[26].strip()) in kept_waters)
+            moved = tuple(t - s for s, t in zip(_first_xyz(src_lines, src_block),
+                                                _first_xyz(out_lines, tgt_block)))
+            shift = shift or moved
+            if kept_water and max(abs(a - b) for a, b in zip(moved, shift)) > 0.1:
+                logger.warning(
+                    "Not restoring solute identity from %s: crystal water %s is not at its "
+                    "prepared position in the written file.", source_pdb, head[17:27])
+                return None
+        if (out_lines[tgt_block[0]].ljust(21)[17:20].strip().upper() in WATER_NAMES) != kept_water:
             logger.warning(
                 "Not restoring solute identity from %s: residue %d of the "
                 "written file is %s, so the solute prefix has run into the "

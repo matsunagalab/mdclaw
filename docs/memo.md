@@ -14,6 +14,43 @@ add the correction and say what it overturns.
 ---
 
 
+## 2026-12-29 — Retain first-shell crystal waters in aqueous preparation
+
+This overturns the 2026-09-26 decision to leave crystal waters out of scope.
+Discarding the first shell left room for side chains during the short unrestrained
+topology minimization. Later restraints could hold a changed site in place.
+Prep now defaults to `--keep-waters metal-site` for ordinary explicit solvent.
+It tracks the identity of water oxygens within 3.2 Å of retained multivalent ions.
+Implicit, vacuum, membrane and free-energy plans omit them. The default heavy
+solute restraints exclude them.
+
+- Local OpenCL runs on 8FNS retained 8 of 167 deposited waters. Both PDB and
+  mmCIF gave identical IDs and O positions, including all 167 with `all`.
+  Restricting the ownership check to the same alternate locations as the split
+  fixed two spurious exclusions (301 and 305).
+- With OPC, both 12-6 and 12-6-4 retained 7+2, 7+2, 7+2 and 8+2 protein and
+  water oxygens at Nd 201–204 after topology, minimization and short
+  equilibration (10,000 steps each of NVT and NPT). These endpoint counts
+  do not establish long-term stability.
+- Non-water prep labels and coordinates matched the main branch for 1UBQ
+  (1,231 atoms) and 3PTB (protein and Ca, 3,222 atoms). 3PTB kept waters
+  711 and 714 through short equilibration. Glu77 entered the shell at min,
+  triggering the advisory warning at min and eq. On main, Glu77 had already
+  entered at topology. Keeping the two waters did not prevent this change.
+- A POPC/OPC embedding check on the wet 8FNS input refused before execution.
+  Retrying with `--drop-crystal-waters` recorded eight removals on the same
+  solv node. This exercised input handling only.
+- The 8FNS L44A branch retained all eight waters. Phosphorylating Thr41
+  excluded only water 345 due to a clash. Tripeptide extraction recorded
+  eight removals. Both free-energy builders refused the OPC box prepared
+  with all 167 waters and left the topology pending.
+- The non-slow suite in UTF-8 mode had 3,185 passes, 18 skips, one macOS
+  Slurm path failure also reproduced on main, and one collection error
+  due to the missing MCP package. All 38 focused cases, five related smoke
+  tests and the separate local calcium/OPC pipeline test passed.
+
+---
+
 ## 2026-12-29 — Shared RIKYU SIF replaced with v0.6.16; 12-6-4 passes on CUDA
 
 - `/data1/$PROJECT/mdclaw.sif` -> `sif/mdclaw-0.6.16-d1c620d7-arm64-cuda13.sif`

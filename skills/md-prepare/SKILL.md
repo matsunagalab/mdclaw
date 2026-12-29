@@ -154,6 +154,9 @@ use the HPacker-based `create_mutated_structure` branch in
    Then create, explain, and run the `prep` node with `prepare_complex
    --solvent-type explicit|implicit|vacuum`. Read `inspection-and-chains.md` or
    `prepare-complex.md` when molecule selection is not trivial.
+   `--keep-waters metal-site` (default) keeps waters within 3.2 Å of retained
+   multivalent metals. Use `all` for other structural waters or `none` for
+   implicit, vacuum, membrane and FEP/ABFE. Check `metal_coordination` warnings.
    If a peptide must become one ligand residue, read `peptide-ligands.md`;
    use the explicit component declaration rather than manually rewriting PDB atoms.
 5. For ions, act on `inspect_molecules.preparation_guidance.ions` rather than

@@ -896,6 +896,14 @@ def phosphorylate_residues(
         result["errors"].append(f"Input PDB file not found: {pdb_file}")
         return result
 
+    from mdclaw.structure.crystal_waters import derive_water_record, prepared_water_record
+
+    water_record = prepared_water_record(pdb_path, job_dir, node_id)
+    if "refusal" in water_record:
+        from mdclaw._node import fail_node_from_result
+
+        return fail_node_from_result(job_dir, node_id, water_record["refusal"])
+
     _node_mode = bool(job_dir and node_id)
     if _node_mode:
         from mdclaw._node import begin_node
@@ -987,6 +995,8 @@ def phosphorylate_residues(
     result["success"] = True
     result["output_dir"] = str(base_dir)
     result["output_path"] = str(output_path)
+    water_artifacts = derive_water_record(
+        result, water_record, output_path, base_dir, node_id=node_id)
     result["applied_sites"] = edit_result["applied"]
     logger.info(
         "Phosphorylation applied: %s sites -> %s",
@@ -1009,10 +1019,12 @@ def phosphorylate_residues(
         complete_node(
             job_dir, node_id,
             artifacts={
+                **water_artifacts,
                 "merged_pdb": rel_out,
                 "phosphorylated_pdb": rel_out,
             },
             metadata={
+                **({"crystal_waters": result["crystal_waters"]} if water_artifacts else {}),
                 "name": name,
                 "phosphorylation_source_pdb": str(pdb_path),
                 "ptm_residues": ptm_residues_meta,

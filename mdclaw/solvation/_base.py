@@ -389,7 +389,8 @@ def _record_salt_override_fallback(
 _SEAM_WATER_NAMES = frozenset({"WAT", "HOH", "TIP3", "TP3", "T3P", "SOL", "OPC", "SPC", "SPCE", "TIP4", "T4P"})
 
 
-def _drop_periodic_seam_overlaps(pdb_path, box: dict, *, cutoff: float = 1.2, shell: float = 2.5) -> dict:
+def _drop_periodic_seam_overlaps(pdb_path, box: dict, *, cutoff: float = 1.2, shell: float = 2.5,
+                                 protected: frozenset[int] = frozenset()) -> dict:
     """Remove water molecules that sit on another molecule's periodic image.
 
     packmol keeps molecules 2 A apart inside the box but does not see the
@@ -399,8 +400,9 @@ def _drop_periodic_seam_overlaps(pdb_path, box: dict, *, cutoff: float = 1.2, sh
     System started at 1e6-1e10 kJ/mol, and two builds' minimisers diverged
     (023_antibody_3wd5 r3, 087_soluble_1gqv r3). For each such pair the water
     is dropped -- never an ion or a solute atom, so ion counts and the net
-    charge stay -- and a pair without a water is reported and left. The file
-    is rewritten in place without the dropped molecules; nothing else changes.
+    charge stay -- and a pair without a water is reported and left. Waters at
+    the residue positions in ``protected`` (kept crystal waters) count as
+    solute. The file is rewritten in place without the dropped molecules; nothing else changes.
     """
     import math
 
@@ -412,7 +414,12 @@ def _drop_periodic_seam_overlaps(pdb_path, box: dict, *, cutoff: float = 1.2, sh
         return report
     path = Path(pdb_path)
     lines = path.read_text(errors="ignore").splitlines()
-    atoms = []                     # (line index, molecule key, x, y, z, is_water, label)
+    # Keyed by position in the file: packmol numbers its waters from 1 in chain
+    # letters the solute already uses, so (chain, number) is not an identity.
+    from mdclaw.structure.pdb_utils import _pdb_residue_blocks
+
+    residue_of = {index: n for n, block in enumerate(_pdb_residue_blocks(lines)) for index in block}
+    atoms = []                     # (line index, residue position, x, y, z, is_water, label)
     for index, line in enumerate(lines):
         if not line.startswith(("ATOM  ", "HETATM")) or len(line) < 54:
             continue
@@ -421,9 +428,9 @@ def _drop_periodic_seam_overlaps(pdb_path, box: dict, *, cutoff: float = 1.2, sh
         if (element or name[:1].upper()) in ("H", "D"):
             continue
         resname = line[17:20].strip().upper()
-        key = (line[21], line[22:27], resname)
+        key = residue_of[index]
         atoms.append((index, key, float(line[30:38]), float(line[38:46]), float(line[46:54]),
-                      resname in _SEAM_WATER_NAMES, f"{resname} {line[21]}{line[22:27].strip()} {name}"))
+                      resname in _SEAM_WATER_NAMES and key not in protected, f"{resname} {line[21]}{line[22:27].strip()} {name}"))
     if not atoms:
         return report
     lo = [min(a[2 + k] for a in atoms) for k in range(3)]
@@ -475,17 +482,17 @@ def _drop_periodic_seam_overlaps(pdb_path, box: dict, *, cutoff: float = 1.2, sh
     if dropped:
         kept = []
         for index, line in enumerate(lines):
-            if line.startswith(("ATOM  ", "HETATM")) and len(line) > 26:
-                if (line[21], line[22:27], line[17:20].strip().upper()) in dropped:
-                    continue
+            if residue_of.get(index) in dropped:
+                continue
             kept.append(line)
         path.write_text("\n".join(kept) + "\n")
     return report
 
 
-def _record_periodic_seam(result: dict, output_file: Path, box: dict) -> None:
+def _record_periodic_seam(result: dict, output_file: Path, box: dict,
+                          protected: frozenset[int] = frozenset()) -> None:
     """Apply :func:`_drop_periodic_seam_overlaps` to a finished box and record it."""
-    seam = _drop_periodic_seam_overlaps(output_file, box)
+    seam = _drop_periodic_seam_overlaps(output_file, box, protected=protected)
     result["periodic_seam"] = seam
     if seam.get("dropped_waters"):
         result["warnings"].append(

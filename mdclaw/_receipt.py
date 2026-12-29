@@ -745,5 +745,13 @@ def build_receipt(*, tool_name: str, node_type: Optional[str], result: dict,
         summary_fn = _SUMMARY.get(node_type or "", _summary_generic)
     facts = facts_fn(result)
     summary = summary_fn(facts, result)
+    water = result.get("crystal_waters")
+    if node_type in ("prep", "solv") and water:
+        count = water.get("kept_count", water.get("count", 0))
+        dropped = water.get("dropped_in_step", water.get("dropped_count", water.get("dropped", 0)))
+        facts["crystal_waters"] = water
+        summary += f", {count} crystal waters kept"
+        if dropped:
+            summary += f", {dropped} dropped"
     return {"tool": tool_name, "summary": summary, "options": options,
             "ignored_options": ignored, "facts": facts}

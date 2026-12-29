@@ -48,6 +48,8 @@ from mdclaw.solvation.pdb_identity import (
     _write_packmol_safe_solute,
 )
 
+from mdclaw.structure.crystal_waters import prepared_water_record, recorded_water_keys, water_residue_indices
+
 from mdclaw.solvation._base import (
     WORKING_DIR,
     logger,
@@ -98,6 +100,23 @@ def _count_requested_ions(pdb_path: Path, salt_c: str, salt_a: str) -> dict:
     }
 
 
+def _record_waters(result: dict, input_pdb: Path, output_pdb: Path, kept_waters: set) -> None:
+    """Tell the crystal waters prep kept apart from the bulk water just added.
+
+    The solute leads the solvated file in its own order, so a kept water has
+    the same residue position in both; chain and number do not identify it
+    there, because the bulk water reuses them.
+    """
+    kept = water_residue_indices(input_pdb, kept_waters) if kept_waters else []
+    total = len(water_residue_indices(output_pdb))
+    result.setdefault("statistics", {})["bulk_waters"] = total - len(kept)
+    if not kept_waters:
+        return
+    result["statistics"]["crystal_waters"] = len(kept)
+    result["crystal_waters"] = {"count": len(kept), "recorded_by_prep": len(kept_waters),
+                                "residue_indices": kept}
+
+
 def _solvate_with_openmm(
     pdb_path: Path,
     result: dict,
@@ -112,6 +131,7 @@ def _solvate_with_openmm(
     water_model: str,
     *,
     subdirectory: bool = True,
+    kept_waters: Optional[set] = None,
 ) -> dict:
     """Fallback solvation using OpenMM/PDBFixer when packmol-memgen is unavailable.
 
@@ -151,6 +171,10 @@ def _solvate_with_openmm(
         # Use amber14 force field (compatible with most water models)
         ff = ForceField("amber14-all.xml", water_xml)
 
+        solute_residues = modeller.topology.getNumResidues()
+        if kept_waters:
+            modeller.addExtraParticles(ff)     # a 4-site water needs its M site here
+
         # Add solvent with padding
         padding_nm = dist / 10.0  # Convert Angstrom to nm
         modeller.addSolvent(
@@ -162,6 +186,12 @@ def _solvate_with_openmm(
             negativeIon=salt_a,
             neutralize=salt,
         )
+
+        if kept_waters:
+            # Back to the prepared atoms; the topology step adds the sites again.
+            modeller.delete([
+                atom for residue in list(modeller.topology.residues())[:solute_residues]
+                for atom in residue.atoms() if atom.element is None])
 
         # Written WITHOUT keepIds. addSolvent's solvent chains carry OpenMM's
         # own ids, and keeping them would drop the water onto chain letters the
@@ -181,10 +211,16 @@ def _solvate_with_openmm(
         # 4428 solute atoms, PHE to VAL 80 times.
         from mdclaw.structure.pdb_utils import restore_solute_identity_by_prefix
         _restored = restore_solute_identity_by_prefix(
-            output_file.read_text(), str(pdb_path)
+            output_file.read_text(), str(pdb_path), kept_waters=kept_waters
         )
         if _restored is not None:
             output_file.write_text(_restored)
+        elif kept_waters:
+            result["code"] = "solute_identity_not_preserved"
+            result["errors"].append(
+                "OpenMM fallback: the solvated file does not hold the prepared solute and its "
+                "crystal waters as its leading records")
+            return result
 
         # Extract box size from PDB
         box_dims = extract_box_size_from_cryst1(str(output_file))
@@ -211,11 +247,15 @@ def _solvate_with_openmm(
             "total_atoms": atom_count,
             "method": "openmm_fallback",
         }
+        _record_waters(result, pdb_path, output_file, kept_waters or set())
         result["ion_counts"] = _count_requested_ions(output_file, salt_c, salt_a)
         result["warnings"].append("Used OpenMM fallback (packmol-memgen not available)")
+        if kept_waters:
+            (out_dir / "solvation_metadata.json").write_text(json.dumps(result, indent=2))
         logger.info(f"OpenMM solvation complete: {output_file}")
 
     except Exception as e:
+        result["success"] = False
         result["errors"].append(f"OpenMM solvation failed: {type(e).__name__}: {e}")
         logger.error(f"OpenMM solvation error: {e}")
 
@@ -319,7 +359,10 @@ def solvate_structure(
             - ion_counts: dict - Requested cation/anion species and their
               counts in the output PDB
             - packmol_log: str - Path to packmol log file (if available)
-            - statistics: dict - Atom counts, etc.
+            - statistics: dict - Atom counts, ``bulk_waters`` and, when prep kept
+              any, ``crystal_waters``
+            - crystal_waters: dict - ``count`` and 0-based ``residue_indices`` in the
+              output of the crystal waters prep kept (absent when it kept none)
             - box_dimensions: dict - Box size extracted from CRYST1 record:
                 - box_a, box_b, box_c: Box dimensions in Angstroms
                 - alpha, beta, gamma: Box angles in degrees
@@ -486,6 +529,15 @@ def solvate_structure(
             fail_node(job_dir, node_id, errors=result.get("errors", []), code=result.get("code"))
         return result
 
+    # Crystal waters prep kept and recorded; any other water in the solute is
+    # refused by the identity restore below.
+    record = prepared_water_record(pdb_path, job_dir, node_id, require_record=True)
+    if "refusal" in record:
+        from mdclaw._node import fail_node_from_result
+
+        return fail_node_from_result(job_dir, node_id, record["refusal"])
+    kept_waters = recorded_water_keys(record)
+
     if not salt:
         # --no-salt places no ions at all, and the topology refuses a charged
         # cell (system_net_charge_without_ions) one node later.
@@ -544,6 +596,7 @@ def solvate_structure(
             saltcon=saltcon,
             water_model=water_model,
             subdirectory=not _node_mode,
+            kept_waters=kept_waters,
         )
         if _node_mode:
             from mdclaw._node import complete_node, fail_node, update_job_summaries
@@ -571,6 +624,7 @@ def solvate_structure(
                             "solute_net_charge_e"
                         ),
                         "ion_counts": fallback_result.get("ion_counts"),
+                        "crystal_waters": fallback_result.get("crystal_waters"),
                         "total_atoms": fallback_result.get("statistics", {}).get("total_atoms"),
                     },
                     warnings=fallback_result.get("warnings", []))
@@ -888,7 +942,8 @@ def solvate_structure(
             result["ion_counts"] = _count_requested_ions(
                 output_file, salt_c, salt_a
             )
-            restore_report = _restore_packmol_solute_identity(input_copy, output_file)
+            restore_report = _restore_packmol_solute_identity(
+                input_copy, output_file, kept_waters=kept_waters)
             result.update(restore_report)
             result["warnings"].extend(restore_report.get("solute_identity_restore_warnings", []))
             if not restore_report.get("solute_identity_preserved"):
@@ -899,7 +954,10 @@ def solvate_structure(
                     "the solvated structure is not safe to use."
                 )
             if result.get("success"):
-                _record_periodic_seam(result, output_file, result.get("box_dimensions") or {})
+                _record_periodic_seam(
+                    result, output_file, result.get("box_dimensions") or {},
+                    protected=frozenset(water_residue_indices(input_copy, kept_waters) if kept_waters else ()))
+                _record_waters(result, input_copy, output_file, kept_waters)
                 large = large_system_warning(
                     (result.get("statistics") or {}).get("total_atoms"), job_dir=job_dir,
                 )
@@ -907,6 +965,7 @@ def solvate_structure(
                     result["warnings"].append(large)
 
     except Exception as e:
+        result["success"] = False
         error_msg = f"Error during solvation: {type(e).__name__}: {str(e)}"
         result["errors"].append(error_msg)
         logger.error(error_msg)
@@ -916,8 +975,11 @@ def solvate_structure(
     
     # Save metadata
     metadata_file = out_dir / "solvation_metadata.json"
-    with open(metadata_file, 'w') as f:
-        json.dump(result, f, indent=2, default=str)
+    try:
+        metadata_file.write_text(json.dumps(result, indent=2, default=str))
+    except OSError as exc:
+        result["success"] = False
+        result["errors"].append(f"Could not save solvation metadata: {exc}")
 
     # Node state update
     if _node_mode:
@@ -949,6 +1011,7 @@ def solvate_structure(
                         "solute_net_charge_e"
                     ),
                     "ion_counts": result.get("ion_counts"),
+                    "crystal_waters": result.get("crystal_waters"),
                     "auto_charge_pdb_delta": result.get("auto_charge_pdb_delta"),
                     "auto_charge_pdb_delta_applied": result.get(
                         "auto_charge_pdb_delta_applied"

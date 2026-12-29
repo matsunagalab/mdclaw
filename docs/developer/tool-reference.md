@@ -43,6 +43,24 @@ signature, update the relevant section here and the matching skill examples.
   resolves the source bundle from the `source` ancestor, selects one normalized
   candidate via `source_structure_id` / `source_candidate_id` /
   `source_model_index` when needed, and records `source_selection.json`.
+  `--keep-waters metal-site` (default) keeps a deposited water when its O is
+  within 3.2 Å of a retained bare ion of charge +2 or higher, regardless of
+  chain. `all` also keeps waters associated with the selected components.
+  `none` disables retention. Use this option instead of adding `water` to
+  `--include-types`. Prep adds two H atoms per O, reports clashes and
+  alternative sites, and appends WAT residues to the prepared PDB.
+  `crystal_waters.json` records author and merged IDs, oxygen positions,
+  exclusions and reasons. Results and metadata show up to 50 per list.
+  Keep the PDB and its record together. Direct variant calls write a
+  separate `<stem>.crystal_waters.json` per output. A mismatch at preflight
+  returns `crystal_water_record_invalid` and leaves the node pending.
+  Mutations, phosphorylation and modXNA carry the record forward and drop
+  overlapping waters. Fragment and ligand extraction report removal of all
+  parent waters. Implicit, vacuum, membrane and FEP/ABFE plans default to
+  `none`. An explicit request for retention on these routes leaves prep
+  pending with `crystal_waters_route_unsupported`. Both free-energy builders
+  refuse retained waters before starting. Branch a fresh prep with
+  `--keep-waters none` and solvate that branch.
   Protein `residue_ranges` select deposited polymer positions, not every integer
   between author endpoints. The result's `kept_residue_ranges` (protected from
   `--output brief`; also `preparation_summary.kept_residue_ranges` and each
@@ -229,7 +247,10 @@ signature, update the relevant section here and the matching skill examples.
   `solute_charge_estimate`) is not zero is refused
   `solvation_charged_without_ions` in node mode and warned about outside it.
 - `solvate_structure(...)`: explicit water box generation. In node mode the PDB
-  resolves from the nearest prep ancestor. It first tries the requested salt
+  resolves from the nearest prep ancestor. The solv receipt distinguishes
+  crystal waters by zero-based residue position from bulk solvent. Solvation
+  checks that their oxygens move with the solute and protects them from
+  periodic overlap removal. `solute_heavy` excludes them. It first tries the requested salt
   concentration and records a warning if it must rerun packmol-memgen with
   `--salt_override` to satisfy neutralization. Results expose the prepared
   `solute_net_charge_e` and output-PDB `ion_counts` at top level. Before
@@ -239,7 +260,11 @@ signature, update the relevant section here and the matching skill examples.
   box would hold >= 30 % fewer atoms adds a warning naming `--no-cubic`, and a
   finished system of 500k atoms or more adds one to run topo and min through
   `submit_job`. Node-mode warnings are now recorded on the solv node.
-- `embed_in_membrane(...)`: membrane embedding and solvation. The patch cache
+- `embed_in_membrane(...)`: membrane embedding and solvation. A prep that
+  retained water is refused with `crystal_waters_tool_unsupported`. Retry the
+  pending node with `--drop-crystal-waters` to strip only its working copy
+  before orientation. The receipt and node report `crystal_waters.dropped`.
+  The patch cache
   is probed before orientation: a patch-tile miss with
   `membrane_cache_mode="read-only"` is refused `membrane_patch_cache_miss`, and
   an `auto`-mode miss is refused the same way in node mode outside a Slurm job
@@ -401,6 +426,14 @@ signature, update the relevant section here and the matching skill examples.
 ## `amber/`
 
 - `build_amber_system(...)`: openmmforcefields-based topology builder.
+  Both topology builders omit default crystal waters for vacuum and implicit
+  solvent, reporting the count. Explicit retention requires a solvated branch.
+  In node mode both builders, minimization and equilibration compare the
+  exported structure with the nearest prepared structure. `metal_coordination`
+  lists protein O counts, water counts and donor residues within 3.2 Å of
+  each metal. A change of donor residues or loss of a specific crystal water
+  warns (`metal_site_coordination_changed`) without failing the node.
+  Exchanging the two carboxylate oxygens of one residue gives no warning.
   `water_model` and `forcefield` default to `None`: in node mode the water
   model is inherited from the solv node (`parameters.water_model_source`)
   and an explicit different value is `solvation_topology_water_model_mismatch`

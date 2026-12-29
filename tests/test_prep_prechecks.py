@@ -379,7 +379,7 @@ def test_a_protonation_state_outside_the_selection_refuses_with_the_node_pending
 
 
 # --- crystal waters -----------------------------------------------------------------
-# Not supported. --keep-crystal-waters was accepted but did nothing past the split
+# The old --keep-crystal-waters was accepted but did nothing past the split
 # (merge never took the water files, nothing added their hydrogens): 181L asked for its
 # 136 waters and got a system with none, with no word of it (2026-09-26).
 

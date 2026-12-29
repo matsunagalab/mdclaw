@@ -1580,6 +1580,99 @@ def _node_relative_artifact(path, artifacts_dir, fallback_rel: str) -> str:
 
 
 
+def _add_crystal_waters(result: dict, water_plan: dict, *, structure_path: Path, solute_files,
+                        chain_file_info, out_dir: Path) -> Optional[str]:
+    """Select the crystal waters, write them for the merge and record the decision.
+
+    Returns the water PDB, or None when no water is kept. The record goes on
+    ``result["crystal_waters"]``; merged residue ids are added after the merge.
+    """
+    from mdclaw.structure import crystal_waters as cw
+
+    mode, note = water_plan["mode"], water_plan["note"]
+    # A membrane or FEP plan leaves the waters out by default; say how many
+    # sites that leaves with a hole.
+    left_out = mode == "none" and note and water_plan.get("route") in ("membrane", "fep")
+    selected = cw.select_crystal_waters(
+        structure_path, solute_files, mode=cw.DEFAULT_KEEP_WATERS if left_out else mode)
+    author_by_file = {str(info.get("file")): info.get("author_chain") for info in chain_file_info or []}
+    for water in (*selected["kept"], *selected["dropped"]):
+        metal = water.get("metal")
+        if metal:
+            metal["chain"] = author_by_file.get(metal.pop("file")) or metal["chain"]
+    if left_out:
+        if selected["kept"]:
+            note += (f" {len(selected['kept'])} water(s) bound to a retained metal were left out, so the "
+                     "site starts without them: "
+                     + ", ".join(cw.describe_water(w) for w in selected["kept"][:6])
+                     + (" ..." if len(selected["kept"]) > 6 else ""))
+            result["warnings"].append(note)
+        selected["dropped"].extend({**w, "reason": "unsupported_" + water_plan["route"]}
+                                   for w in selected["kept"])
+        selected["kept"] = []
+    if not selected["found"]:
+        return None
+    result["crystal_waters"] = {
+        "mode": mode, "mode_source": water_plan["source"],
+        "found_in_input": selected["found"], "kept_count": len(selected["kept"]),
+        "dropped_count": len(selected["dropped"]), "not_selected_count": selected["not_selected"],
+        "not_selected_ids": selected["not_selected_ids"],
+        **({"note": note} if note else {}),
+        "kept": selected["kept"], "dropped": selected["dropped"],
+    }
+    for water in selected["dropped"]:
+        # A second position of a kept water is no loss; a clash leaves a hole.
+        if "metal" in water and water["reason"] == "clashes_with_prepared_solute":
+            code = "crystal_water_site_clash"
+            result["warnings"].append(
+                f"{code}: metal-bound water {cw.describe_water(water)} was not kept, because it is "
+                f"{water['clash_angstrom']} A from an atom of the prepared solute")
+            result.setdefault("warning_records", []).append(
+                {"code": code, **{k: v for k, v in water.items() if k != "xyz"}})
+    if not selected["kept"]:
+        return None
+    waters_pdb = out_dir / "crystal_waters.pdb"
+    cw.write_waters_pdb(selected["kept"], waters_pdb)
+    return str(waters_pdb)
+
+
+def _record_crystal_waters(result: dict, waters_pdb: Optional[str], chain_mapping_entries, base_dir: Path) -> None:
+    """Complete the crystal-water record in merged ids and write its artifact.
+
+    ``crystal_waters.json`` lists every kept and dropped water; downstream
+    stages accept a water in the solute only when it is named there.
+    """
+    from mdclaw.structure import crystal_waters as cw
+
+    block = result.get("crystal_waters")
+    if not block:
+        return
+    chains = [entry["md_chain_id"] for entry in chain_mapping_entries if entry.get("source_file") == waters_pdb]
+    for index, water in enumerate(block["kept"]):
+        water["merged_chain"] = chains[index // 9999]
+        water["merged_resnum"] = index % 9999 + 1
+    for water in (*block["kept"], *block["dropped"]):
+        water["oxygen_xyz_angstrom"] = [round(v, 3) for v in water.pop("xyz")]
+        water.pop("hydrogens", None)
+    path = base_dir / cw.CRYSTAL_WATERS_FILE
+    path.write_text(json.dumps({"schema_version": "mdclaw.crystal_waters.v1", **block}, indent=2))
+    result["crystal_waters_file"] = str(path)
+    if block["kept"] or block["dropped"]:
+        entries = list((result.get("component_disposition") or {}).get("entries") or [])
+        for action, waters in (("retained", block["kept"]), ("excluded", block["dropped"])):
+            entries.extend({
+                "component_id": f"crystal_water:{w['author_chain']}:{w['resnum']}{w['icode']}",
+                "classification": "crystal_water", "component_type": "water",
+                "default_action": "retain" if "metal" in w else "exclude", "action_taken": action,
+                "atom_count": 1, "author_chain": w["author_chain"], "resnum": w["resnum"],
+                "residue_name": w["resname"],
+                "reason": w.get("reason") or (
+                    "bound to a retained metal" if "metal" in w else "requested with keep_waters=all"),
+            } for w in waters)
+        result["component_disposition"] = _component_disposition_payload(entries)
+    result["crystal_waters"] = cw.summarize(block)
+
+
 def _range_delivery_warnings(split_result: dict) -> list[str]:
     """Say when a chain did not come out as its range asked: an endpoint
     beyond the deposited residues, or residues missing inside the range."""
@@ -1667,6 +1760,7 @@ def prepare_complex(
     node_id: Optional[str] = None,
     ligand_components: Optional[List[Dict[str, str]]] = None,
     ligand_net_charges: Optional[Dict[str, int]] = None,
+    keep_waters: Optional[str] = None,
 ) -> dict:
     """Prepare a protein-ligand complex for MD simulation (complete workflow).
 
@@ -1789,9 +1883,18 @@ def prepare_complex(
                            SMILES are protonated to a pH-appropriate state via
                            Dimorphite-DL. Set False to keep SMILES as-is.
         include_types: List of molecular types to include: "protein", "nucleic", "glycan", "ligand", "ion".
-                       Default (None) includes all five. Crystal waters are not supported:
-                       "water" is refused (``crystal_waters_unsupported``) and water residues
-                       are always removed; explicit solvent comes from solvate_structure.
+                       Default (None) includes all five. "water" is refused
+                       (``crystal_waters_unsupported``): ``keep_waters`` decides about crystal
+                       waters, and bulk solvent comes from solvate_structure.
+        keep_waters: Crystal waters to keep: "none", "metal-site" or "all". Omitted
+                       means "metal-site": waters whose oxygen is within 3.2 A of a retained
+                       bare metal ion of charge +2 or more, so the site does not start with a
+                       hole. "all" keeps every crystal water of the selected components.
+                       Chosen by distance, never by chain; hydrogens are added, and waters
+                       that clash with the prepared solute are dropped and reported. Omitted
+                       resolves to "none" for implicit / vacuum solvent and for a job recorded
+                       as membrane or FEP; asking for waters there is refused
+                       (``crystal_waters_route_unsupported``).
         solvent_type: Prep-stage solvent intent. Defaults to ``"explicit"``.
                       Pass ``"implicit"`` when building an implicit-solvent
                       topology downstream so explicit ion components are
@@ -1903,6 +2006,8 @@ def prepare_complex(
                 - net_charge: int (formal charge from charged molecule graph)
                 - success: bool
             - merged_pdb: str - Path to merged PDB file (protein + ligands combined)
+            - crystal_waters: dict - ``mode``, ``kept`` and ``dropped`` crystal waters
+              (author chain, number, distance to the metal, reason) and their counts
             - merge_result: dict - Results from merge_structures
             - errors: list[str] - Error messages (empty if success=True)
             - warnings: list[str] - Non-critical issues encountered
@@ -2007,6 +2112,17 @@ def prepare_complex(
             )
         return blocked
 
+    from mdclaw.structure import crystal_waters as cw
+
+    water_plan = cw.resolve_keep_waters(keep_waters, solvent_type=solvent_type, job_dir=job_dir)
+    if "refusal" in water_plan:
+        blocked = {**result, "error_type": "ValidationError", **water_plan["refusal"]}
+        if job_dir and node_id:
+            from mdclaw._node import fail_node_from_result
+            return fail_node_from_result(job_dir, node_id, blocked)
+        return blocked
+    result["keep_waters"] = water_plan["mode"]
+
     if _resolved_structure.get("input_resolution_error"):
         blocked = {
             **result,
@@ -2034,6 +2150,7 @@ def prepare_complex(
     if job_dir and node_id:
         _runtime_conditions.update(
             solvent_type=solvent_type, missing_residue_method=missing_residue_method,
+            keep_waters=water_plan["mode"],
             source_structure_id=_resolved_structure.get("source_structure_id"),
         )
         _ctx = _validate_prepare_node_context(**_runtime_conditions)
@@ -3534,6 +3651,15 @@ def prepare_complex(
                 if ion_pdb and Path(ion_pdb).exists():
                     pdb_files_to_merge.append(ion_pdb)
 
+            # Crystal waters last, against the finished solute (rebuilt side
+            # chains and hydrogens included), so they stay a tail of merged.pdb.
+            waters_pdb = _add_crystal_waters(
+                result, water_plan, structure_path=structure_path,
+                solute_files=pdb_files_to_merge,
+                chain_file_info=split_result.get("chain_file_info", []), out_dir=out_dir)
+            if waters_pdb:
+                pdb_files_to_merge.append(waters_pdb)
+
             if pdb_files_to_merge:
                 merge_result = merge_structures(
                     pdb_files=pdb_files_to_merge,
@@ -3624,7 +3750,10 @@ def prepare_complex(
                         glycans=result.get("glycans", []),
                         ligands=result.get("ligands", []),
                         ion_files=result.get("retained_ion_files", split_result.get("ion_files", [])),
+                        water_file=waters_pdb,
                     )
+                    _record_crystal_waters(
+                        result, waters_pdb, merge_result.get("chain_mapping_entries") or [], base_dir)
                     chain_identity_map = _enrich_chain_identity_map(
                         merge_result.get("chain_identity_map", {}),
                         prepared_source_index,
@@ -4246,6 +4375,8 @@ def prepare_complex(
         preparation_summary["explicit_ion_components_excluded"] = len(
             result.get("excluded_ion_files", [])
         )
+        if result.get("crystal_waters"):
+            preparation_summary["crystal_waters"] = result["crystal_waters"]
         result["preparation_summary"] = preparation_summary
 
         # -- confirmation_needed: structured block for HITL review --------
@@ -4438,6 +4569,8 @@ def prepare_complex(
                 artifacts["disulfide_bonds"] = "artifacts/disulfide_bonds.json"
             if (base_dir / "component_disposition.json").exists():
                 artifacts["component_disposition"] = "artifacts/component_disposition.json"
+            if result.get("crystal_waters_file"):
+                artifacts["crystal_waters"] = "artifacts/crystal_waters.json"
             if (base_dir / "excluded_components.json").exists():
                 artifacts["excluded_components"] = "artifacts/excluded_components.json"
             if (base_dir / "residue_mapping.json").exists():

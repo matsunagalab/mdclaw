@@ -341,7 +341,7 @@ def test_exclusions_that_name_nothing_are_refused_with_the_ids(tmp_path):
     assert out["success"] is False
     assert out["code"] == "exclude_ligand_id_unmatched"
     assert "--exclude-ligand-ids B:NAG:2 C:ZN:301" in out["next_action"]
-    assert any("crystal water is always removed" in h for h in out["hints"])
+    assert any("crystal water is not selected by id" in h for h in out["hints"])
 
 
 def test_ion_and_glycan_ids_are_excluded(tmp_path):

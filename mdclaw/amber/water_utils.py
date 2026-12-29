@@ -377,9 +377,7 @@ def strip_crystal_waters(input_pdb: Path, output_pdb: Path) -> dict:
     """Remove crystal water molecules from a PDB file.
 
     This function removes all water residues (HOH, WAT, SOL, etc.) from the PDB.
-    Crystal waters should be removed for both implicit and explicit solvent simulations:
-    - Implicit: GB models don't support discrete water molecules
-    - Explicit: Bulk water will be added by solvate_structure
+    Used for implicit solvent and vacuum. Explicit solvent retains prep waters.
 
     Args:
         input_pdb: Path to input PDB file
@@ -432,3 +430,18 @@ def strip_crystal_waters(input_pdb: Path, output_pdb: Path) -> dict:
         result["errors"] = [str(e)]
 
     return result
+
+
+def dry_topology_input(result: dict, source: Path, target: Path) -> Path:
+    """Exclude waters from nonperiodic builds, writing only to the builder's copy."""
+    from mdclaw.amber.content_detection import detect_water_type
+
+    if not detect_water_type(source)["has_waters"]:
+        return source
+    stripped = strip_crystal_waters(source, target)
+    if not stripped["success"]:
+        raise OSError("Could not strip water: " + ", ".join(stripped["errors"]))
+    count = stripped["waters_removed"]
+    result["crystal_waters"] = {"count": 0, "dropped": count}
+    result["warnings"].append(f"Removed {count} crystal water(s) for nonperiodic topology.")
+    return target

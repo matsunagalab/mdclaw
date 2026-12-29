@@ -328,6 +328,14 @@ def create_mutated_structure(
             )
         return result
 
+    from mdclaw.structure.crystal_waters import derive_water_record, prepared_water_record
+
+    water_record = prepared_water_record(pdb_path, job_dir, node_id)
+    if "refusal" in water_record:
+        from mdclaw._node import fail_node_from_result
+
+        return fail_node_from_result(job_dir, node_id, water_record["refusal"])
+
     # Resolve output base_dir + begin_node
     _node_mode = bool(job_dir and node_id)
     if _node_mode:
@@ -412,6 +420,8 @@ def create_mutated_structure(
         result["success"] = True
         result["output_dir"] = str(base_dir)
         result["output_path"] = str(output_path)
+        water_artifacts = derive_water_record(
+            result, water_record, output_path, base_dir, node_id=node_id)
         logger.info("HPacker successfully generated mutant structure")
     elif not result["errors"]:
         result["errors"].append("HPacker produced no PDB output")
@@ -424,10 +434,12 @@ def create_mutated_structure(
             complete_node(
                 job_dir, node_id,
                 artifacts={
+                    **water_artifacts,
                     "merged_pdb": rel_out,
                     "mutated_pdb": rel_out,
                 },
                 metadata={
+                    **({"crystal_waters": result["crystal_waters"]} if water_artifacts else {}),
                     "name": name,
                     "mutation_source_pdb": str(pdb_path),
                     "mutation_backend": "hpacker",

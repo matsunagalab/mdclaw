@@ -300,6 +300,14 @@ def extract_tripeptide(
     result["warnings"].extend(warnings)
     result["mutation"] = spec.label
 
+    from mdclaw.structure.crystal_waters import derive_water_record, prepared_water_record
+
+    water_record = prepared_water_record(src, job_dir, node_id)
+    if "refusal" in water_record:
+        from mdclaw._node import fail_node_from_result
+
+        return fail_node_from_result(job_dir, node_id, water_record["refusal"])
+
     # --- the node starts here -------------------------------------------------
     if node_mode:
         from mdclaw._node import begin_node
@@ -334,6 +342,8 @@ def extract_tripeptide(
     merged_pdb = merge_dir / "merged.pdb"
     shutil.copyfile(cleaned["output_file"], merged_pdb)
 
+    water_artifacts = derive_water_record(
+        result, water_record, merged_pdb, out_dir, node_id=node_id, extraction="extract_tripeptide")
     chain_map = _chain_identity_map(merged_pdb, fragment_pdb)
     (out_dir / "chain_identity_map.json").write_text(json.dumps(chain_map, indent=2))
     (out_dir / "disulfide_bonds.json").write_text(json.dumps(disulfide_bonds, indent=2))
@@ -367,12 +377,14 @@ def extract_tripeptide(
         complete_node(
             job_dir, node_id,
             artifacts={
+                **water_artifacts,
                 "merged_pdb": "artifacts/merge/merged.pdb",
                 "fragment_pdb": f"artifacts/fragment/{fragment_pdb.name}",
                 "chain_identity_map": "artifacts/chain_identity_map.json",
                 "disulfide_bonds": "artifacts/disulfide_bonds.json",
             },
             metadata={
+                **({"crystal_waters": result["crystal_waters"]} if water_artifacts else {}),
                 "tool": "extract_tripeptide",
                 "leg_role": LEG_ROLE_UNFOLDED,
                 "mutation": spec.label,

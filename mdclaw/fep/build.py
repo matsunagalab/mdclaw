@@ -261,6 +261,21 @@ def _resolve_inputs(
     wt_pdb = Path(pdb_file).resolve()
     if not wt_pdb.is_file():
         raise BuildStepError(code="file_not_found", message=f"pdb_file not found: {wt_pdb}")
+    from mdclaw.structure.crystal_waters import topology_water_count
+
+    try:
+        kept = topology_water_count(wt_pdb, job_dir, node_id)
+    except (OSError, ValueError, TypeError, KeyError) as exc:
+        raise BuildStepError(
+            code="crystal_water_record_invalid", message=str(exc),
+            extra={"next_action": "Restore the matching prep and solvation records or branch from a new prep."}
+        ) from exc
+    if kept:
+        raise BuildStepError(
+            code="crystal_waters_tool_unsupported",
+            message=f"FEP and ABFE cannot use {kept} retained crystal water(s).",
+            extra={"next_action": "Leave this topology pending. Branch a new prep with --keep-waters none, "
+                                  "solvate it and create a new topology for the free-energy calculation."})
     return _Inputs(
         pdb_file=wt_pdb, forcefield=forcefield, water_model=water_model, box_dimensions=box_dimensions,
         is_membrane=is_membrane, ligand_chemistry=ligand_chemistry, disulfide_bonds=disulfide_bonds,

@@ -296,6 +296,14 @@ def prepare_modified_nucleic(
         return result
 
     merged_pdb_path = Path(merged_pdb).resolve()
+    from mdclaw.structure.crystal_waters import derive_water_record, prepared_water_record
+
+    water_record = prepared_water_record(merged_pdb_path, job_dir, node_id)
+    if "refusal" in water_record:
+        from mdclaw._node import fail_node_from_result
+
+        return fail_node_from_result(job_dir, node_id, water_record["refusal"])
+
     try:
         residue_mapping = json.loads(Path(residue_mapping_path).read_text())
     except (json.JSONDecodeError, OSError) as e:
@@ -585,15 +593,19 @@ def prepare_modified_nucleic(
         "in_modxna": str(in_modxna),
         "rename_stats": rename_stats,
     })
+    water_artifacts = derive_water_record(
+        result, water_record, output_pdb, out_dir, node_id=node_id)
     complete_node(
         job_dir,
         node_id,
         artifacts={
+            **water_artifacts,
             "merged_pdb": "artifacts/modified_nucleic.pdb",
             "modxna_params": "artifacts/modxna_params.json",
             "residue_mapping": "artifacts/residue_mapping.json",
         },
         metadata={
+            **({"crystal_waters": result["crystal_waters"]} if water_artifacts else {}),
             "has_modified_nucleic": True,
             "modxna_residue_names": [p["residue_name"] for p in modxna_params],
             "modxna_modifications": result["resolved_modifications"],

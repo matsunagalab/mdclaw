@@ -1334,6 +1334,9 @@ def run_equilibration(
     if _node_mode:
         from mdclaw._node import complete_node, fail_node
         if result.get("success"):
+            from mdclaw.structure.metal_coordination import record_metal_coordination
+            record_metal_coordination(
+                result, result.get("final_structure"), job_dir=job_dir, node_id=node_id)
             artifacts = {
                     "checkpoint": f"artifacts/{pref}equilibrated.chk",
                     "state": f"artifacts/{pref}equilibrated.xml",
@@ -1386,6 +1389,7 @@ def run_equilibration(
                     "final_step": 0,
                     "system_signature": result.get("system_signature"),
                     "integrator_signature": result.get("integrator_signature"),
+                    "metal_coordination": result.get("metal_coordination"),
                 })
         else:
             fail_node(job_dir, node_id, errors=result.get("errors", []))

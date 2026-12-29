@@ -576,6 +576,9 @@ def run_minimization(
     if _node_mode:
         from mdclaw._node import complete_node, fail_node
         if result.get("success"):
+            from mdclaw.structure.metal_coordination import record_metal_coordination
+            record_metal_coordination(
+                result, result.get("minimized_structure"), job_dir=job_dir, node_id=node_id)
             complete_node(
                 job_dir,
                 node_id,
@@ -614,6 +617,7 @@ def run_minimization(
                     "final_step": 0,
                     "system_signature": result.get("system_signature"),
                     "minimization": result.get("minimization"),
+                    "metal_coordination": result.get("metal_coordination"),
                 },
             )
         else:

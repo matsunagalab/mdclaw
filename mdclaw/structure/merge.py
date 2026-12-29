@@ -499,6 +499,7 @@ def _index_prepared_component_sources(
     glycans: list[dict],
     ligands: list[dict],
     ion_files: list[str],
+    water_file: Optional[str] = None,
 ) -> dict[str, dict]:
     """Build a path-keyed lookup from prepared fragments to source identity."""
     index: dict[str, dict] = {}
@@ -583,6 +584,10 @@ def _index_prepared_component_sources(
                 "prepared_input_file": ion_file,
             },
         )
+
+    if water_file:
+        add(water_file, {"source_chain_type": "water", "prepared_fragment_role": "crystal_water",
+                         "prepared_input_file": water_file})
 
     return index
 

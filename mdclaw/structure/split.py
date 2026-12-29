@@ -1062,7 +1062,7 @@ def _resolve_select_chain_labels(analysis, select_chains, include_types, *, read
         author_hits = [c for c in chains if c["author_chain"] == ch]
         if label_hits:
             # A label that holds only water names nothing the split can
-            # deliver (crystal waters are always dropped). When the same
+            # deliver (crystal waters are never selected by chain). When the same
             # letters are an author chain with a deliverable chain under it,
             # that chain is what was asked for: 2DD8's label H is the water of
             # author S, while author H is the heavy chain.
@@ -1119,7 +1119,7 @@ def exclusion_targets(analysis) -> dict[str, set[str]]:
     Ligand and ion instances answer to ``chains[].unique_id`` (and a covalent
     unit to any of its residues' ids); a glycan chain answers to
     ``<author>:<resname>:<resnum>`` of any of its residues and is dropped
-    whole. Water is not here: crystal water is always removed.
+    whole. Water is not here: ``keep_waters`` decides about it.
     """
     targets: dict[str, set[str]] = {}
     for chain in analysis.get("chains") or []:
@@ -1161,7 +1161,8 @@ def unmatched_exclusion_refusal(analysis, exclude_ligand_ids) -> Optional[dict]:
         resname = spelled.split(":")[1] if spelled.count(":") == 2 else spelled
         resname = resname.upper()
         if resname in ("HOH", "WAT", "DOD", "H2O"):
-            notes.append(f"{spelled}: crystal water is always removed; drop it from the list")
+            notes.append(f"{spelled}: crystal water is not selected by id (--keep-waters decides); "
+                         "drop it from the list")
             continue
         matches = by_resname.get(resname) or []
         if matches:
@@ -1322,8 +1323,8 @@ def split_molecules(
     Type Filtering:
         Use include_types to filter by molecular type. By default (None), all
         types except water are included. Valid types: "protein", "nucleic",
-        "glycan", "ligand", "ion". Crystal waters are not supported: "water" is
-        refused (``crystal_waters_unsupported``) and water residues are always
+        "glycan", "ligand", "ion". "water" is refused
+        (``crystal_waters_unsupported``) and water residues are always
         dropped; explicit solvent comes from solvate_structure.
 
     Tip: Use inspect_molecules first to understand the structure and identify
@@ -1342,7 +1343,8 @@ def split_molecules(
         include_types: List of molecular types to include. Valid values:
                        "protein", "nucleic", "glycan", "ligand", "ion".
                        If None (default), includes ["protein", "nucleic", "glycan", "ligand", "ion"].
-                       "water" is refused: crystal waters are not supported.
+                       "water" is refused; prepare_complex keep_waters
+                       decides about crystal waters.
         include_ligand_ids: List of ligand unique IDs to include (format:
                            "author_chain:resname:resnum", e.g.,
                            ["A:ACP:501"]). If specified, only these ligands
@@ -1470,26 +1472,27 @@ def split_molecules(
         "warnings": []
     }
 
-    # Crystal waters are not supported: nothing downstream carries them (the
-    # merge never took the split's water files and no stage adds their
-    # hydrogens), so asking for them used to end in a prepared system with no
-    # water and no word of it. Refuse the request instead of dropping it.
+    # The split never delivers water: prepare_complex chooses crystal waters
+    # after the solute is finished (keep_waters), against its final atoms. One
+    # way to ask, so the type is refused rather than given a second meaning.
     if "water" in include_types:
         result.update(
             create_validation_error(
                 "include_types",
-                "Crystal waters are not supported; water residues are always removed",
+                "Crystal waters are not a molecule type; --keep-waters of prepare_complex decides about them",
                 expected="Types from protein, nucleic, glycan, ligand, ion",
                 actual=include_types,
                 hints=[
-                    "Drop 'water' from --include-types; explicit solvent is added by "
-                    "solvate_structure after prep.",
-                    "A structural water the result depends on (for example one bridging "
-                    "a ligand) cannot be kept: report it as a limitation of the prepared model.",
+                    "Waters bound to a retained multivalent metal are kept by default "
+                    "(--keep-waters metal-site); --keep-waters all keeps every crystal water.",
+                    "Bulk solvent is added by solvate_structure after prep.",
                 ],
                 code="crystal_waters_unsupported",
             )
         )
+        result["next_action"] = (
+            "Drop 'water' from --include-types and run the same (still pending) node again, with "
+            "prepare_complex --keep-waters all if every crystal water is wanted.")
         return result
 
     # Parse the ranges before anything else touches the file: a malformed range
@@ -1916,7 +1919,7 @@ def split_molecules(
                     result["selection_adjustments"].append({
                         "code": "chain_id_read_as_author_over_water_label",
                         "message": (
-                            f"Label chain {ch} holds only crystal water (always dropped); "
+                            f"Label chain {ch} holds only crystal water (never selected by chain); "
                             f"author chain {ch} was selected instead (label(s) {labels})."
                         ),
                         "requested": ch,
@@ -2399,8 +2402,8 @@ def split_molecules(
                     unit_residues.extend(list(member_span))
             for residue_index, residue in enumerate(unit_residues):
                 res_name = residue.name.strip()
-                # Crystal waters are not supported: drop water residues
-                # regardless of chain type.
+                # Water never leaves the split, whatever the chain type
+                # (prepare_complex adds the crystal waters it keeps).
                 if res_name in WATER_NAMES:
                     waters_skipped += 1
                     continue

@@ -308,6 +308,14 @@ def extract_ligand(
     except AbfeError as exc:
         return _fail(exc.code, str(exc))
 
+    from mdclaw.structure.crystal_waters import derive_water_record, prepared_water_record
+
+    water_record = prepared_water_record(Path(pdb_file), job_dir, node_id)
+    if "refusal" in water_record:
+        from mdclaw._node import fail_node_from_result
+
+        return fail_node_from_result(job_dir, node_id, water_record["refusal"])
+
     if node_mode:
         from mdclaw._node import begin_node
 
@@ -326,6 +334,8 @@ def extract_ligand(
     # The record's file paths come back absolute from the DAG and are stored
     # relative to this node again (``../<parent prep>/artifacts/...``), so both
     # legs read one and the same prepared ligand.
+    water_artifacts = derive_water_record(
+        result, water_record, merged_pdb, out_dir, node_id=node_id, extraction="extract_ligand")
     summary = _ligand_summary(record)
     result.update({"success": True, "output_dir": str(out_dir), "merged_pdb": str(merged_pdb), "ligand": summary,
                    "n_atoms": len(lines), "leg_role": LEG_SOLVENT})
@@ -334,13 +344,17 @@ def extract_ligand(
 
         complete_node(
             job_dir, node_id,
-            artifacts={"merged_pdb": "artifacts/merge/merged.pdb",
-                       "chain_identity_map": "artifacts/chain_identity_map.json",
-                       "disulfide_bonds": "artifacts/disulfide_bonds.json",
-                       "ligand_chemistry": [record]},
-            metadata={"tool": "extract_ligand", "leg_role": LEG_SOLVENT, "ligand": summary,
-                      "derived_from_prep_node_id": parent_prep_id,
-                      "statistics": {"num_atoms": len(lines), "num_residues": 1}},
+            artifacts={
+                **water_artifacts,
+                "merged_pdb": "artifacts/merge/merged.pdb",
+                "chain_identity_map": "artifacts/chain_identity_map.json",
+                "disulfide_bonds": "artifacts/disulfide_bonds.json",
+                "ligand_chemistry": [record]},
+            metadata={
+                **({"crystal_waters": result["crystal_waters"]} if water_artifacts else {}),
+                "tool": "extract_ligand", "leg_role": LEG_SOLVENT, "ligand": summary,
+                "derived_from_prep_node_id": parent_prep_id,
+                "statistics": {"num_atoms": len(lines), "num_residues": 1}},
             warnings=result["warnings"],
         )
     return result

@@ -19,6 +19,7 @@ _DISTANCE_RESTRAINT_FIELDS = {
 }
 _DISTANCE_RESTRAINT_NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*$")
 _BACKBONE_NAMES = {"N", "CA", "C", "O"}
+# Kept crystal waters have a prep component too. They remain solvent.
 _SOLUTE_COMPONENT_TYPES = {"protein", "nucleic", "glycan", "ligand", "ion"}
 # Used only when prep provenance is unavailable. The canonical path selects
 # prep-derived chains by index and therefore does not classify residue names.

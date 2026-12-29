@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from mdclaw.chemistry_constants import WATER_NAMES
 from mdclaw.forcefield_catalog import (
     DNA_XML,
     LIPID_XML,
@@ -93,7 +94,12 @@ def _iter_pdb_residues(path: Path) -> list[dict]:
 
 
 def _write_packmol_safe_solute(source_pdb: Path, output_pdb: Path) -> int:
-    """Write a Packmol-facing copy with one global sequential residue index."""
+    """Write a Packmol-facing copy with one global sequential residue index.
+
+    Kept crystal waters come last. They carry no charge for packmol-memgen to
+    track by residue number, so theirs may wrap past 9999; they are written as
+    ATOM records because it counts only those in the solute's volume.
+    """
     source_text = source_pdb.read_text(encoding="utf-8", errors="ignore")
     output_lines: list[str] = []
     current_key: tuple[str, str, str, str] | None = None
@@ -103,17 +109,18 @@ def _write_packmol_safe_solute(source_pdb: Path, output_pdb: Path) -> int:
             current_key = None
         if line.startswith(("ATOM", "HETATM")):
             key = _pdb_residue_key(line)
+            is_water = key[3].upper() in WATER_NAMES
             if key != current_key:
                 residue_count += 1
-                if residue_count > 9999:
+                if residue_count > 9999 and not is_water:
                     raise ValueError(
                         "Packmol-facing PDB exceeds the 9999-residue PDB field"
                     )
                 current_key = key
             padded = line.ljust(80)
             line = (
-                padded[:22]
-                + f"{residue_count:4d} "
+                ("ATOM  " if is_water else padded[:6]) + padded[6:22]
+                + f"{(residue_count - 1) % 9999 + 1:4d} "
                 + padded[27:]
             ).rstrip()
         output_lines.append(line)
@@ -677,7 +684,9 @@ def _ligand_chemistry_packmol_charge_pdb_delta(ligand_chemistry: list[dict] | No
     }
 
 
-def _restore_packmol_solute_identity(input_pdb: Path, output_pdb: Path) -> dict:
+def _restore_packmol_solute_identity(
+    input_pdb: Path, output_pdb: Path, *, kept_waters: set | None = None,
+) -> dict:
     """Restore solute identity columns after packmol-memgen renumbering.
 
     packmol-memgen writes the solute first and the solvent after it, so the
@@ -718,7 +727,8 @@ def _restore_packmol_solute_identity(input_pdb: Path, output_pdb: Path) -> dict:
         report["solute_identity_restore_warnings"].append("Input PDB has no ATOM/HETATM records")
         return report
 
-    restored = restore_solute_identity_by_prefix(output_text, input_pdb)
+    restored = restore_solute_identity_by_prefix(
+        output_text, input_pdb, kept_waters=kept_waters)
     if restored is None:
         report["solute_identity_restore_warnings"].append(
             "Skipped solute identity restore because the packmol output does not "

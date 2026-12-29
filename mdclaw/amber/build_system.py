@@ -75,7 +75,7 @@ from mdclaw.amber.ligand_validation import implicit_ligand_diagnostics, validate
 from mdclaw.amber.openmm_build import LIGAND_CHARGE_METHODS, _record_topology_build_stage, _run_openmmforcefields_build  # noqa: E402
 from mdclaw.amber.topology_bonds import _plan_glycan_topology_bonds  # noqa: E402
 from mdclaw.amber.ion_1264 import ION_LJ_MODELS, check_ion_1264_request  # noqa: E402
-from mdclaw.amber.water_utils import _canonical_forcefield_name, _canonical_water_model_name, _evaluate_forcefield_water_guardrails, fix_histidine_protonation_consistency, fix_ligand_residue_names, resolve_water_and_forcefield, strip_crystal_waters  # noqa: E402
+from mdclaw.amber.water_utils import _canonical_forcefield_name, _canonical_water_model_name, _evaluate_forcefield_water_guardrails, fix_histidine_protonation_consistency, fix_ligand_residue_names, resolve_water_and_forcefield  # noqa: E402
 
 
 _NUCLEIC_FORCEFIELD_ALIASES = {
@@ -687,6 +687,14 @@ def build_amber_system(
         if box_dimensions is not None
         else ("implicit" if canonical_implicit_solvent else "vacuum")
     )
+    if solvent_type != "explicit":
+        from mdclaw.structure.crystal_waters import dry_topology_refusal, prepared_water_record
+
+        refusal = dry_topology_refusal(prepared_water_record(pdb_path, job_dir, node_id))
+        if refusal:
+            from mdclaw._node import fail_node_from_result
+
+            return fail_node_from_result(job_dir, node_id, refusal)
     nucleic_mode = _normalize_nucleic_forcefield(nucleic_forcefield)
     result = {
         "success": False,
@@ -1466,21 +1474,10 @@ def build_amber_system(
         pdb_path = transformed_pdb
 
     try:
-        # Implicit-solvent crystal-water cleanup (preserved from the legacy
-        # path): GB models cannot accept discrete water molecules, so strip
-        # any waters that survived the prep stage.
         if not box_dimensions:
-            detected_water = detect_water_type(pdb_path)
-            if detected_water["has_waters"]:
-                logger.info(
-                    f"Removing {detected_water['water_count']} crystal waters for implicit solvent system"
-                )
-                strip_result = strip_crystal_waters(pdb_path, pdb_path)
-                if strip_result["success"] and strip_result["waters_removed"] > 0:
-                    result["warnings"].append(
-                        f"Removed {strip_result['waters_removed']} crystal water(s) for implicit solvent. "
-                        f"GB models don't support discrete water molecules."
-                    )
+            from mdclaw.amber.water_utils import dry_topology_input
+
+            pdb_path = dry_topology_input(result, pdb_path, pdb_path)
 
         # Disulfide and glycan-linkage planning resolves residue-pair
         # provenance for the openmmforcefields build; the actual SG-SG /
@@ -1687,6 +1684,10 @@ def build_amber_system(
         )
         result["topology_validation_file"] = str(topology_validation_file)
 
+    if result.get("success") and _node_mode:
+        from mdclaw.structure.metal_coordination import record_metal_coordination
+        record_metal_coordination(result, result.get("topology_pdb"), job_dir=job_dir, node_id=node_id)
+
     # Save metadata
     metadata_file = out_dir / "amber_metadata.json"
     result["amber_metadata"] = str(metadata_file)
@@ -1722,6 +1723,7 @@ def build_amber_system(
                     "glycam_prepareforleap_log": f"artifacts/{output_name}.prepareforleap.log",
                 })
             complete_node(job_dir, node_id,
+                warnings=result.get("warnings") or None,
                 artifacts=artifacts,
                 metadata={
                     "forcefield": result["parameters"].get("forcefield"),
@@ -1751,6 +1753,8 @@ def build_amber_system(
                     "modxna_params": valid_modxna_params or None,
                     "phosaa_library": phosaa_library,
                     "ptm_residues": ptm_residues_in_input or None,
+                    "crystal_waters": result.get("crystal_waters"),
+                    "metal_coordination": result.get("metal_coordination"),
                 })
             summary_params = {
                 "forcefield": result["parameters"].get("forcefield"),

@@ -2052,6 +2052,7 @@ def embed_in_membrane(
     node_id: Optional[str] = None,
     disulfide_bonds: Optional[list[dict]] = None,
     ligand_chemistry: Optional[list[dict]] = None,
+    drop_crystal_waters: bool = False,
 ) -> dict:
     """Embed a protein in a lipid bilayer tiled from a cached, pre-equilibrated patch.
 
@@ -2162,6 +2163,9 @@ def embed_in_membrane(
                      in auto mode it is refused in node mode outside a Slurm job
                      unless ``allow_patch_build`` is set. The refusal names the
                      argument values that hit a cached patch.
+        drop_crystal_waters: Omit previously retained crystal waters from the
+                     working copy before orientation and report the number removed.
+                     Otherwise a wet prep is refused before the node starts.
         allow_patch_build: Build the lipid patch when no cached patch matches
                      (CLI: ``--allow-patch-build``). A cold build takes about
                      20 minutes on a CPU host against 1-2 minutes for a cached
@@ -2262,6 +2266,7 @@ def embed_in_membrane(
             "membrane_cache_mode": membrane_cache_mode,
             "membrane_cache_dir": membrane_cache_dir,
             "allow_patch_build": allow_patch_build,
+            "drop_crystal_waters": drop_crystal_waters,
             "membrane_carve_padding": membrane_carve_padding,
             "membrane_patch_side": membrane_patch_side,
             "membrane_patch_builder_timeout": membrane_patch_builder_timeout,
@@ -2384,6 +2389,7 @@ def embed_in_membrane(
                 "membrane_cache_mode": membrane_cache_mode,
                 "membrane_cache_dir": membrane_cache_dir,
                 "allow_patch_build": allow_patch_build,
+                "drop_crystal_waters": drop_crystal_waters,
                 "membrane_carve_padding": membrane_carve_padding,
                 "membrane_patch_side": membrane_patch_side,
                 "membrane_patch_builder_timeout": patch_builder_timeout,
@@ -2489,6 +2495,23 @@ def embed_in_membrane(
             from mdclaw._node import fail_node
             fail_node(job_dir, node_id, errors=result.get("errors", []), code=result.get("code"))
         return result
+
+    from mdclaw.structure import crystal_waters as cw
+
+    record = cw.prepared_water_record(pdb_path, job_dir, node_id, require_record=True)
+    if "refusal" in record:
+        from mdclaw._node import fail_node_from_result
+
+        return fail_node_from_result(job_dir, node_id, record["refusal"])
+    crystal_waters = cw.water_residue_indices(pdb_path) if record.get("kept") else []
+    if crystal_waters and not drop_crystal_waters:
+        blocked = {**result, "error_type": "ValidationError", **cw.kept_waters_unsupported(
+            "embed_in_membrane", len(crystal_waters), job_dir=job_dir, node_id=node_id)}
+        blocked["errors"] = [*result["errors"], blocked["message"]]
+        if job_dir and node_id:
+            from mdclaw._node import fail_node_from_result
+            return fail_node_from_result(job_dir, node_id, blocked)
+        return blocked
 
     if not salt:
         # --no-salt places no ions at all. Campaign agents read it as "no bulk
@@ -2640,7 +2663,13 @@ def embed_in_membrane(
     # Copy input file to output directory for packmol-memgen
     import shutil
     input_copy = out_dir / pdb_path.name
-    shutil.copy(pdb_path, input_copy)
+    if crystal_waters:
+        cw.drop_residues(pdb_path, input_copy, crystal_waters)
+        result["crystal_waters"] = {"count": 0, "dropped": len(crystal_waters)}
+        result["warnings"].append(
+            f"Left out {len(crystal_waters)} kept crystal water(s) (--drop-crystal-waters)")
+    else:
+        shutil.copy(pdb_path, input_copy)
 
     # Orient once, here, before any packing backend is chosen. Orientation used
     # to live inside the patch-tile assembler, which meant the packing backend
@@ -2886,6 +2915,7 @@ def embed_in_membrane(
                 complete_node(job_dir, node_id,
                     artifacts=artifacts,
                     metadata={
+                        "crystal_waters": result.get("crystal_waters"),
                         "water_model": water_model,
                         "lipid_type": lipids,
                         "is_membrane": True,
@@ -3419,6 +3449,7 @@ def embed_in_membrane(
             complete_node(job_dir, node_id,
                 artifacts=artifacts,
                 metadata={
+                    "crystal_waters": result.get("crystal_waters"),
                     "water_model": water_model,
                     "lipid_type": lipids,
                     "is_membrane": True,
