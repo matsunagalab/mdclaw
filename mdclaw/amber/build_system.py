@@ -393,7 +393,7 @@ def build_amber_system(
     neutralization_expected = False
     inputs, record, _ff_water = resolve_topology_water_input(
         job_dir=job_dir, node_id=node_id, pdb_file=pdb_file,
-        water_model=water_model, forcefield=forcefield,
+        water_model=water_model, forcefield=forcefield, box_dimensions=box_dimensions,
     )
     solvation_node_id = inputs.get("solvation_node_id")
     water_model = _ff_water["water_model"]
@@ -548,23 +548,12 @@ def build_amber_system(
                     logger.warning(f"Found {gly_link_json} but could not read: {e}")
                 break
 
-    # A bare prep in the DAG has no solvent box. A JSON file beside its
-    # PDB can belong to a different structure in the same input directory.
+    if refusal := record.get("refusal"):
+        from mdclaw._node import fail_node_from_result
+
+        return fail_node_from_result(job_dir, node_id, refusal)
     if box_dimensions is None:
         box_dimensions = record.get("box_dimensions")
-    if box_dimensions is None and (solvation_node_id or not (job_dir and node_id)):
-        box_json = pdb_path.parent / "box_dimensions.json"
-        if box_json.exists():
-            try:
-                box_dimensions = json.loads(box_json.read_text())
-                logger.info(f"Auto-loaded box_dimensions from {box_json}")
-            except (json.JSONDecodeError, OSError) as e:
-                logger.warning(f"Found {box_json} but could not read: {e}")
-
-    # Validate box_dimensions: empty dict {} should be treated as None
-    # This prevents the bug where solvent_type="explicit" but no PBC is set
-    box_dim_warning = None
-    original_box_dim = box_dimensions  # Store original for warning
     # A sibling solv branch can update the job cache. Only this node's
     # resolved ancestry determines whether a periodic box is required.
     explicit_requested = bool(solvation_node_id)
@@ -575,19 +564,6 @@ def build_amber_system(
             explicit_requested = progress.get("params", {}).get("solvation_type") == "explicit"
         except (json.JSONDecodeError, OSError):
             explicit_requested = False
-    if box_dimensions is not None:
-        if not isinstance(box_dimensions, dict) or not box_dimensions:
-            box_dim_warning = f"CRITICAL: box_dimensions was invalid (empty or not dict): {original_box_dim}. Building non-periodic system. If you wanted explicit solvent, ensure solvate step returned box_dimensions and it was passed correctly."
-            logger.warning(box_dim_warning)
-            box_dimensions = None
-        elif not all(key in box_dimensions for key in ["box_a", "box_b", "box_c"]):
-            box_dim_warning = f"CRITICAL: box_dimensions missing required keys (box_a/b/c): {original_box_dim}. Building non-periodic system."
-            logger.warning(box_dim_warning)
-            box_dimensions = None
-        elif not all(box_dimensions.get(key, 0) > 0 for key in ["box_a", "box_b", "box_c"]):
-            box_dim_warning = f"CRITICAL: box_dimensions has zero or negative values: {original_box_dim}. Building non-periodic system."
-            logger.warning(box_dim_warning)
-            box_dimensions = None
     if explicit_requested and box_dimensions is None:
         blocked = {
             "success": False,
@@ -599,9 +575,9 @@ def build_amber_system(
                 "the solv node artifact before building topology."
             ),
             "errors": [
-                box_dim_warning or "Explicit solvent topology requires valid box_dimensions"
+                "Explicit solvent topology requires valid box_dimensions"
             ],
-            "warnings": [box_dim_warning] if box_dim_warning else [],
+            "warnings": [],
         }
         blocked["next_action"] = ("Restore the box dimensions recorded by solv and retry, "
                                   "or create a new solv branch and build from it.")
@@ -680,8 +656,8 @@ def build_amber_system(
     )
     # Coordination reports identify crystal waters by their position in the
     # solvated PDB. Verify that exact input before any topology transform.
-    if record:
-        refusal = record.get("refusal") if solvent_type == "explicit" else dry_topology_refusal(
+    if record and solvent_type != "explicit":
+        refusal = dry_topology_refusal(
             record, job_dir=job_dir, node_id=node_id)
         if refusal:
             from mdclaw._node import fail_node_from_result
@@ -724,9 +700,6 @@ def build_amber_system(
         "pdb_flags_added": [],
     }
 
-    # Add box_dimensions validation warning to result
-    if box_dim_warning:
-        result["warnings"].append(box_dim_warning)
     result["warnings"].extend(_ff_water["warnings"])
 
     # Validate force field

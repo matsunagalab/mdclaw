@@ -123,7 +123,7 @@ def _zero_source(tmp_path, content, suffix, row):
     path = _source(tmp_path, content, suffix)
     # Gemmi serializes an Atom with charge zero as unspecified. Declare
     # zero explicitly in the source loop, as deposited mmCIF can do.
-    if suffix == ".cif":
+    if suffix in {".cif", ".mmcif"}:
         doc = gemmi.cif.read(str(path))
         doc[0].find_values("_atom_site.pdbx_formal_charge")[row] = "0"
         doc.write_file(str(path))
@@ -174,7 +174,7 @@ def test_implicit_exclusion_ignores_explicit_zero(tmp_path, suffix):
     assert result["excluded_ion_files"] and not result["retained_ion_files"]
 
 
-@pytest.mark.parametrize("suffix", [".pdb", ".cif"])
+@pytest.mark.parametrize("suffix", [".pdb", ".cif", ".mmcif"])
 @pytest.mark.parametrize("zero_model", [0, 1])
 def test_source_candidates_keep_only_their_own_zero_charge(tmp_path, suffix, zero_model):
     content = "".join(f"MODEL     {i + 1:4d}\n" + _ion("CU", "0+" if i == zero_model else "", "CU")
@@ -187,3 +187,121 @@ def test_source_candidates_keep_only_their_own_zero_charge(tmp_path, suffix, zer
     accepted = prepare_complex(job_dir=job, node_id=prep, source_structure_id=f"candidate_{2 - zero_model:03d}")
     assert accepted["success"], accepted.get("errors")
     assert len(accepted["retained_ion_files"]) == 1
+
+
+@pytest.mark.parametrize("input_format", ["pdb", "cif"])
+@pytest.mark.parametrize("output_format", ["pdb", "cif"])
+def test_assembly_preserves_neutral_ions_on_each_copy(tmp_path, input_format, output_format):
+    from mdclaw.source_bundle import generate_biological_assembly_candidates
+    from tests.test_source_bundle import BIOMT_PDB
+
+    # Two transforms of the same chain. Serial numbers alone cannot identify
+    # the neutral ion, or distinguish its declaration from an absent one.
+    raw = (BIOMT_PDB.split("ATOM  ")[0]
+           + _ion("CU", "0+", "CU").replace(" M 101", " A 101")
+           + _atom(1, 102, 4, res="CU").replace(" M 102", " A 102"))
+    path = _zero_source(tmp_path, raw, "." + input_format, 0)
+    result = generate_biological_assembly_candidates(
+        structure_path=path, output_dir=tmp_path / "assembly",
+        assembly_mode="preferred", output_format=output_format)
+    candidate = Path(result["candidates"][0]["file_path"])
+    if output_format == "pdb":
+        fields = [line[78:80].strip() for line in candidate.read_text().splitlines() if line.startswith("HETATM")]
+        assert fields == ["0+", "", "0+", ""]
+    else:
+        doc = gemmi.cif.read(str(candidate))
+        assert list(doc[0].find_values("_atom_site.pdbx_formal_charge")) == ["0", "?", "0", "?"]
+    job, prep = _job(tmp_path, candidate)
+    refusal = prepare_complex(job_dir=job, node_id=prep)
+    assert refusal.get("code") == "unsupported_ion_for_water_model"
+    assert read_node(job, prep)["status"] == "pending"
+
+
+@pytest.mark.parametrize("output_format", ["pdb", "cif"])
+def test_assembly_selects_extended_waters_on_their_actual_chain(tmp_path, output_format):
+    from mdclaw.source_bundle import generate_biological_assembly_candidates
+    from tests.test_source_bundle import BIOMT_PDB
+
+    raw = (BIOMT_PDB.split("ATOM  ")[0]
+           + _atom(1, 101, 0, res="MG").replace(" M 101", " A 101")
+           + _atom(2, 102, 2.4).replace("HOH W", "TIP3A"))
+    path = _source(tmp_path, raw, ".pdb")
+    result = generate_biological_assembly_candidates(
+        structure_path=path, output_dir=tmp_path / "assembly",
+        assembly_mode="preferred", output_format=output_format)
+    candidate = Path(result["candidates"][0]["file_path"])
+    waters, _ = _read_deposit(candidate)
+    assert [(w["resname"], w["author_chain"]) for w in waters] == [("TIP3", "A"), ("TIP3", "B")]
+    assert [w["positions"][0]["xyz"][0] for w in waters] == [2.4, 12.4]
+
+
+@pytest.mark.parametrize("suffix", [".pdb", ".cif"])
+def test_split_model_preserves_extended_water_and_chain(tmp_path, suffix):
+    from mdclaw.source_bundle import _write_single_model
+
+    water = _atom(2, 102, 2.4).replace("HOH W", "TIP3A")
+    candidate = tmp_path / ("selected" + suffix)
+    path = _source(tmp_path, f"MODEL        1\n{water}ENDMDL\nMODEL        2\n{water}ENDMDL\n", ".pdb")
+    _write_single_model(path, 1, candidate)
+    waters, _ = _read_deposit(candidate)
+    assert [(w["resname"], w["author_chain"]) for w in waters] == [("TIP3", "A")]
+
+
+@pytest.mark.parametrize("suffix", [".pdb", ".cif"])
+def test_extended_water_zero_charge_survives_model_selection(tmp_path, suffix):
+    from mdclaw.source_bundle import _write_single_model
+
+    # A Gemmi-only parse would see TIP on chain 3A. The formal charge and
+    # the normalized residue name must still refer to the same source atom.
+    water = _atom(2, 102, 2.4).replace("HOH W", "TIP3A")
+    neutral = water[:78] + "0+\n"
+    path = _source(tmp_path, f"MODEL        1\n{water}ENDMDL\nMODEL        2\n{neutral}ENDMDL\n", ".pdb")
+    for index in range(2):
+        candidate = tmp_path / (str(index) + suffix)
+        _write_single_model(path, index, candidate)
+        if suffix == ".pdb":
+            line = next(line for line in candidate.read_text().splitlines() if line.startswith("HETATM"))
+            assert line[17:22] == "TIP3A"
+            assert line[78:80].strip() == ("0+" if index else "")
+        else:
+            doc = gemmi.cif.read(str(candidate))
+            assert list(doc[0].find_values("_atom_site.pdbx_formal_charge")) == ["0" if index else "?"]
+
+
+@pytest.mark.parametrize("suffix", [".pdb", ".cif", ".mmcif"])
+def test_source_models_preserve_distinct_water_sites_with_reused_ids(tmp_path, suffix):
+    from mdclaw.source_bundle import build_source_bundle
+
+    # The oxygen labels alone would look like two alternatives at a single site.
+    content = "".join(
+        f"MODEL     {i + 1:4d}\n" + _atom(1, 1, 2.4 + i, alt="A") + "TER\n"
+        + _atom(2, 1 if suffix == ".pdb" else 2, -2.4, alt="B") + "ENDMDL\n"
+        for i in range(2))
+    path = _source(tmp_path, content, suffix)
+    if suffix != ".pdb":
+        doc = gemmi.cif.read(str(path))
+        block = doc.sole_block()
+        block.find_loop("_struct_asym.id").get_loop().add_row(["Wyw", "water"])
+        for i in (1, 3):
+            block.find_values("_atom_site.label_asym_id")[i] = "Wyw"
+            block.find_values("_atom_site.auth_seq_id")[i] = "1"
+        doc.write_file(str(path))
+    assert len(_read_deposit(path)[0]) == 2
+    bundle = build_source_bundle(source_type="local", source_id=path.name,
+                                 structure_paths=[path], source_node_dir=tmp_path)
+    assert len(bundle["structures"]) == 2
+    for i, entry in enumerate(bundle["structures"]):
+        waters, _ = _read_deposit(tmp_path / entry["candidate_file"])
+        assert [(w["author_chain"], w["resnum"], w["positions"][0]["xyz"][0])
+                for w in waters] == [("W", 1, 2.4 + i), ("W", 1, -2.4)]
+
+
+def test_mmcif_source_alias_identifies_ion_and_water(tmp_path):
+    from mdclaw.research.inspection import inspect_molecules
+
+    path = _source(tmp_path, _atom(1, 101, 0, res="MG") + _atom(2, 1, 2.4), ".mmcif")
+    job, _ = _job(tmp_path, path)
+    assert read_node(job, "source_001")["metadata"]["format"] == "cif"
+    info = inspect_molecules(structure_file=str(path))
+    assert info["success"] and info["file_format"] == "cif"
+    assert info["summary"]["num_ion_chains"] == 1 and info["summary"]["num_water_chains"] == 1

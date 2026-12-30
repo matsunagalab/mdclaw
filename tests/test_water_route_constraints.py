@@ -12,6 +12,8 @@ from mdclaw.fep.abfe import build_decoupled_system
 from mdclaw.fep.build import build_hybrid_system
 from mdclaw.node.failure import trace_failure
 from mdclaw.structure.prepare_complex import prepare_complex
+from mdclaw.study.workflow import bootstrap_md_workflow
+from tests.test_crystal_water_contracts import _atom, _box
 from tests.test_crystal_water_inputs import _fep_study
 from tests.test_crystal_waters import _water
 
@@ -44,7 +46,37 @@ def test_fep_prep_recovery_uses_the_allowed_modes(tmp_path, fixed, requested):
         assert retried["success"] and read_node(job, node)["status"] == "completed"
 
 
-def _tip3p_parent(tmp_path):
+@pytest.mark.parametrize("fixed,requested,corrected", [
+    ({"keep_waters": "all", "solvent_type": "explicit"}, "implicit", ("explicit", "all")),
+    ({"solvent_type": "explicit"}, "implicit", ("explicit", "all")),
+    ({"keep_waters": "all"}, "vacuum", ("explicit", "all")),
+    ({"keep_waters": "metal-site"}, "implicit", ("explicit", "metal-site")),
+    ({"keep_waters": "ALL", "solvent_type": "EXPLICIT"}, "implicit", ("explicit", "all")),
+    ({"solvent_type": "implicit"}, "explicit", ("implicit", "none")),
+    ({"keep_waters": "all", "solvent_type": "implicit"}, "explicit", None),
+    ({"keep_waters": "metal-site", "solvent_type": "vacuum"}, "implicit", None),
+])
+def test_prep_recovery_considers_both_solvent_and_retention(tmp_path, fixed, requested, corrected):
+    src = tmp_path / "source.pdb"
+    src.write_text(_atom(1, 101, 0, res="ZN") + _atom(2, 201, 2.4) + "END\n")
+    boot = bootstrap_md_workflow(str(tmp_path / "study"), "Test explicit solvation")
+    job = boot["job_dir"]
+    complete_node(job, boot["source_node_id"], artifacts={"structure_file": str(src)})
+    node = create_node(job, "prep", conditions=fixed)["node_id"]
+    result = prepare_complex(job_dir=job, node_id=node, solvent_type=requested, keep_waters="all")
+    assert result.get("code") == "crystal_waters_route_unsupported"
+    _check_recovery(job, node, result, branch=corrected is None)
+    if corrected is None:
+        assert "--keep-waters none" in result["next_action"]
+    else:
+        solvent, mode = corrected
+        assert f"--solvent-type {solvent}" in result["next_action"]
+        assert f"--keep-waters {mode}" in result["next_action"]
+        retry = prepare_complex(job_dir=job, node_id=node, solvent_type=solvent, keep_waters=mode)
+        assert retry["success"] and retry["keep_waters"] == mode
+
+
+def _bulk_parent(tmp_path, model="tip3p"):
     job = str(tmp_path / "job")
     prep = create_node(job, "prep")["node_id"]
     complete_node(job, prep, artifacts={})
@@ -55,7 +87,7 @@ def _tip3p_parent(tmp_path):
     (artifacts / "box_dimensions.json").write_text(json.dumps(dict(box_a=35, box_b=35, box_c=35)))
     complete_node(job, solv, artifacts={"solvated_pdb": "artifacts/solvated.pdb",
                                         "box_dimensions": "artifacts/box_dimensions.json"},
-                  metadata={"water_model": "tip3p", "crystal_waters": {"count": 0}})
+                  metadata={"water_model": model, "crystal_waters": {"count": 0}} if model else {})
     return job, solv
 
 
@@ -65,7 +97,7 @@ def _tip3p_parent(tmp_path):
 ])
 @pytest.mark.parametrize("fixed,requested", [("opc", "opc"), ("opc", None), ("tip3p", "opc"), (None, "opc")])
 def test_alchemical_model_recovery_checks_parent_and_conditions(tmp_path, builder, options, fixed, requested):
-    job, solv = _tip3p_parent(tmp_path)
+    job, solv = _bulk_parent(tmp_path)
     conditions = {"water_model": fixed} if fixed else {}
     node = create_node(job, "topo", parent_node_ids=[solv], conditions=conditions)["node_id"]
     result = builder(job_dir=job, node_id=node, water_model=requested, **options)
@@ -74,3 +106,62 @@ def test_alchemical_model_recovery_checks_parent_and_conditions(tmp_path, builde
     assert "tip3p" in result["next_action"] and "build_amber_system" not in result["next_action"]
     if fixed != "opc":
         assert builder.__name__ in result["next_action"]
+
+
+@pytest.mark.parametrize("builder,options", [
+    (build_hybrid_system, {"mutation": "A:A1G"}),
+    (build_decoupled_system, {}),
+])
+@pytest.mark.parametrize("fixed,requested", [("opc", None), (None, "opc"), ("tip3p", "opc")])
+def test_alchemical_retained_parent_precedes_model_conflict(tmp_path, builder, options, fixed, requested):
+    job = str(tmp_path / "job")
+    src = create_node(job, "source")["node_id"]
+    complete_node(job, src, artifacts={})
+    job, solv, box = _box(tmp_path)
+    conditions = {"water_model": fixed} if fixed else {}
+    node = create_node(job, "topo", parent_node_ids=[solv], conditions=conditions)["node_id"]
+    result = builder(job_dir=job, node_id=node, water_model=requested, **options)
+    assert result.get("code") == "crystal_waters_tool_unsupported"
+    assert "--keep-waters none" in result["next_action"]
+    assert read_node(job, node)["status"] == "pending"
+    trace = trace_failure(job, node)
+    advice = dag_context(job, node, {})["next"]
+    assert not trace["can_retry_same_node"] and advice["action"] == "branch"
+    assert trace["next_commands"] == [advice["create_command"]] == [result["next_command"]]
+    assert shlex.split(result["next_command"])[-4:] == ["--node-type", "prep", "--parent-node-ids", src]
+
+    # An invalid record cannot establish that retention was the problem.
+    (box.parent / "solvation_metadata.json").write_text("{")
+    result = builder(job_dir=job, node_id=node, water_model=requested, **options)
+    assert result.get("code") == "crystal_water_record_invalid"
+
+
+@pytest.mark.parametrize("fixed", ["opc", "tip3p"])
+def test_openmm_hybrid_checks_fixed_model_against_xml_without_a_solv_record(tmp_path, fixed):
+    from mdclaw.fep.build import BuildStepError, _resolve_inputs
+
+    job, solv = _bulk_parent(tmp_path, model=None)
+    node = create_node(job, "topo", parent_node_ids=[solv], conditions={"water_model": fixed})["node_id"]
+    kwargs = dict(job_dir=job, node_id=node, mutation="A:A1G", pdb_file=None, forcefield=None,
+                  water_model=None, hmr=False, is_membrane=False, ligand_chemistry=None, disulfide_bonds=None,
+                  box_dimensions=None, mutant_backend="pdbfixer", n_windows=5, lambda_schedule=None,
+                  softcore_alpha=0.5, output_name="test", endstate_builder="openmm",
+                  forcefield_xml=["amber14-all.xml", "amber14/tip3p.xml"])
+    if fixed == "opc":
+        with pytest.raises(BuildStepError) as err:
+            _resolve_inputs(**kwargs)
+        assert err.value.code == "node_execution_context_invalid"
+        assert read_node(job, node)["status"] == "pending"
+    else:
+        assert _resolve_inputs(**kwargs).water_model == fixed
+
+
+@pytest.mark.parametrize("solvent,expected", [("explicit", "metal-site"), ("implicit", "none")])
+def test_water_defaults_do_not_require_a_materialized_node(tmp_path, solvent, expected):
+    from mdclaw.structure.crystal_waters import resolve_keep_waters
+
+    # The execution context guard owns missing-node errors. Inferring the
+    # actual arguments for it must work before any conditions can be read.
+    plan = resolve_keep_waters(None, solvent_type=solvent, job_dir=str(tmp_path), node_id="prep_001")
+    assert plan["mode"] == expected
+    assert not (tmp_path / "nodes").exists()

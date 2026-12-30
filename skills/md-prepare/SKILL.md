@@ -157,8 +157,9 @@ use the HPacker-based `create_mutated_structure` branch in
    `--keep-waters metal-site` (default) keeps waters within 3.2 Å of retained
    multivalent metals. Use `all` for other structural waters or `none` for
    implicit, vacuum, membrane and FEP/ABFE. Export the unchanged PDB with
-   its water record. Follow `next.action=branch` when a refusal requires
-   a new parent or conditions. Verify any ion charge conflict against the source.
+   its water record and matching box dimensions. Follow `next.action=branch`
+   when a refusal requires a new parent or conditions. Verify any ion charge
+   conflict against the source.
    Check `metal_coordination` for changes in donor atoms, residues and crystal waters.
    If a peptide must become one ligand residue, read `peptide-ligands.md`;
    use the explicit component declaration rather than manually rewriting PDB atoms.

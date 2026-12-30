@@ -42,7 +42,7 @@ def _safe_id(value: Any, fallback: str) -> str:
 
 def _infer_format(path: Path) -> str:
     suffix = path.suffix.lower()
-    if suffix == ".cif":
+    if suffix in {".cif", ".mmcif"}:
         return "cif"
     if suffix in {".pdb", ".ent"}:
         return "pdb"
@@ -72,7 +72,7 @@ def _gemmi_models(path: Path) -> list[tuple[int, str]]:
         return []
 
     try:
-        if path.suffix.lower() == ".cif":
+        if _infer_format(path) == "cif":
             doc = gemmi.cif.read(str(path))
             structure = gemmi.make_structure_from_block(doc[0])
         else:
@@ -87,16 +87,36 @@ def _gemmi_models(path: Path) -> list[tuple[int, str]]:
     return models
 
 
-def _read_structure(path: Path):
+def _read_structure(path: Path, model_index: int = 0):
     try:
         import gemmi
     except ImportError as exc:
         raise ValueError("gemmi library not installed; cannot split source models") from exc
 
-    if path.suffix.lower() == ".cif":
-        doc = gemmi.cif.read(str(path))
-        return gemmi.make_structure_from_block(doc[0]), gemmi
-    return gemmi.read_pdb(str(path)), gemmi
+    from mdclaw.structure.crystal_waters import read_source_cif, read_source_pdb
+
+    block = None
+    if _infer_format(path) == "cif":
+        block = gemmi.cif.read(str(path))[0]
+        structure = read_source_cif(block)
+    else:
+        structure = read_source_pdb(path, split_chain_on_ter=True)
+    if not structure:
+        raise ValueError(f"source structure has no models: {path}")
+    if not 0 <= model_index < len(structure):
+        raise ValueError(f"model_index {model_index} outside 0..{len(structure) - 1}")
+
+    # Gemmi copies an atom's user flag through model cloning and symmetry
+    # operations. A source serial, chain or coordinate cannot identify the
+    # resulting copies. Keep an explicit zero distinct from an unset charge.
+    for atom in declared_zero_atoms(path, structure[model_index], block=block,
+                                    model_index=model_index, cif_reader=read_source_cif):
+        atom.flag = "0"
+    if block is not None:
+        # Assembly operations act on complete author chains. Join the parts
+        # only after Gemmi has built distinct residues for each label ID.
+        structure.merge_chain_parts()
+    return structure, gemmi, block
 
 
 def biological_assembly_request_enabled(
@@ -179,12 +199,45 @@ def _assembly_generator_metadata(assembly) -> list[dict[str, Any]]:
     return generators
 
 
-def _write_structure(structure, out_file: Path) -> None:
+def _write_structure(structure, out_file: Path, *, source_block=None) -> None:
+    """Serialize a single transformed model, restoring fields Gemmi cannot encode."""
+    from mdclaw.chemistry_constants import is_water_residue
+
     out_file.parent.mkdir(parents=True, exist_ok=True)
-    if out_file.suffix.lower() == ".cif":
-        structure.make_mmcif_document().write_file(str(out_file))
-    else:
-        structure.write_pdb(str(out_file))
+    model = structure[0]
+    neutral = [site.atom.flag == "0" for site in model.all()]
+    if _infer_format(out_file) == "cif":
+        document = structure.make_mmcif_document()
+        block = document.sole_block()
+        if any(neutral):
+            charges = block.find_values("_atom_site.pdbx_formal_charge")
+            for i, declared in zip(range(len(charges)), neutral, strict=True):
+                if declared:
+                    charges[i] = "0"
+        if source_block is not None:
+            scheme = source_block.get_mmcif_category("_pdbx_poly_seq_scheme.")
+            if scheme:
+                block.set_mmcif_category("_pdbx_poly_seq_scheme.", scheme)
+        document.write_file(str(out_file))
+        return
+
+    # The extended fourth residue column doubles as the first column of
+    # a two-character chain ID. Do not silently lose either field.
+    extended = {}
+    offset = 0
+    for chain in model:
+        for residue in chain:
+            name = residue.name
+            if len(name) == 4 and is_water_residue(name, (a.element.name for a in residue)):
+                if len(chain.name) > 1:
+                    raise ValueError(f"Water {name} on chain {chain.name} needs mmCIF output.")
+                extended.update(dict.fromkeys(range(offset, offset + len(residue)), name))
+            offset += len(residue)
+    # Repeated chain identifiers require TER boundaries even after waters.
+    names = [chain.name for chain in model]
+    structure.write_pdb(str(out_file), ter_ignores_type=len(set(names)) < len(names))
+    if any(neutral) or extended:
+        restore_pdb_zero_charges(out_file, neutral, extended_names=extended)
 
 
 def generate_biological_assembly_candidates(
@@ -226,9 +279,7 @@ def generate_biological_assembly_candidates(
         )
     )
 
-    structure, gemmi = _read_structure(structure_path)
-    if len(structure) == 0:
-        raise ValueError(f"source structure has no models: {structure_path}")
+    structure, gemmi, _ = _read_structure(structure_path)
     try:
         structure.setup_entities()
     except Exception:
@@ -335,7 +386,7 @@ def generate_biological_assembly_candidates(
     }
 
 
-def declared_zero_atoms(path: Path, model, *, block=None, model_index: int = 0):
+def declared_zero_atoms(path: Path, model, *, block=None, model_index: int = 0, cif_reader=None):
     """Identify atoms in one source model with an explicitly declared zero charge.
 
     Gemmi's Atom.charge is zero for both a neutral atom and a missing value.
@@ -357,15 +408,20 @@ def declared_zero_atoms(path: Path, model, *, block=None, model_index: int = 0):
         original = list(ids)
         for i in range(len(ids)):
             ids[i] = str(i + 1)
-        structure = gemmi.make_structure_from_block(block)
-        for i, value in enumerate(original):
-            ids[i] = value
+        try:
+            structure = (cif_reader or gemmi.make_structure_from_block)(block)
+        finally:
+            for i, value in enumerate(original):
+                ids[i] = value
         return {site.atom for site, row in zip(model.all(), structure[model_index].all(), strict=True)
                 if row.atom.serial in neutral}
 
     def key(cra):
         atom = cra.atom
-        return (cra.chain.name, cra.residue.name, str(cra.residue.seqid),
+        # Compare the joint PDB field. A single raw record can be parsed as
+        # TIP on chain 3A and the normalized model as TIP3 on chain A.
+        site = cra.residue.name.rjust(3) + cra.chain.name
+        return (site, str(cra.residue.seqid), atom.element.name,
                 atom.name, atom.altloc, atom.serial, tuple(atom.pos))
 
     # A PDB atom serial may be reused. Let Gemmi read the complete site
@@ -388,25 +444,22 @@ def declared_zero_atoms(path: Path, model, *, block=None, model_index: int = 0):
     return {cra.atom for cra in model.all() if key(cra) in neutral}
 
 
-def restore_pdb_zero_charges(path: Path, neutral_atoms: list[bool]) -> None:
+def restore_pdb_zero_charges(
+    path: Path, neutral_atoms: list[bool], *, extended_names: dict[int, str] | None = None,
+) -> None:
     """Gemmi leaves columns 79-80 blank for a zero-valued Atom.charge."""
     lines = path.read_text().splitlines()
     records = (i for i, line in enumerate(lines) if line.startswith(("ATOM  ", "HETATM")))
-    for i, declared in zip(records, neutral_atoms, strict=True):
+    for index, (i, declared) in enumerate(zip(records, neutral_atoms, strict=True)):
+        if extended_names and index in extended_names:
+            lines[i] = lines[i][:17] + extended_names[index] + lines[i][21:]
         if declared:
             lines[i] = lines[i][:78].ljust(78) + "0+"
     path.write_text("\n".join(lines) + "\n")
 
 
 def _write_single_model(path: Path, model_index: int, out_file: Path) -> None:
-    structure, gemmi = _read_structure(path)
-    if model_index < 0 or model_index >= len(structure):
-        raise ValueError(f"model_index {model_index} outside 0..{len(structure) - 1}")
-
-    block = gemmi.cif.read(str(path)).sole_block() if path.suffix.lower() in {".cif", ".mmcif"} else None
-    selected = structure[model_index]
-    neutral = declared_zero_atoms(path, selected, block=block, model_index=model_index)
-    zero_mask = [site.atom in neutral for site in selected.all()] if neutral else []
+    structure, _, block = _read_structure(path, model_index)
 
     # Keep polymer sequence/identity metadata when selecting a coordinate model.
     new_structure = structure.clone()
@@ -421,23 +474,7 @@ def _write_single_model(path: Path, model_index: int, out_file: Path) -> None:
     except Exception:
         pass
 
-    out_file.parent.mkdir(parents=True, exist_ok=True)
-    if out_file.suffix.lower() == ".cif":
-        document = new_structure.make_mmcif_document()
-        if zero_mask:
-            charges = document.sole_block().find_values("_atom_site.pdbx_formal_charge")
-            for i, declared in zip(range(len(charges)), zero_mask, strict=True):
-                if declared:
-                    charges[i] = "0"
-        if block is not None:
-            scheme = block.get_mmcif_category("_pdbx_poly_seq_scheme.")
-            if scheme:
-                document.sole_block().set_mmcif_category("_pdbx_poly_seq_scheme.", scheme)
-        document.write_file(str(out_file))
-    else:
-        new_structure.write_pdb(str(out_file))
-        if zero_mask:
-            restore_pdb_zero_charges(out_file, zero_mask)
+    _write_structure(new_structure, out_file, source_block=block)
 
 
 def _copy_candidate(src: Path, dst: Path) -> None:

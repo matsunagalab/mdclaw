@@ -9,6 +9,9 @@ signature, update the relevant section here and the matching skill examples.
 
 - `fetch_structure(...)`: preferred structure acquisition entry point for PDB,
   AlphaFold, and local files. In node mode it records `source_bundle.json`.
+  Both `.cif` and `.mmcif` identify local mmCIF files. Model selection keeps
+  water sites separated by PDB TER records or mmCIF `label_asym_id` even
+  when their author identifiers match.
   For PDB/local PDB or mmCIF sources, explicit `assembly_ids` or
   `assembly_mode` requests generate Gemmi biological assembly candidates.
   Completion also records `chain_ranges` (the `inspect_molecules` summary of
@@ -64,8 +67,11 @@ signature, update the relevant section here and the matching skill examples.
   character in the residue name and the following column as the chain ID.
   Prep preserves the formal charge of each retained ion through splitting
   and merging. An explicit zero remains distinct from a missing charge,
-  including when splitting multiple models into source candidates. Before
-  water selection, the ion name, element and any declared charge must agree. A conflict leaves the node pending with
+  including when selecting a model or making symmetry copies in a biological
+  assembly. Each copy also retains its water residue name and chain assignment.
+  Use mmCIF output for four-column water names on two-character chains.
+  Before water selection, the ion name, element and any declared charge must
+  agree. A conflict leaves the node pending with
   `unsupported_ion_for_water_model`. Check the source oxidation state
   before choosing a matching template name.
   Prep excludes waters with no occupied position (`zero_occupancy`), adds
@@ -86,9 +92,11 @@ signature, update the relevant section here and the matching skill examples.
   overlapping waters. Fragment and ligand extraction report removal of all
   parent waters. Implicit, vacuum, membrane and FEP/ABFE plans default to
   `none`. An explicit request for retention on these routes leaves prep
-  pending with `crystal_waters_route_unsupported`. When the node requires
-  retention, create a new prep with compatible conditions even if the flag
-  was omitted. A node fixed to `none` can be retried with `--keep-waters none`.
+  pending with `crystal_waters_route_unsupported`. Recovery checks the study
+  route and both fixed prep conditions together. A mistaken implicit request
+  can be retried with explicit solvent if the node requires retention and the
+  study permits it. If the plan or a fixed solvent prevents retention on such
+  a node, create a new prep with compatible conditions.
   After a study moves, its local plan under the study root takes precedence
   over a cached absolute path. An unreadable linked plan blocks prep with
   `study_plan_invalid`. Both free-energy builders
@@ -507,21 +515,33 @@ signature, update the relevant section here and the matching skill examples.
   the node. A bulk replacement does not cancel a loss.
   `donor_atom_changes` lists the prepared and current coordinating atoms of
   residues that remain in contact. Exchanging equivalent carboxylate oxygen
-  labels gives no warning. A change between one and two coordinating oxygens,
+  labels gives no warning. ASH and GLH have distinct carbonyl and hydroxyl
+  oxygens. An acid label or a side-chain proton in either file is enough to
+  distinguish them, even if one writer normalizes the residue to ASP or GLU.
+  A change between one and two coordinating oxygens,
   or replacement of a side-chain donor by a backbone donor, does warn.
   Protein nitrogen donors include neutral lysine NZ and unprotonated
   histidine ring nitrogens. The check uses both histidine tautomer names
   and explicit ring hydrogens, including for residues exported as HIS.
   Amber and the free-energy builders inherit an omitted `water_model` from
   the solv node or the matching portable solvation bundle. A direct call
-  also inherits the recorded box dimensions when they are omitted. The
-  bundle, node and requested model must agree. Each water must fit the
+  also inherits the recorded box dimensions when they are omitted.
+  Builders compare the unpadded cell lengths in the bundle, solv artifacts,
+  node metadata and any explicit arguments, allowing for CRYST1 rounding
+  in the solvated PDB. Invalid or inconsistent dimensions return
+  `explicit_solvent_box_dimensions_missing` before the builder adds its
+  packing margin. Use the PDB and dimensions from the same solvation.
+  The bundle, node and requested model must agree. Each water must fit the
   recorded site count after any required virtual sites are added. A conflict returns
   `solvation_topology_water_model_mismatch`. If the topo conditions require
   another water model, create a sibling topo inheriting the box model or
   solvate a new box. Otherwise retry the same builder without `--water-model`.
   The paired force field defaults to ff19SB for OPC and ff14SB for TIP3P.
   With no recorded or requested model, Amber defaults to OPC and ff19SB.
+  A hybrid build with OpenMM end states checks fixed water conditions
+  against the packaged XML model and verifies both end-state assignments.
+  A retained-water parent requires a fresh prep for either free-energy
+  builder, even when the requested model also conflicts with the box.
   The builder uses openmmforcefields
   (`SystemGenerator` and `GAFFTemplateGenerator`,
   with OpenFF Pablo for the PDB → topology stage). Handles ligand, metal,
@@ -587,7 +607,9 @@ signature, update the relevant section here and the matching skill examples.
   `satisfies_min_node_contract=false` markers as `build_amber_system`; it is
   not a replacement for a `min` node. Users supply XML they already trust.
   For a periodic build, a matching solvation bundle supplies missing cell
-  lengths and the water model. The builder checks each assigned template,
+  lengths and the water model. For a legacy record with lengths alone,
+  OpenMM uses the CRYST1 angles. Explicit angles must agree with the PDB.
+  The builder checks each assigned template,
   including its charges and Lennard-Jones parameters, against installed
   OpenMM references. It checks site counts and charges after adding extra
   particles. These checks apply to direct and DAG inputs, including

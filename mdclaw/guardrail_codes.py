@@ -396,7 +396,7 @@ GUARDRAIL_CODES: dict[str, str] = {
     "openmm_fallback_unsupported_water_model": "OpenMM fallback cannot make this water; install AmberTools or pick tip3p/tip4pew/spce.",
 
     # --- solvation / box / membrane ---
-    "explicit_solvent_box_dimensions_missing": "Build topology from a completed explicit-solvent solv node.",
+    "explicit_solvent_box_dimensions_missing": "Use the PDB and matching positive, finite cell dimensions from the same solvation.",
     "explicit_ions_in_implicit_solvent": "Remove explicit ions before an implicit build, or use explicit/vacuum.",
     "neutralization_charge_mismatch": "Fix retained ion or ligand charges, then rebuild solvation and topology on new nodes.",
     "solute_identity_not_preserved": "Discard this solvated output; Packmol lost or reordered a solute residue, so rebuild from the source.",

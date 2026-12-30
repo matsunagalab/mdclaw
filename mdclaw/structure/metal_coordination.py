@@ -74,8 +74,9 @@ def _read(pdb_file: str | Path) -> dict:
             "label": f"{resname} {first[21].strip()}:{first[22:27].strip()}",
             "size": len(block)}
         if resname.upper() in INSPECTED_PROTEIN_RESNAMES:
-            residue["donor_nitrogens"] = _protein_nitrogen_donors(
-                resname.upper(), {lines[i][12:16].strip() for i in block})
+            names = {lines[i][12:16].strip() for i in block}
+            residue["donor_nitrogens"] = _protein_nitrogen_donors(resname.upper(), names)
+            residue["equivalent_oxygens"] = _equivalent_oxygens(resname.upper(), names)
         (waters if is_water else residues).append(residue)
     cell = None
     for line in lines:
@@ -145,18 +146,24 @@ def has_multivalent_metal(pdb_file: str | Path) -> bool:
                for line in Path(pdb_file).read_text(errors="ignore").splitlines())
 
 
-def _donor_signature(residue: dict, names: list[str]) -> list[str]:
-    """Group interchangeable oxygens by chemical site, preserving multiplicity."""
-    resname = residue["resname"].upper()
+def _equivalent_oxygens(resname: str, names: set[str]) -> dict[str, str]:
+    """Only the two oxygens of a deprotonated carboxylate are interchangeable."""
     equivalent = {}
-    if resname in INSPECTED_PROTEIN_RESNAMES:
-        if resname[-3:] in {"ASP", "ASH"}:
-            equivalent.update(OD1="OD", OD2="OD")
-        elif resname[-3:] in {"GLU", "GLH"}:
-            equivalent.update(OE1="OE", OE2="OE")
-        if any(atom[0] in {"OXT", "OT2"} for atom in residue["atoms"]):
-            equivalent.update(O="OXT", OXT="OXT", OT1="OXT", OT2="OXT")
-    return sorted(equivalent.get(name, name) for name in names)
+    if resname.endswith("ASP") and names.isdisjoint({"HD1", "HD2"}):
+        equivalent.update(OD1="OD", OD2="OD")
+    elif resname.endswith("GLU") and names.isdisjoint({"HE1", "HE2"}):
+        equivalent.update(OE1="OE", OE2="OE")
+    if names.intersection({"OXT", "OT2"}) and names.isdisjoint({"HXT", "HOXT", "HOT2"}):
+        equivalent.update(O="OXT", OXT="OXT", OT1="OXT", OT2="OXT")
+    return equivalent
+
+
+def _same_donors(a: dict, b: dict, prev: list[str], now: list[str]) -> bool:
+    # Compare in the same naming scheme on both sides. A writer may drop
+    # hydrogens or normalize ASH/GLH, so either file can rule out symmetry.
+    common = a.get("equivalent_oxygens", {}).items() & b.get("equivalent_oxygens", {}).items()
+    equivalent = dict(common)
+    return sorted(equivalent.get(n, n) for n in prev) == sorted(equivalent.get(n, n) for n in now)
 
 
 def compare_metal_sites(reference_pdb: str | Path, current_pdb: str | Path,
@@ -204,7 +211,7 @@ def compare_metal_sites(reference_pdb: str | Path, current_pdb: str | Path,
         for owner in sorted(old["in_shell"].keys() & new["in_shell"].keys()):
             prev, now = old["in_shell"][owner], new["in_shell"][owner]
             a, b = paired[owner]
-            if _donor_signature(a, prev) != _donor_signature(b, now):
+            if not _same_donors(a, b, prev, now):
                 changes.append({"residue": a["label"], "prepared": sorted(prev), "current": sorted(now)})
         original = crystal.intersection(old["waters"])
         present = crystal.intersection(new["waters"])

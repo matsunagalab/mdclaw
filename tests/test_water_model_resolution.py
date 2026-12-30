@@ -276,3 +276,135 @@ def test_charmm_variants_are_checked_against_their_own_distribution(tmp_path):
     result = _openmm(pdb, str(xml))
     assert _charges(result) == pytest.approx([-.8476, .4238, .4238] * 2)
     assert result["parameters"]["water_model"] == "spce"
+
+
+@pytest.mark.parametrize("builder", [build_amber_system, build_openmm_system])
+@pytest.mark.parametrize("dag", [False, True])
+@pytest.mark.parametrize("source", ["bundle", "sidecar", "CRYST1"])
+def test_box_dimensions_must_agree_before_topology(tmp_path, builder, dag, source):
+    if dag:
+        job, topo = _dag(tmp_path)
+        pdb = Path(job, "nodes", "solv_001", "artifacts", "solvated.pdb")
+        args = dict(job_dir=job, node_id=topo)
+    else:
+        pdb = _box(tmp_path, "tip3p")
+        args = dict(pdb_file=str(pdb), output_dir=str(tmp_path / "out"))
+    bundle = pdb.parent / "solvation_metadata.json"
+    data = json.loads(bundle.read_text())
+    if source == "bundle":
+        data["box_dimensions"]["box_b"] = 35
+    elif source == "sidecar":
+        (pdb.parent / "box_dimensions.json").write_text(json.dumps(dict(box_a=32, box_b=35, box_c=32)))
+    else:
+        pdb.write_text(pdb.read_text().replace("32.000", "35.000", 1))
+        data["output_pdb_sha256"] = sha256_file(pdb)
+    bundle.write_text(json.dumps(data))
+    options = (dict(forcefield_xml=["amber14/tip3p.xml"], minimize=False) if builder is build_openmm_system
+               else dict(minimize_max_iterations=1))
+    result = builder(**args, **options, pablo_auto_download=False)
+    assert result.get("code") == "explicit_solvent_box_dimensions_missing", result.get("errors")
+    assert result["next_action"] and not result.get("system_xml")
+    if dag:
+        assert read_node(job, topo)["status"] == "pending"
+
+
+@pytest.mark.parametrize("length", ["32", [32], True, None, 0, -1, float("inf"), float("nan")])
+def test_invalid_portable_box_length_before_alchemical_build(tmp_path, length):
+    from mdclaw.fep.build import build_hybrid_system
+
+    pdb = _box(tmp_path, "tip3p")
+    bundle = tmp_path / "solvation_metadata.json"
+    data = json.loads(bundle.read_text())
+    data["crystal_waters"] = {"count": 0, "residue_indices": []}
+    data["box_dimensions"]["box_c"] = length
+    bundle.write_text(json.dumps(data))
+    result = build_hybrid_system(mutation="A:A1G", pdb_file=str(pdb), output_dir=str(tmp_path / "out"))
+    assert result.get("code") == "explicit_solvent_box_dimensions_missing", result.get("errors")
+    assert result["next_action"] and not result.get("system_xml")
+
+
+@pytest.mark.parametrize("builder", [build_amber_system, build_openmm_system])
+@pytest.mark.parametrize("fallback", ["CRYST1", "sidecar", "rounded"])
+def test_legacy_box_dimensions_and_cryst1_precision(tmp_path, builder, fallback):
+    pdb = _box(tmp_path, "tip3p")
+    bundle = tmp_path / "solvation_metadata.json"
+    data = json.loads(bundle.read_text())
+    if fallback == "rounded":
+        data["box_dimensions"]["box_a"] = 32.00049
+        (tmp_path / "box_dimensions.json").write_text(json.dumps(data["box_dimensions"]))
+    else:
+        del data["box_dimensions"]
+        if fallback == "CRYST1":
+            (tmp_path / "box_dimensions.json").unlink()
+        else:
+            pdb.write_text(pdb.read_text().removeprefix(_CELL))
+            data["output_pdb_sha256"] = sha256_file(pdb)
+    bundle.write_text(json.dumps(data))
+    if builder is build_openmm_system:
+        result = _openmm(pdb, "amber14/tip3p.xml")
+    else:
+        result = builder(pdb_file=str(pdb), output_dir=str(tmp_path / "out"), minimize_max_iterations=1,
+                         pablo_auto_download=False)
+    assert result["success"], result.get("errors")
+    vector = ElementTree.parse(result["system_xml"]).find("./PeriodicBoxVectors/A")
+    expected_nm = 3.4 if builder is build_amber_system else 3.2
+    assert float(vector.get("x")) == pytest.approx(expected_nm, abs=5e-5)
+
+
+@pytest.mark.parametrize("tool", ["amber", "hybrid", "decoupled"])
+@pytest.mark.parametrize("value", ["32", 34])
+def test_box_dimensions_argument_cannot_override_bundle(tmp_path, tool, value):
+    from mdclaw.fep.abfe import build_decoupled_system
+    from mdclaw.fep.build import build_hybrid_system
+
+    pdb = _box(tmp_path, "tip3p")
+    bundle = tmp_path / "solvation_metadata.json"
+    data = json.loads(bundle.read_text())
+    data["crystal_waters"] = {"count": 0}
+    bundle.write_text(json.dumps(data))
+    args = dict(pdb_file=str(pdb), output_dir=str(tmp_path / "out"),
+                box_dimensions=dict(box_a=32, box_b=32, box_c=value))
+    if tool == "amber":
+        result = build_amber_system(**args, pablo_auto_download=False, minimize_max_iterations=1)
+    elif tool == "hybrid":
+        result = build_hybrid_system(**args, mutation="A:A1G")
+    else:
+        result = build_decoupled_system(**args)
+    assert result.get("code") == "explicit_solvent_box_dimensions_missing", result.get("errors")
+    assert result["next_action"] and not result.get("system_xml")
+
+
+@pytest.mark.parametrize("location", ["metadata", "artifact"])
+def test_solv_box_dimensions_are_checked_even_for_custom_artifact_names(tmp_path, location):
+    job, topo = _dag(tmp_path)
+    node = Path(job, "nodes", "solv_001", "node.json")
+    data = json.loads(node.read_text())
+    if location == "metadata":
+        data["metadata"]["box_dimensions"] = dict(box_a=32, box_b=32, box_c=36)
+    else:
+        data["artifacts"]["box_dimensions"] = "artifacts/custom.json"
+        (node.parent / "artifacts/custom.json").write_text("[32, 32, 32]")
+    node.write_text(json.dumps(data))
+    result = build_openmm_system(job_dir=job, node_id=topo, forcefield_xml=["amber14/tip3p.xml"],
+                                 minimize=False, pablo_auto_download=False)
+    assert result.get("code") == "explicit_solvent_box_dimensions_missing", result.get("errors")
+    assert result["next_action"] and read_node(job, topo)["status"] == "pending"
+
+
+@pytest.mark.parametrize("explicit_conflict", [False, True])
+def test_openmm_legacy_lengths_do_not_override_cryst1_angles(tmp_path, explicit_conflict):
+    pdb = _box(tmp_path, "tip3p")
+    pdb.write_text(_CELL[:47] + " 110.00" + pdb.read_text()[54:])
+    bundle = tmp_path / "solvation_metadata.json"
+    data = json.loads(bundle.read_text())
+    data["output_pdb_sha256"] = sha256_file(pdb)
+    if explicit_conflict:
+        data["box_dimensions"]["gamma"] = 90
+    bundle.write_text(json.dumps(data))
+    result = _openmm(pdb, "amber14/tip3p.xml")
+    if explicit_conflict:
+        assert result.get("code") == "explicit_solvent_box_dimensions_missing"
+        return
+    assert result["success"], result["errors"]
+    vector = ElementTree.parse(result["system_xml"]).find("./PeriodicBoxVectors/B")
+    assert float(vector.get("x")) == pytest.approx(-1.094464, abs=1e-5)

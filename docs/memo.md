@@ -14,6 +14,50 @@ add the correction and say what it overturns.
 ---
 
 
+## 2026-12-30 — Recheck the seven crystal-water commits
+
+All 134 regressions from the sixth review passed on `c946f470`. Extending
+the checks to biological assemblies exposed an additional charge loss.
+A copper atom declared neutral in the deposited structure became Cu(II)
+in a generated assembly and acquired two counterions. Charge declarations
+now travel with individual atoms through symmetry operations. Model
+selection preserves four-column water names, PDB TER boundaries and
+distinct mmCIF label chains even when author residue numbers coincide.
+The coordination check treats the two oxygens of a protonated acid as
+distinct when either structure identifies the acid or its proton.
+
+A 32 Å cell with a stale 35 Å portable record produced a 37 Å Amber cell
+in a direct call and 34 Å through the DAG. Builders now cross-check the
+unexpanded cell before adding any packing margin. The OpenMM path still
+uses the PDB angles when a legacy record gives lengths alone. A hybrid
+build on an older box without a model declaration had accepted TIP3P
+under an OPC condition. It now checks the XML selection and both actual
+end states. For either free-energy builder, a valid record with retained
+waters requires a fresh prep even when the model also conflicts. Prep
+recovery checks the plan, solvent and water conditions together.
+
+The protein-only 1UBQ control retained no waters. The Ca site in 3PTB
+retained two. The 1,231 and 3,222 solute atoms respectively matched the
+previous revision and the controls with retention disabled. PDB and
+mmCIF inputs for 8FNS agreed on identities and oxygen coordinates for
+all eight metal-site waters and all 167 waters in the unrestricted mode.
+
+In the final local OpenCL run on 8FNS, the two branches shared OPC
+solvation and used 12-6 or 12-6-4 ion parameters. Both completed topology,
+minimization, 40 ps of NVT and 40 ps of NPT. The 36 saved site observations
+across the source, prep, solv and both branches retained the same donor
+oxygens and crystal water IDs. Nd 201 through 204 had 7+2, 7+2, 7+2 and
+8+2 protein and water oxygens within 3.2 Å. The nearest bulk oxygen at
+the final endpoints was 4.335 Å or 4.407 Å, respectively. The default
+restraints included 778 protein heavy atoms and four Nd ions. These checks
+cover saved endpoints and do not establish continuous occupancy.
+
+Of the 78 added tests, 66 failed on the reviewed revision. All 78 passed
+after the fixes. The non-slow suite ran in four disjoint groups with
+3,634 passes, 18 skips, one failure and one collection error. The same
+macOS mount-path assertion and missing optional MCP dependency reproduced
+on main. Ruff and CLI discovery passed.
+
 ## 2026-12-30 — Resolve the sixth crystal-water review
 
 The review of `48d5dbe5` found that a retained ion could lose its formal

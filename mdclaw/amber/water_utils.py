@@ -181,8 +181,10 @@ def resolve_water_and_forcefield(
 
 def resolve_topology_water_input(
     *, job_dir, node_id, pdb_file, water_model, forcefield, tool="build_amber_system",
+    box_dimensions=None,
 ) -> tuple[dict, dict, dict]:
     """Return the resolved DAG inputs, validated PDB water record and model decision."""
+    from mdclaw.amber.box_dimensions import resolve_box_record
     from mdclaw.structure.crystal_waters import topology_water_record
 
     # Validate the exact input once, before pairing a force field or checking
@@ -198,6 +200,17 @@ def resolve_topology_water_input(
     source = inputs.get("pdb_file") if job_dir and node_id else pdb_file
     record = topology_water_record(source, job_dir, node_id) if source and Path(source).is_file() else {}
     solvation_node_id = inputs.get("solvation_node_id")
+    # A legacy solv may lack all box declarations. Alchemical tools still
+    # run their mutation and ligand checks first. Any supplied dimensions
+    # must agree on all routes.
+    amber = tool == "build_amber_system"
+    if source:
+        record = resolve_box_record(
+            source, record, job_dir=job_dir, solv_id=solvation_node_id,
+            node_box=inputs.get("box_dimensions"), requested=box_dimensions,
+            legacy_sidecar=amber and not (job_dir and node_id),
+            required=amber and record.get("solvated"),
+        )
     decision = resolve_water_and_forcefield(
         tool=tool,
         water_model=water_model, forcefield=forcefield,

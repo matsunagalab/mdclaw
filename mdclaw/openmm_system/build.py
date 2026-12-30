@@ -537,6 +537,16 @@ def build_openmm_system(
     if solvation_water_model and any(model != solvation_water_model for model in xml_waters):
         return water_model_mismatch(xml_waters)
 
+    if water_record.get("solvated"):
+        from mdclaw.amber.box_dimensions import resolve_box_record
+
+        water_record = resolve_box_record(
+            pdb_file, water_record, job_dir=job_dir, solv_id=solvation_node_id,
+            node_box=box_dimensions, openmm=True, required=True,
+        )
+        if refusal := water_record.get("refusal"):
+            return _emit_failure(refusal)
+
     if _node_mode:
         out_dir = (Path(job_dir) / "nodes" / node_id / "artifacts").resolve()
         out_dir.mkdir(parents=True, exist_ok=True)
@@ -771,19 +781,9 @@ def build_openmm_system(
     # Packmol writes orthorhombic cell lengths in its bundle instead of a
     # CRYST1 record. Never apply an unrelated directory's box to a bare PDB.
     if not dry and water_record.get("solvated") and omm_topology.getPeriodicBoxVectors() is None:
-        dims = box_dimensions or water_record.get("box_dimensions")
-        if dims:
-            try:
-                lengths = [float(dims[k]) for k in ("box_a", "box_b", "box_c")]
-                if not all(math.isfinite(x) and x > 0 for x in lengths) or not all(
-                    math.isclose(float(dims.get(k, 90)), 90) for k in ("alpha", "beta", "gamma")
-                ):
-                    raise ValueError("expected positive orthorhombic box lengths")
-                omm_topology.setUnitCellDimensions(unit.Quantity(lengths, unit.angstrom))
-            except (ValueError, TypeError, KeyError) as exc:
-                return _emit_failure({**result, "code": "explicit_solvent_box_dimensions_missing",
-                                      "errors": [f"Invalid solvation box: {exc}"],
-                                      "next_action": "Restore the matching box dimensions or solvate again."})
+        dims = water_record["box_dimensions"]
+        lengths = [dims[k] for k in ("box_a", "box_b", "box_c")]
+        omm_topology.setUnitCellDimensions(unit.Quantity(lengths, unit.angstrom))
 
     # The modeller rebuilds the topology when adding virtual sites. Match
     # each set of residues against the templates actually loaded by this XML.

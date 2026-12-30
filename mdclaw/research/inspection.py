@@ -59,7 +59,7 @@ def detect_ptm_sites(structure_file: str) -> list[dict]:
 
     suffix = structure_path.suffix.lower()
     try:
-        if suffix == ".cif":
+        if suffix in (".cif", ".mmcif"):
             doc = gemmi.cif.read(str(structure_path))
             structure = gemmi.make_structure_from_block(doc[0])
         else:
@@ -360,18 +360,18 @@ def inspect_molecules(
         return result
 
     suffix = structure_path.suffix.lower()
-    if suffix not in [".cif", ".pdb", ".ent"]:
+    if suffix not in [".cif", ".mmcif", ".pdb", ".ent"]:
         result["errors"].append(f"Unsupported file format: {suffix}")
-        result["errors"].append("Hint: Supported formats are .cif, .pdb, and .ent")
+        result["errors"].append("Hint: Supported formats are .cif, .mmcif, .pdb, and .ent")
         logger.error(f"Unsupported file format: {suffix}")
         return result
 
-    result["file_format"] = "cif" if suffix == ".cif" else "pdb"
+    result["file_format"] = "cif" if suffix in (".cif", ".mmcif") else "pdb"
 
     try:
         # Read structure with gemmi
         logger.info(f"Reading structure with gemmi ({suffix})...")
-        if suffix == ".cif":
+        if suffix in (".cif", ".mmcif"):
             doc = gemmi.cif.read(str(structure_path))
             block = doc[0]
             structure = gemmi.make_structure_from_block(block)

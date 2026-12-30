@@ -159,25 +159,48 @@ def resolve_keep_waters(requested: Optional[str], *, solvent_type: Optional[str]
         error["next_action"] = "Retry the pending node with --keep-waters none, metal-site or all."
         return {"refusal": error}
     try:
-        route = solvent_type if solvent_type in ("implicit", "vacuum") else planned_route_without_waters(job_dir)
+        planned = planned_route_without_waters(job_dir)
     except ValueError as exc:
         return {"refusal": {"code": "study_plan_invalid", "message": str(exc), "errors": [str(exc)],
                             "next_action": "Restore the study plan JSON object and retry this pending prep."}}
+    dry = ("implicit", "vacuum")
+    fixed_solvent = fixed_mode = None
+    declared = {}
+    if job_dir and node_id:
+        from mdclaw.node.io import _read_node_json, _values_match
+
+        # This step infers arguments for the execution guard. It can run
+        # before the node exists, in which case no conditions are fixed.
+        declared = (_read_node_json(job_dir, node_id) or {}).get("conditions") or {}
+        fixed_solvent = next((s for s in (*dry, "explicit") if _values_match(declared.get("solvent_type"), s)), None)
+        fixed_mode = next((m for m in KEEP_WATERS_MODES if _values_match(declared.get("keep_waters"), m)), None)
+    route = planned or (fixed_solvent if fixed_solvent in dry else None) or (
+        solvent_type if solvent_type in dry else None)
     if route is None:
         return {"mode": mode or DEFAULT_KEEP_WATERS, "source": "argument" if mode else "default",
                 "note": None}
     from mdclaw.node.failure import condition_recovery
 
-    # Only "none" is compatible with this route. Test that correction
-    # against the node even if the caller omitted the option. A fixed
-    # "none" permits a retry, while fixed retention requires a sibling.
-    recovery = condition_recovery(
-        job_dir, node_id, "keep_waters",
-        "Run prepare_complex --keep-waters none and report the omitted waters.",
-        corrected={"keep_waters": "none"})
+    # Only a plan or fixed solvent makes the dry route unavoidable. A
+    # mistaken dry invocation can still satisfy fixed retention in explicit
+    # solvent. Check the whole correction against both immutable conditions.
+    solvent = fixed_solvent or solvent_type or "explicit"
+    if not planned and fixed_solvent not in dry and fixed_mode in ("all", "metal-site"):
+        solvent = "explicit"
+    keep = (fixed_mode or mode or DEFAULT_KEEP_WATERS) if not planned and solvent == "explicit" else "none"
+    action = f"Run prepare_complex --solvent-type {solvent} --keep-waters {keep}"
+    action += " and report the omitted waters." if keep == "none" else "."
+    recovery = {"next_action": action}
+    if declared:
+        recovery = condition_recovery(
+            job_dir, node_id, ("solvent_type", "keep_waters"), action,
+            corrected={"solvent_type": solvent, "keep_waters": keep})
     if recovery.get("retry_same_node") is False:
         message = (f"The fixed keep_waters condition conflicts with {_ROUTE_NAMES[route]}, "
                    "which requires --keep-waters none.")
+    elif keep != "none" or solvent != solvent_type:
+        message = (f"The requested preparation does not satisfy the node conditions. "
+                   f"{_ROUTE_NAMES[route]} cannot carry crystal waters.")
     elif mode in (None, "none"):
         return {"mode": "none", "source": "argument" if mode else f"default for {route}",
                 "route": route,
@@ -258,23 +281,33 @@ def _deposit_structure(path: Path):
     if path.suffix.lower() not in (".cif", ".mmcif"):
         return read_source_pdb(path, split_chain_on_ter=True)
 
-    # Gemmi can pool atoms from different label_asym_id values into the
-    # same author residue. Partition by both chain IDs before that grouping,
-    # then restore the author identifiers used for reporting.
-    block = gemmi.cif.read(str(path))[0]
+    return read_source_cif(gemmi.cif.read(str(path))[0])
+
+
+def read_source_cif(block):
+    """Partition by both chain IDs so Gemmi cannot pool distinct label sites."""
+    import gemmi
+
+    # Keep the original block available for sequence tables and charge lookup.
     authors = block.find_values("_atom_site.auth_asym_id")
     labels = block.find_values("_atom_site.label_asym_id")
+    original = list(authors)
     chains = {}
     for row, (author, label) in enumerate(zip(authors, labels)):
         key = (gemmi.cif.as_string(author), gemmi.cif.as_string(label))
         if key not in chains:
             chains[key] = str(len(chains))
         authors[row] = chains[key]
-    structure = gemmi.make_structure_from_block(block)
+    try:
+        structure = gemmi.make_structure_from_block(block)
+    finally:
+        for row, author in enumerate(original):
+            authors[row] = author
     if chains:
         names = {name: author or label for (author, label), name in chains.items()}
-        for chain in structure[0]:
-            chain.name = names[chain.name]
+        for model in structure:
+            for chain in model:
+                chain.name = names[chain.name]
     return structure
 
 
@@ -928,7 +961,7 @@ def _checked_solvation(pdb: Path, bundle, job_dir, node_id, solv) -> dict:
         raise ValueError("conflicting crystal water records for this solvated box")
     result = {"solvated": True, "count": next(iter(counts), 0)}
     if bundle:
-        if bundle.get("box_dimensions"):
+        if "box_dimensions" in bundle:
             result["box_dimensions"] = bundle["box_dimensions"]
         parameters = bundle.get("parameters") or {}
         if not isinstance(parameters, dict):

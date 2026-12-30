@@ -207,14 +207,38 @@ def _resolve_inputs(
     node_mode = bool(job_dir and node_id)
     inputs, record, ff_water = resolve_topology_water_input(
         job_dir=job_dir, node_id=node_id, pdb_file=pdb_file,
-        water_model=water_model, forcefield=forcefield, tool=tool,
+        water_model=water_model, forcefield=forcefield, tool=tool, box_dimensions=box_dimensions,
     )
+    # Correcting the model or branching at topo cannot remove waters already
+    # present in the parent. Trust that conclusion only for a valid record.
+    if "refusal" in record:
+        refusal = record["refusal"]
+        raise BuildStepError(code=refusal["code"], message=refusal["message"], extra=refusal)
+    kept = retained_water_count(record)
+    if kept:
+        from mdclaw.node.failure import prep_branch_recovery
+
+        raise BuildStepError(
+            code="crystal_waters_tool_unsupported",
+            message=f"FEP and ABFE cannot use {kept} retained crystal water(s).",
+            extra=prep_branch_recovery(
+                job_dir, node_id,
+                "Run a new prep with --keep-waters none, repeat any derived prep steps, "
+                "solvate and create a new topology for the free-energy calculation."))
     warnings = list(ff_water["warnings"])
     if ff_water["mismatch"]:
         mismatch = ff_water["mismatch"]
         raise BuildStepError(code="solvation_topology_water_model_mismatch", message=mismatch["message"],
                              extra={**mismatch["recovery"], "hints": mismatch["hints"]})
     water_model, forcefield = ff_water["water_model"], ff_water["forcefield"]
+    if endstate_builder == "openmm" and ff_water["water_model_source"] == "default":
+        # The Amber default cannot verify an OpenMM condition on a legacy
+        # box. Only use an unambiguous packaged XML name for preflight.
+        # Both assigned models are checked again in _build_endstates.
+        from mdclaw.openmm_system.build import _water_models_named_by_xml
+
+        models = _water_models_named_by_xml([x for x in forcefield_xml or [] if not Path(x).is_file()])
+        water_model = models[0] if len(models) == 1 else None
     neutralization_expected = False
     if node_mode:
         resolved = _resolve_build_amber_node_inputs(
@@ -251,26 +275,8 @@ def _resolve_inputs(
     wt_pdb = Path(pdb_file).resolve()
     if not wt_pdb.is_file():
         raise BuildStepError(code="file_not_found", message=f"pdb_file not found: {wt_pdb}")
-    if "refusal" in record:
-        refusal = record["refusal"]
-        raise BuildStepError(code=refusal["code"], message=refusal["message"], extra=refusal)
     if box_dimensions is None:
         box_dimensions = record.get("box_dimensions")
-    if endstate_builder == "openmm" and ff_water["water_model_source"] == "default":
-        # Only an Amber end state can assume OPC. With no recorded or
-        # requested model use the water that the XML actually assigns.
-        water_model = None
-    kept = retained_water_count(record)
-    if kept:
-        from mdclaw.node.failure import prep_branch_recovery
-
-        raise BuildStepError(
-            code="crystal_waters_tool_unsupported",
-            message=f"FEP and ABFE cannot use {kept} retained crystal water(s).",
-            extra=prep_branch_recovery(
-                job_dir, node_id,
-                "Run a new prep with --keep-waters none, repeat any derived prep steps, "
-                "solvate and create a new topology for the free-energy calculation."))
     return _Inputs(
         pdb_file=wt_pdb, forcefield=forcefield, water_model=water_model, box_dimensions=box_dimensions,
         is_membrane=is_membrane, ligand_chemistry=ligand_chemistry, disulfide_bonds=disulfide_bonds,

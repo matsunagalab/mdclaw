@@ -234,11 +234,11 @@ def _fetch_local_structure(
         return result
 
     suffix = src.suffix.lower()
-    if suffix not in (".pdb", ".cif", ".ent"):
+    if suffix not in (".pdb", ".cif", ".mmcif", ".ent"):
         result["warnings"].append(
-            f"Unrecognized extension {suffix!r} (expected .pdb/.cif/.ent)"
+            f"Unrecognized extension {suffix!r} (expected .pdb/.cif/.mmcif/.ent)"
         )
-    file_format = "cif" if suffix == ".cif" else "pdb"
+    file_format = "cif" if suffix in (".cif", ".mmcif") else "pdb"
 
     begin_node(job_dir, node_id)
 
