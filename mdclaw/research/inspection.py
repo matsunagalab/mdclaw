@@ -56,7 +56,6 @@ def detect_ptm_sites(structure_file: str) -> list[dict]:
 
     try:
         structure, _ = read_source_structure(structure_path)
-        structure.setup_entities()
     except Exception:
         return []
 
@@ -363,7 +362,6 @@ def inspect_molecules(
     try:
         logger.info(f"Reading structure with gemmi ({suffix})...")
         structure, _ = read_source_structure(structure_path)
-        structure.setup_entities()
 
         result["num_models"] = len(structure)
 

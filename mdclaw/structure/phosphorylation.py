@@ -146,6 +146,7 @@ def _build_source_to_merged_chain_map(
     chain_file_info: list[dict],
     proteins: list[dict],
     merge_chain_mapping: dict,
+    *, by_label: bool = False,
 ) -> dict:
     """Build the source-author-chain to merged-chain composite map.
 
@@ -164,7 +165,8 @@ def _build_source_to_merged_chain_map(
       emits one chain per file so the dict has exactly one entry whose
       value is what we want.
 
-    The result is keyed by the **full** source author chain so that PTMs
+    Use by_label for detected sites that distinguish assembly copies.
+    By default the result is keyed by the **full** source author chain so that PTMs
     coming out of ``detect_ptm_sites`` (which records the source chain as
     gemmi sees it on the source structure — multi-letter for mmCIF) line
     up directly with the merged chain id without a brittle truncate-and-
@@ -194,7 +196,7 @@ def _build_source_to_merged_chain_map(
         # split_molecules emits one chain per cleaned file, so the per-file
         # mapping has exactly one entry. Take its value (the merged id).
         merged_id = next(iter(per_file.values()))
-        grouped.setdefault(author, []).extend(
+        grouped.setdefault(cid if by_label else author, []).extend(
             (residue_range, merged_id) for residue_range in residue_ranges
         )
     return _collapse_piece_mappings(grouped)
@@ -377,7 +379,7 @@ def _remap_detected_ptm_chains(
 
 
 def _remap_disulfide_chains(
-    disulfide_bonds: list[dict], composite_chain_map: dict
+    disulfide_bonds: list[dict], composite_chain_map: dict, *, label_map=None,
 ) -> list[dict]:
     """Remap ``cys1``/``cys2`` chain ids of each disulfide pair from source to
     merged chain ids (via the same map as PTMs). ``_reconcile_cyx_cys_in_pdb``
@@ -388,9 +390,10 @@ def _remap_disulfide_chains(
         for key in ("cys1", "cys2"):
             cys = bond.get(key)
             if isinstance(cys, dict):
+                label = cys.get("source_label_asym_id") if label_map is not None else None
                 merged = _resolve_source_site_mapping(
-                    composite_chain_map,
-                    cys.get("chain"),
+                    label_map if label else composite_chain_map,
+                    label or cys.get("chain"),
                     cys.get("resnum"),
                     cys.get("icode"),
                 )

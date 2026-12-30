@@ -25,7 +25,7 @@ from pathlib import Path  # noqa: E402
 from typing import List, Optional, Dict  # noqa: E402
 
 from mdclaw.structure.pdb_utils import resolve_residue_site  # noqa: E402
-from mdclaw.structure.source_io import read_source_structure  # noqa: E402
+from mdclaw.structure.source_io import read_source_structure, solute_altlocs  # noqa: E402
 
 # One S-S bond window for every reader of a disulfide geometry. A declared or
 # detected pair *outside* it is not the same finding on both sides: longer than
@@ -85,6 +85,12 @@ def validate_declared_disulfide_pairs(pairs) -> list[str]:
     return problems
 
 
+def _selected_atom(residue, name):
+    """Use the same alternate position the split exports to the protein."""
+    positions = solute_altlocs(residue)
+    return next((atom for atom in residue if atom.name == name and atom.altloc in positions), None)
+
+
 def measure_disulfide_pairs(structure_path, pairs) -> List[dict]:
     """SG-SG distance of each declared pair as it stands in ``structure_path``.
 
@@ -105,7 +111,7 @@ def measure_disulfide_pairs(structure_path, pairs) -> List[dict]:
     for chain in model:
         for res in chain:
             if res.name in ("CYS", "CYX", "CYM"):
-                atom = res.find_atom("SG", "*")
+                atom = _selected_atom(res, "SG")
                 if atom:
                     sg[(chain.name, res.seqid.num, (res.seqid.icode or "").strip())] = atom.pos
     out = []
@@ -368,7 +374,7 @@ def _pair_key(pair: dict) -> frozenset:
     """
     def end(entry: dict) -> tuple:
         icode = entry.get("icode")
-        return (entry["chain"], entry["resnum"],
+        return (entry["chain"], entry.get("source_label_asym_id"), entry["resnum"],
                 None if icode is None else str(icode).strip())
 
     return frozenset({end(pair["cys1"]), end(pair["cys2"])})
@@ -473,7 +479,7 @@ def _merge_disulfide_pairs(
 # =============================================================================
 
 
-def _detect_disulfide_candidates(structure_path: Path) -> list[dict]:
+def _detect_disulfide_candidates(structure_path: Path, *, metal_labels=None, protein_labels=None) -> list[dict]:
     """Detect potential disulfide bonds by measuring CYS-CYS S-S distances.
 
     This is a read-only analysis that doesn't modify the structure.
@@ -490,20 +496,25 @@ def _detect_disulfide_candidates(structure_path: Path) -> list[dict]:
         metal_atoms = []
         for chain in model:
             for res in chain:
+                if metal_labels is not None and res.subchain not in metal_labels:
+                    continue
                 for atom in res:
                     element = (atom.element.name or "").strip().upper()
-                    if element in DISULFIDE_METAL_ELEMENTS:
+                    if element in DISULFIDE_METAL_ELEMENTS and atom.altloc in solute_altlocs(res):
                         metal_atoms.append((f"{res.name}{res.seqid.num}", atom.pos))
 
         # Find all CYS residues with SG atoms
         cys_residues = []
         for chain in model:
             for res in chain:
+                if protein_labels is not None and res.subchain not in protein_labels:
+                    continue
                 if res.name in ("CYS", "CYX"):
-                    sg_atom = res.find_atom("SG", "*")
+                    sg_atom = _selected_atom(res, "SG")
                     if sg_atom:
                         cys_residues.append({
                             "chain": chain.name,
+                            "source_label_asym_id": res.subchain,
                             "resnum": res.seqid.num,
                             # Without it, two cysteines sharing a number become
                             # indistinguishable downstream and the pair cannot
@@ -549,12 +560,14 @@ def _detect_disulfide_candidates(structure_path: Path) -> list[dict]:
                     candidates.append({
                         "cys1": {
                             "chain": cys1["chain"],
+                            "source_label_asym_id": cys1["source_label_asym_id"],
                             "resnum": cys1["resnum"],
                             "icode": cys1.get("icode", ""),
                             "resname": cys1["resname"],
                         },
                         "cys2": {
                             "chain": cys2["chain"],
+                            "source_label_asym_id": cys2["source_label_asym_id"],
                             "resnum": cys2["resnum"],
                             "icode": cys2.get("icode", ""),
                             "resname": cys2["resname"],
@@ -571,7 +584,7 @@ def _detect_disulfide_candidates(structure_path: Path) -> list[dict]:
     return candidates
 
 
-def _parse_ssbond_records(structure_path: Path) -> list[dict]:
+def _parse_ssbond_records(structure_path: Path, *, protein_labels=None) -> list[dict]:
     """Parse explicit disulfide bond records from PDB SSBOND or mmCIF _struct_conn.
 
     Uses gemmi's unified ``Structure.connections`` which exposes both PDB
@@ -598,19 +611,11 @@ def _parse_ssbond_records(structure_path: Path) -> list[dict]:
             return []
         model = st[0]
 
-        def _find_sg_atom(addr):
-            """Locate the SG atom described by a gemmi AtomAddress, if any."""
-            try:
-                chain = model.find_chain(addr.chain_name)
-                if chain is None:
-                    return None
-                # Prefer exact seqid match; fallback to iterating residues.
-                for res in chain:
-                    if res.seqid.num == addr.res_id.seqid.num and res.name == addr.res_id.name:
-                        return res.find_atom(addr.atom_name or "SG", "*")
-                return None
-            except Exception:
-                return None
+        def _sites(addr):
+            chain = model.find_chain(addr.chain_name)
+            if chain is None:
+                return []
+            return [res for res in chain if res.seqid == addr.res_id.seqid and res.name == addr.res_id.name]
 
         for conn in st.connections:
             if conn.type != gemmi.ConnectionType.Disulf:
@@ -635,8 +640,19 @@ def _parse_ssbond_records(structure_path: Path) -> list[dict]:
                 "source": "pdb_ssbond",
             }
 
-            a1 = _find_sg_atom(p1)
-            a2 = _find_sg_atom(p2)
+            # An author-only record cannot identify a specific assembly
+            # copy. Use the per-copy sulfur distances for those endpoints.
+            sites = [_sites(p1), _sites(p2)]
+            if any(len(matches) > 1 for matches in sites):
+                continue
+            if protein_labels is not None and any(
+                    matches and matches[0].subchain not in protein_labels for matches in sites):
+                continue
+            for key, matches in zip(("cys1", "cys2"), sites):
+                if matches:
+                    entry[key]["source_label_asym_id"] = matches[0].subchain
+            a1, a2 = (_selected_atom(matches[0], addr.atom_name or "SG") if matches else None
+                      for matches, addr in zip(sites, (p1, p2)))
             if a1 is not None and a2 is not None:
                 dx = a1.pos.x - a2.pos.x
                 dy = a1.pos.y - a2.pos.y

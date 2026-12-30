@@ -246,7 +246,7 @@ def _close_atom_pairs(pdb_path, cutoff: float = CLOSE_CONTACT_ANGSTROM) -> list[
     return sorted(found, key=lambda pair: pair[1])
 
 
-def _disulfide_pairs_in_merged_frame(disulfide_pairs, chain_mapping_entries):
+def _disulfide_pairs_in_merged_frame(disulfide_pairs, chain_mapping_entries, *, label_map=None):
     """Rewrite declared pairs into the merged structure's chain ids.
 
     The merge may rename chains, and a pair still written in author chains would
@@ -284,8 +284,15 @@ def _disulfide_pairs_in_merged_frame(disulfide_pairs, chain_mapping_entries):
         if sites is None:
             continue
         moved = []
-        for chain_id, resnum, icode in sites:
+        for key, (chain_id, resnum, icode) in zip(("cys1", "cys2"), sites):
             icode = icode if icode is not None else ""
+            label = (pair.get(key) or {}).get("source_label_asym_id")
+            if label and label_map is not None:
+                target = _resolve_source_site_mapping(label_map, label, resnum, icode)
+                if target is None:
+                    break
+                moved.append({"chain": target, "resnum": resnum, "icode": icode})
+                continue
             target = owner.get((chain_id, int(resnum), icode))
             if target is None:
                 targets = targets_by_chain.get(chain_id)
@@ -748,6 +755,7 @@ def _resolve_prepare_node_structure_file(
     from mdclaw._node import resolve_node_inputs
 
     inputs = resolve_node_inputs(job_dir, node_id, "prep")
+    coordinate_override = None
     if inputs.get("source_bundle_file"):
         try:
             from mdclaw.source_bundle import materialize_source_selection
@@ -764,8 +772,10 @@ def _resolve_prepare_node_structure_file(
                     selected["structure_file"], structure_file,
                     Path(job_dir) / "nodes" / node_id / "artifacts" / "identity_checked_input.cif",
                 )
+                coordinate_override = str(Path(structure_file).resolve())
             return {
                 "structure_file": selected.get("structure_file"),
+                "coordinate_override": coordinate_override,
                 "input_resolution_error": inputs.get("input_resolution_error"),
                 "input_resolution_errors": inputs.get("input_resolution_errors", []),
                 "source_bundle_file": selected.get("source_bundle_file"),
@@ -790,12 +800,14 @@ def _resolve_prepare_node_structure_file(
             if Path(structure_file).resolve() != Path(inputs["structure_file"]).resolve():
                 artifacts = Path(job_dir) / "nodes" / node_id / "artifacts"
                 artifacts.mkdir(parents=True, exist_ok=True)
+                coordinate_override = str(Path(structure_file).resolve())
                 structure_file = checked_structure_override(
                     inputs["structure_file"], structure_file, artifacts / "identity_checked_input.cif")
         except (ValueError, OSError, RuntimeError) as exc:
             return {"structure_file": None, "input_resolution_error": str(exc)}
     return {
         "structure_file": structure_file or inputs.get("structure_file"),
+        "coordinate_override": coordinate_override,
         "input_resolution_error": inputs.get("input_resolution_error"),
         "input_resolution_errors": inputs.get("input_resolution_errors", []),
         "source_bundle_file": inputs.get("source_bundle_file"),
@@ -964,7 +976,8 @@ def _inside_windows(pair, windows) -> bool:
     return True
 
 
-def deposit_disulfides(structure_path, select_chains=None, range_windows=None) -> list[dict]:
+def deposit_disulfides(structure_path, select_chains=None, range_windows=None, *,
+                       metal_labels=None, protein_labels=None) -> list[dict]:
     """The disulfides the deposit says are there, on the selected chains and ranges.
 
     SSBOND / ``_struct_conn`` records merged with S-S distances (metal-bridged
@@ -981,8 +994,8 @@ def deposit_disulfides(structure_path, select_chains=None, range_windows=None) -
 
     try:
         detected = _merge_disulfide_pairs(
-            _parse_ssbond_records(Path(structure_path)),
-            _detect_disulfide_candidates(Path(structure_path)),
+            _parse_ssbond_records(Path(structure_path), protein_labels=protein_labels),
+            _detect_disulfide_candidates(Path(structure_path), metal_labels=metal_labels, protein_labels=protein_labels),
             select_chains=select_chains,
         )
     except Exception:  # noqa: BLE001 - detection is evidence, never a crash
@@ -1000,7 +1013,7 @@ def deposit_disulfides(structure_path, select_chains=None, range_windows=None) -
 
 
 def _detected_disulfides_not_declared(structure_path, declared_pairs, select_chains,
-                                      range_windows=None) -> list[dict]:
+                                      range_windows=None, *, metal_labels=None, protein_labels=None) -> list[dict]:
     """Bonded disulfides the deposit shows that a declared list leaves out.
 
     A declared ``--disulfide-pairs`` list replaces detection entirely, and
@@ -1012,12 +1025,13 @@ def _detected_disulfides_not_declared(structure_path, declared_pairs, select_cha
     declared list neither names nor names with ``form_bond: false``.
     """
     declared_keys = {_source_pair_key(pair) for pair in declared_pairs or []} - {None}
-    return [pair for pair in deposit_disulfides(structure_path, select_chains, range_windows)
-            if _source_pair_key(pair) not in declared_keys]
+    detected = deposit_disulfides(structure_path, select_chains, range_windows, metal_labels=metal_labels,
+                                  protein_labels=protein_labels)
+    return [pair for pair in detected if _source_pair_key(pair) not in declared_keys]
 
 
 def _unformed_disulfides_in_merged(merged_pdb, disulfide_bonds, deposit_pairs=None,
-                                   chain_mapping_entries=None) -> list[dict]:
+                                   chain_mapping_entries=None, *, label_map=None) -> list[dict]:
     """Disulfides the prepared structure should carry and does not.
 
     The invariant behind every disulfide path, checked on the merged file
@@ -1107,7 +1121,7 @@ def _unformed_disulfides_in_merged(merged_pdb, disulfide_bonds, deposit_pairs=No
 
     if deposit_pairs:
         mapped, _unmapped = _disulfide_pairs_in_merged_frame(
-            deposit_pairs, chain_mapping_entries or [])
+            deposit_pairs, chain_mapping_entries or [], label_map=label_map)
         for pair in mapped:
             ends = (resolve(pair["cys1"]), resolve(pair["cys2"]))
             if None in ends:
@@ -2100,6 +2114,8 @@ def prepare_complex(
         protonation_method)
     if deprecated_method_warning:
         result["warnings"].append(deprecated_method_warning)
+    if _resolved_structure.get("coordinate_override"):
+        result["coordinate_override"] = _resolved_structure["coordinate_override"]
     result["source_bundle_file"] = _resolved_structure.get("source_bundle_file")
     result["source_selection_file"] = _resolved_structure.get("source_selection_file")
     result["source_selection"] = _resolved_structure.get("source_selection")
@@ -2348,153 +2364,6 @@ def prepare_complex(
         glycan_extra_labels = list(
             (glycan_selection_adjustment or {}).get("added_chain_ids") or [])
 
-        # Step 1.5: Aggregate disulfide bonds. When the caller supplies
-        # ``disulfide_pairs`` explicitly, it is a **complete replacement** of
-        # auto-detection — empty list means "no disulfides at all". Otherwise
-        # we merge explicit PDB SSBOND / mmCIF _struct_conn entries with
-        # distance-based candidates so downstream tools have a single
-        # chain-filtered source of truth. Detection runs on the ORIGINAL
-        # structure file (before splitting) so inter-chain pairs survive.
-        if disulfide_pairs is not None:
-            # A copy of the records, not of the list: the merged-frame remap
-            # below rewrites chains in place and adds keys, and on the
-            # caller's own dicts that rewrote the receipt's "requested" pairs
-            # (028_complex_1dfj: the agent passed E:26-E:84, the receipt
-            # showed A:26-A:84 with original_chain E).
-            import copy
-
-            disulfide_bonds = copy.deepcopy(list(disulfide_pairs))
-            for b in disulfide_bonds:
-                b.setdefault("source", "user_override")
-            logger.info(
-                f"Disulfide pairs overridden by caller: {len(disulfide_bonds)} pair(s)"
-            )
-            disulfide_source = "user_override"
-            # The deposit's own SG-SG distance for every declared pair, read
-            # before anything is rebuilt: a pair that later comes back short is
-            # then attributable to the input rather than to the repair.
-            from mdclaw.structure.disulfide import measure_disulfide_pairs
-
-            input_geometry = measure_disulfide_pairs(structure_path, disulfide_bonds)
-            result["declared_disulfide_input_geometry"] = input_geometry
-            for entry, bond in zip(input_geometry, disulfide_bonds):
-                if entry.get("geometry") is not None:
-                    bond.setdefault("geometry", entry["geometry"])
-                    bond.setdefault("distance_angstrom", entry["sg_sg_angstrom"])
-            # Both sulfurs observed and beyond bonding distance: preparation
-            # keeps observed atoms where the deposit put them (loop repair
-            # included), so the merged check is certain to refuse the pair --
-            # after the whole preparation, as "came back at 3.48 A", although
-            # nothing was rebuilt (035_nanobody_6gwn, campaign v2: B22-B96 is
-            # 3.49 A apart in the deposit). Decided here, with the node pending.
-            from mdclaw.structure.disulfide import (
-                DISULFIDE_BOND_MAX_ANGSTROM as _ss_max,
-                DISULFIDE_BOND_MIN_ANGSTROM as _ss_min,
-            )
-            # A declared list is a complete replacement, and a bonded disulfide
-            # it leaves out is refused rather than dropped: omission is not a
-            # decision (096_soluble_1ay7 v2 passed '[]' and lost C7-C96). A
-            # pair is kept reduced only when it is named with form_bond false.
-            suppressed = _detected_disulfides_not_declared(
-                structure_path, disulfide_bonds, ss_select_chains,
-                range_windows=chain_selection["range_windows_by_author"])
-            if suppressed:
-                spelled = ", ".join(_spell_pair(b) + f" ({b.get('distance_angstrom')} A)"
-                                    for b in suppressed)
-                result["errors"].append(
-                    f"The declared --disulfide-pairs list leaves out {len(suppressed)} "
-                    f"disulfide(s) the deposit shows bonded: {spelled}. Omitting a bonded "
-                    "pair does not reduce it; name it with form_bond false to keep it reduced.")
-                result["code"] = "detected_disulfides_suppressed"
-                result["context"] = {"suppressed_disulfides": [_spell_pair(b) for b in suppressed]}
-                result["next_action"] = _suppressed_disulfides_next_action(
-                    disulfide_pairs, suppressed)
-                return _refused(result)
-            unbonded = [entry for entry, bond in zip(input_geometry, disulfide_bonds)
-                        if entry.get("geometry") == "not_formed"
-                        and bond.get("form_bond", True) is not False]
-            if unbonded:
-                for entry in unbonded:
-                    result["errors"].append(
-                        f"Declared disulfide {entry['chain1']}:{entry['resnum1']}"
-                        f"{entry.get('icode1') or ''}-{entry['chain2']}:{entry['resnum2']}"
-                        f"{entry.get('icode2') or ''}: the deposit places the two sulfurs "
-                        f"{entry['sg_sg_angstrom']:.2f} A apart (a bond is {_ss_min}-{_ss_max} A), "
-                        "and preparation keeps observed atoms where the deposit put them, so "
-                        "this bond cannot be formed from this structure")
-                result["code"] = "declared_disulfide_unbonded_in_source"
-                result["hints"] = [
-                    'Drop the pair (or give it "form_bond": false) and let detection decide; '
-                    "it forms only the pairs the deposit's geometry supports.",
-                ]
-                return _refused(result)
-        else:
-            from mdclaw.structure.disulfide import (
-                _detect_disulfide_candidates,
-                _parse_ssbond_records,
-            )
-            ssbond_pairs = _parse_ssbond_records(structure_path)
-            distance_pairs = _detect_disulfide_candidates(structure_path)
-            disulfide_bonds = _merge_disulfide_pairs(
-                ssbond_pairs, distance_pairs, select_chains=ss_select_chains
-            )
-            if disulfide_bonds:
-                logger.info(
-                    f"Disulfide pairs detected: {len(disulfide_bonds)} "
-                    f"(ssbond={len(ssbond_pairs)}, distance={len(distance_pairs)})"
-                )
-            disulfide_source = "auto_detected"
-        # Overlapping sulfurs are reported the same way whichever route named
-        # the pair: the auto-detected 1.30 A pair and the declared one are the
-        # same atoms, and until now only the declared one was ever remarked on.
-        for bond in disulfide_bonds:
-            if bond.get("geometry") == "overlap":
-                cys1, cys2 = bond.get("cys1") or {}, bond.get("cys2") or {}
-                result.setdefault("warning_records", []).append({
-                    "code": "disulfide_sg_overlap",
-                    "pair": f"{cys1.get('chain', '')}{cys1.get('resnum')}-"
-                            f"{cys2.get('chain', '')}{cys2.get('resnum')}",
-                    "sg_sg_angstrom": bond.get("distance_angstrom"),
-                    "source": bond.get("source"),
-                })
-                result["warnings"].append(
-                    f"Disulfide {cys1.get('chain', '')}{cys1.get('resnum')}-"
-                    f"{cys2.get('chain', '')}{cys2.get('resnum')}: SG-SG "
-                    f"{bond.get('distance_angstrom')} A in the input is shorter than "
-                    "an S-S bond; the deposit overlaps the two sulfurs. The bond is "
-                    "formed and minimization relaxes it (code disulfide_sg_overlap)"
-                )
-        # A sulfur holds one disulfide whatever the source. `_merge_disulfide_pairs`
-        # enforces that for auto-detected pairs; a caller-supplied list bypassed it
-        # entirely, so an impossible pairing reached the builder unremarked. An
-        # explicit instruction is refused rather than silently trimmed.
-        claimed_by: dict = {}
-        for pair in disulfide_bonds:
-            for end in ((pair.get("cys1") or {}), (pair.get("cys2") or {})):
-                icode = end.get("icode")
-                # The insertion code is part of the sulfur's identity: without
-                # it A52 and A52A read as one cysteine, and two legitimate bonds
-                # are refused as one sulfur holding both.
-                key = (end.get("chain"), end.get("resnum"),
-                       None if icode is None else str(icode).strip())
-                if key[0] is None and key[1] is None:
-                    continue
-                claimed_by.setdefault(key, []).append(pair)
-        overbonded = {key: pairs for key, pairs in claimed_by.items() if len(pairs) > 1}
-        if overbonded:
-            named = ", ".join(f"{chain}:{resnum}{icode or ''}"
-                              for chain, resnum, icode in sorted(
-                                  overbonded,
-                                  key=lambda k: (str(k[0]), str(k[1]), str(k[2] or ""))))
-            result["errors"].append(
-                f"Disulfide pairing gives more than one bond to {named}; a cysteine "
-                "holds at most one disulfide")
-            result["code"] = "invalid_disulfide_pairing"
-            return _refused(result)
-
-        result["disulfide_bonds"] = disulfide_bonds
-        result["disulfide_source"] = disulfide_source
-
         try:
             resolved_n_terminal_cap, resolved_c_terminal_cap = _resolve_terminal_cap_settings(
                 cap_termini=cap_termini,
@@ -2663,6 +2532,167 @@ def prepare_complex(
             refusal = validate_pdb_ion_identities(Path(ion_file))
             if refusal:
                 return _refused({**result, **refusal})
+
+        components = split_result.get("chain_file_info") or []
+        retained = set(result["retained_ion_files"])
+        ions = {c["chain_id"]: c for c in components if c["file"] in retained}
+        # Coordinating metals may also belong to a selected cofactor.
+        metal_labels = set(ions) | {c["chain_id"] for c in components if c.get("chain_type") != "ion"}
+        protein_files = set(split_result.get("protein_files") or [])
+        protein_labels = {c["chain_id"] for c in components if c["file"] in protein_files}
+        # Before a split delivers any components, detection still covers
+        # the requested selection, including any omitted declared bonds.
+        ss_labels = protein_labels if components else chain_selection["label_ids"]
+
+        # Step 2.5: Aggregate disulfide bonds. When the caller supplies
+        # ``disulfide_pairs`` explicitly, it is a **complete replacement** of
+        # auto-detection — empty list means "no disulfides at all". Otherwise
+        # we merge explicit PDB SSBOND / mmCIF _struct_conn entries with
+        # distance-based candidates so downstream tools have a single
+        # chain-filtered source of truth. Detection runs on the ORIGINAL
+        # structure file so inter-chain pairs survive, with the actual
+        # split labels so discarded metals cannot suppress a bond.
+        if disulfide_pairs is not None:
+            # A copy of the records, not of the list: the merged-frame remap
+            # below rewrites chains in place and adds keys, and on the
+            # caller's own dicts that rewrote the receipt's "requested" pairs
+            # (028_complex_1dfj: the agent passed E:26-E:84, the receipt
+            # showed A:26-A:84 with original_chain E).
+            import copy
+
+            disulfide_bonds = copy.deepcopy(list(disulfide_pairs))
+            for b in disulfide_bonds:
+                b.setdefault("source", "user_override")
+            logger.info(
+                f"Disulfide pairs overridden by caller: {len(disulfide_bonds)} pair(s)"
+            )
+            disulfide_source = "user_override"
+            # The deposit's own SG-SG distance for every declared pair, read
+            # before anything is rebuilt: a pair that later comes back short is
+            # then attributable to the input rather than to the repair.
+            from mdclaw.structure.disulfide import measure_disulfide_pairs
+
+            input_geometry = measure_disulfide_pairs(structure_path, disulfide_bonds)
+            result["declared_disulfide_input_geometry"] = input_geometry
+            for entry, bond in zip(input_geometry, disulfide_bonds):
+                if entry.get("geometry") is not None:
+                    bond.setdefault("geometry", entry["geometry"])
+                    bond.setdefault("distance_angstrom", entry["sg_sg_angstrom"])
+            # Both sulfurs observed and beyond bonding distance: preparation
+            # keeps observed atoms where the deposit put them (loop repair
+            # included), so the merged check is certain to refuse the pair --
+            # after the whole preparation, as "came back at 3.48 A", although
+            # nothing was rebuilt (035_nanobody_6gwn, campaign v2: B22-B96 is
+            # 3.49 A apart in the deposit). Decided here, with the node pending.
+            from mdclaw.structure.disulfide import (
+                DISULFIDE_BOND_MAX_ANGSTROM as _ss_max,
+                DISULFIDE_BOND_MIN_ANGSTROM as _ss_min,
+            )
+            # A declared list is a complete replacement, and a bonded disulfide
+            # it leaves out is refused rather than dropped: omission is not a
+            # decision (096_soluble_1ay7 v2 passed '[]' and lost C7-C96). A
+            # pair is kept reduced only when it is named with form_bond false.
+            suppressed = _detected_disulfides_not_declared(
+                structure_path, disulfide_bonds, ss_select_chains,
+                range_windows=chain_selection["range_windows_by_author"], metal_labels=metal_labels,
+                protein_labels=ss_labels)
+            if suppressed:
+                spelled = ", ".join(_spell_pair(b) + f" ({b.get('distance_angstrom')} A)"
+                                    for b in suppressed)
+                result["errors"].append(
+                    f"The declared --disulfide-pairs list leaves out {len(suppressed)} "
+                    f"disulfide(s) the deposit shows bonded: {spelled}. Omitting a bonded "
+                    "pair does not reduce it; name it with form_bond false to keep it reduced.")
+                result["code"] = "detected_disulfides_suppressed"
+                result["context"] = {"suppressed_disulfides": [_spell_pair(b) for b in suppressed]}
+                result["next_action"] = _suppressed_disulfides_next_action(
+                    disulfide_pairs, suppressed)
+                return _refused(result)
+            unbonded = [entry for entry, bond in zip(input_geometry, disulfide_bonds)
+                        if entry.get("geometry") == "not_formed"
+                        and bond.get("form_bond", True) is not False]
+            if unbonded:
+                for entry in unbonded:
+                    result["errors"].append(
+                        f"Declared disulfide {entry['chain1']}:{entry['resnum1']}"
+                        f"{entry.get('icode1') or ''}-{entry['chain2']}:{entry['resnum2']}"
+                        f"{entry.get('icode2') or ''}: the deposit places the two sulfurs "
+                        f"{entry['sg_sg_angstrom']:.2f} A apart (a bond is {_ss_min}-{_ss_max} A), "
+                        "and preparation keeps observed atoms where the deposit put them, so "
+                        "this bond cannot be formed from this structure")
+                result["code"] = "declared_disulfide_unbonded_in_source"
+                result["hints"] = [
+                    'Drop the pair (or give it "form_bond": false) and let detection decide; '
+                    "it forms only the pairs the deposit's geometry supports.",
+                ]
+                return _refused(result)
+        else:
+            from mdclaw.structure.disulfide import (
+                _detect_disulfide_candidates,
+                _parse_ssbond_records,
+            )
+            ssbond_pairs = _parse_ssbond_records(structure_path, protein_labels=ss_labels)
+            distance_pairs = _detect_disulfide_candidates(
+                structure_path, metal_labels=metal_labels, protein_labels=ss_labels)
+            disulfide_bonds = _merge_disulfide_pairs(
+                ssbond_pairs, distance_pairs, select_chains=ss_select_chains
+            )
+            if disulfide_bonds:
+                logger.info(
+                    f"Disulfide pairs detected: {len(disulfide_bonds)} "
+                    f"(ssbond={len(ssbond_pairs)}, distance={len(distance_pairs)})"
+                )
+            disulfide_source = "auto_detected"
+        # Overlapping sulfurs are reported the same way whichever route named
+        # the pair: the auto-detected 1.30 A pair and the declared one are the
+        # same atoms, and until now only the declared one was ever remarked on.
+        for bond in disulfide_bonds:
+            if bond.get("geometry") == "overlap":
+                cys1, cys2 = bond.get("cys1") or {}, bond.get("cys2") or {}
+                result.setdefault("warning_records", []).append({
+                    "code": "disulfide_sg_overlap",
+                    "pair": f"{cys1.get('chain', '')}{cys1.get('resnum')}-"
+                            f"{cys2.get('chain', '')}{cys2.get('resnum')}",
+                    "sg_sg_angstrom": bond.get("distance_angstrom"),
+                    "source": bond.get("source"),
+                })
+                result["warnings"].append(
+                    f"Disulfide {cys1.get('chain', '')}{cys1.get('resnum')}-"
+                    f"{cys2.get('chain', '')}{cys2.get('resnum')}: SG-SG "
+                    f"{bond.get('distance_angstrom')} A in the input is shorter than "
+                    "an S-S bond; the deposit overlaps the two sulfurs. The bond is "
+                    "formed and minimization relaxes it (code disulfide_sg_overlap)"
+                )
+        # A sulfur holds one disulfide whatever the source. `_merge_disulfide_pairs`
+        # enforces that for auto-detected pairs; a caller-supplied list bypassed it
+        # entirely, so an impossible pairing reached the builder unremarked. An
+        # explicit instruction is refused rather than silently trimmed.
+        claimed_by: dict = {}
+        for pair in disulfide_bonds:
+            for end in ((pair.get("cys1") or {}), (pair.get("cys2") or {})):
+                icode = end.get("icode")
+                # The insertion code is part of the sulfur's identity: without
+                # it A52 and A52A read as one cysteine, and two legitimate bonds
+                # are refused as one sulfur holding both.
+                key = (end.get("source_label_asym_id") or end.get("chain"), end.get("resnum"),
+                       None if icode is None else str(icode).strip())
+                if key[0] is None and key[1] is None:
+                    continue
+                claimed_by.setdefault(key, []).append(pair)
+        overbonded = {key: pairs for key, pairs in claimed_by.items() if len(pairs) > 1}
+        if overbonded:
+            named = ", ".join(f"{chain}:{resnum}{icode or ''}"
+                              for chain, resnum, icode in sorted(
+                                  overbonded,
+                                  key=lambda k: (str(k[0]), str(k[1]), str(k[2] or ""))))
+            result["errors"].append(
+                f"Disulfide pairing gives more than one bond to {named}; a cysteine "
+                "holds at most one disulfide")
+            result["code"] = "invalid_disulfide_pairing"
+            return _refused(result)
+
+        result["disulfide_bonds"] = disulfide_bonds
+        result["disulfide_source"] = disulfide_source
 
         # Two more refusals the split output decides, before anything runs.
         terminal_builds = bool(build_terminal_missing_residues or terminal_caps_requested)
@@ -2842,11 +2872,6 @@ def prepare_complex(
             protonation_states_for_metal_sites,
         )
 
-        components = split_result.get("chain_file_info") or []
-        retained = set(result["retained_ion_files"])
-        ions = {c["chain_id"]: c for c in components if c["file"] in retained}
-        protein_files = set(split_result.get("protein_files") or [])
-        protein_labels = {c["chain_id"] for c in components if c["file"] in protein_files}
         metal_sites = []
         for site in detect_metal_sites(structure_path, select_chains=ss_select_chains, donor_labels=protein_labels):
             component = ions.get(site["source_label_asym_id"])
@@ -3856,9 +3881,12 @@ def prepare_complex(
                     # (chain, resnum) against the MERGED pdb, so the pair chain
                     # ids must be merged ids (else a chain reassignment makes it
                     # promote/demote the wrong CYS).
+                    label_map = _build_source_to_merged_chain_map(
+                        split_result.get("chain_file_info", []), result.get("proteins", []),
+                        merge_result.get("chain_mapping", {}), by_label=True)
                     if result.get("disulfide_bonds"):
                         _remap_disulfide_chains(
-                            result["disulfide_bonds"], composite_map
+                            result["disulfide_bonds"], composite_map, label_map=label_map
                         )
 
                     # Reconcile CYS/CYX residue names against the
@@ -3932,8 +3960,10 @@ def prepare_complex(
                             result.get("disulfide_bonds", []),
                             deposit_pairs=deposit_disulfides(
                                 structure_path, written_authors,
-                                chain_selection["range_windows_by_author"],
+                                chain_selection["range_windows_by_author"], metal_labels=metal_labels,
+                                protein_labels=protein_labels,
                             ) if written_authors else [],
+                            label_map=label_map,
                             chain_mapping_entries=merge_result.get("chain_mapping_entries") or [],
                         )
                         if unformed:

@@ -188,6 +188,9 @@ placed directly after `message` and never stubbed by brief output:
   `water_model_source: inherited from solv node solv_001`) is carried along.
 - `ignored_options`: in node mode, options the DAG supersedes (`output_dir`,
   and the stage's resolved inputs such as `pdb_file` or the XML triple).
+  If prep accepted a coordinate override, `structure_file` appears under
+  `options` with `source=coordinate_override` and the resolved input path.
+  The parent still supplies polymer identity and sequence.
 - `facts`: the stage's figures, taken from the result the tool already
   produced. prep: chains with residue counts and termini, residue-range
   pieces, ligands with charges and protonation, disulfides, unmodeled
@@ -270,7 +273,9 @@ job's node index (`_preflight_fix`), plus `dag` and `next`:
   a suggested branch. Both `next` and `trace_failure` rebuild its command
   using the current job directory, including after a study is copied.
   `prepare_complex` reserves the node before writing source selection
-  files. The OpenMM XML builder reserves it during in-memory validation.
+  files. Guarded calls with a job and node ID use the retrying node reader
+  before claiming the node. A missing record cannot authorize a write.
+  The OpenMM XML builder reserves it during in-memory validation.
   Failure recording also checks ownership under the node lock before
   writing evidence or changing status. A competing process receives
   `node_already_running` and leaves the live owner's work untouched.

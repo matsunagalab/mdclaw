@@ -20,7 +20,7 @@ logger = logging.getLogger(__name__)
 from mdclaw.node.constants import CANONICAL_FORWARD_NODE_TYPE, DAG_GUIDANCE, NODE_STATUSES, NODE_STATUS_ALIASES, NODE_TYPE_ORDER, OPERATIONAL_METADATA_KEYS, SCHEMA_VERSION, STAGE_CHAIN_TEXT, STRUCTURED_NODE_ID_RE, TERMINAL_NODE_STATUSES, _ALLOWED_PARENT_TYPES, _AUTO_PARENT_PREFERENCE, normalize_node_type, suggest_node_type  # noqa: E402
 from mdclaw.node.condition_hints import comparable_condition_values, describe_condition_key, resolve_condition_key  # noqa: E402
 from mdclaw.node.io import _atomic_write_json, _values_match, normalize_artifact_paths  # noqa: E402
-from mdclaw.node.progress import _load_progress_v3, _next_node_id, _node_progress_summary  # noqa: E402
+from mdclaw.node.progress import _existing_progress_v3, _load_progress_v3, _next_node_id, _node_progress_summary  # noqa: E402
 from mdclaw.node.snapshot import cap_ids, dag_snapshot, describe_nodes, node_missing_error, nodes_of_type  # noqa: E402
 from mdclaw.node.validation import _node_is_terminal, _normalize_node_status, _terminal_node_sealed_response, _validate_analyze_conditions  # noqa: E402
 
@@ -808,6 +808,11 @@ def _create_node_in_progress(
     the node in ``progress`` (not yet written to disk). Called under
     ``progress.lock`` by ``create_node`` (one node, one index write) and by
     ``_create_nodes_bulk`` (a round of segments, one index write)."""
+    from mdclaw.node.validation import fixed_condition_error
+
+    error = fixed_condition_error(node_type, conditions)
+    if error:
+        return error
     nodes_index = progress.get("nodes", {})
 
     # Soft study-first check: the source node is the entry point of a job
@@ -1268,17 +1273,18 @@ def _apply_status(
                 data["warnings"] = existing
             else:
                 data[key] = value
-        _atomic_write_json(node_json, data)
-        seals = _INVOCATION_SEALS.get()
-        if seals is not None and canonical_status in TERMINAL_NODE_STATUSES:
-            seals.add(node_dir.resolve())
-
+        # Validate the index under both locks before publishing a node
+        # transition. Even failure recording must preserve an unseen index.
         jd = Path(job_dir)
         with file_lock(jd / "progress.lock"):
             pj = jd / "progress.json"
-            progress = _load_progress_v3(pj, create_if_missing=True)
+            progress = _existing_progress_v3(pj)
             nodes = progress.setdefault("nodes", {})
             nodes[node_id] = _node_progress_summary(data)
+            _atomic_write_json(node_json, data)
+            seals = _INVOCATION_SEALS.get()
+            if seals is not None and canonical_status in TERMINAL_NODE_STATUSES:
+                seals.add(node_dir.resolve())
             _atomic_write_json(pj, progress)
     if canonical_status in TERMINAL_NODE_STATUSES:
         _release_owner(job_dir, node_id)
@@ -1549,7 +1555,8 @@ def slurm_submission_matches(metadata: dict, job_id: str) -> bool:
 
 
 def _claim_node(job_dir: str, node_id: str, *, observe_terminal: bool = False,
-                ended_slurm_job_id: Optional[str] = None, stale_owner: Optional[dict] = None) -> bool:
+                ended_slurm_job_id: Optional[str] = None, stale_owner: Optional[dict] = None,
+                mps_task: Optional[str] = None) -> bool:
     """Claim execution under node.lock. Return whether this call acquired the owner."""
     from mdclaw.node.owner import (
         OwnerHeartbeat, owner_is_this_process, owner_liveness, read_owner, slurm_execution_id, write_owner,
@@ -1566,7 +1573,7 @@ def _claim_node(job_dir: str, node_id: str, *, observe_terminal: bool = False,
             waiting = True
             wait_for_worker_stamp(job_dir, node_id, metadata, worker)
     with file_lock(node_dir / "node.lock"):
-        data = json.loads((node_dir / "node.json").read_text())
+        data = read_node(job_dir, node_id)
         if _node_is_terminal(data):
             # A failure observer can add evidence beside a sealed node.
             # It must neither claim execution nor change the node itself.
@@ -1580,6 +1587,23 @@ def _claim_node(job_dir: str, node_id: str, *, observe_terminal: bool = False,
         # the scheduler observation and this write must not be failed.
         metadata = data.get("metadata") or {}
         submitted = metadata.get("slurm_job_id")
+        # Slurm tracks a packed task by its first segment. Followers are
+        # reserved through registration but intentionally stay pending, so
+        # a worker that dies leaves them eligible for a fresh submission.
+        # Require the exact task grant even if the first segment has sealed.
+        follower = mps_task and mps_task != node_id
+        if mps_task:
+            task = (read_node(job_dir, mps_task).get("metadata") or {}) if follower else metadata
+            grant = task.get("slurm_job_id")
+            # A hand-launched batch may inherit an interactive allocation.
+            # A tracked task, including a retired task, needs its own grant.
+            managed = grant or (worker and cleared_slurm_job_ids(task))
+            if task.get("slurm_submission_intent_id") or (managed and grant != worker):
+                raise NodeAlreadyRunningError(f"Worker does not own MPS task '{mps_task}'.")
+            # The scheduler can mark a leader running before its process
+            # starts. Only its exact worker can claim that transition.
+            if data.get("status") == "running" and (follower or not worker or submitted != worker):
+                raise NodeAlreadyRunningError(f"Node '{node_id}' is already running.")
         if stale_owner is not None:
             # A rounds driver observed a lost worker, not necessarily an
             # ended job. Never take over a newer worker of the same job.
@@ -1591,7 +1615,7 @@ def _claim_node(job_dir: str, node_id: str, *, observe_terminal: bool = False,
         if ended_slurm_job_id:
             if not slurm_submission_matches(metadata, ended_slurm_job_id):
                 raise NodeAlreadyRunningError(f"Node '{node_id}' belongs to another Slurm submission.")
-        elif metadata.get("slurm_submission_intent_id") or (waiting and not submitted):
+        elif metadata.get("slurm_submission_intent_id") or (waiting and not submitted and not follower):
             raise NodeAlreadyRunningError(f"Node '{node_id}' has a Slurm submission in progress.")
         elif worker and not submitted and worker in cleared_slurm_job_ids(metadata):
             raise NodeAlreadyRunningError(f"Slurm job {worker} no longer owns node '{node_id}'.")
@@ -1614,8 +1638,12 @@ def _claim_node(job_dir: str, node_id: str, *, observe_terminal: bool = False,
         if not ours or owner_ended:
             # The scheduler can seal the node from a host outside the job.
             # Its nested failure recorder runs under this same claim.
-            role = "slurm_observer" if ended_slurm_job_id else "stage"
-            write_owner(job_dir, node_id, executor="stage_tool", scheme_id=None, role=role)
+            if mps_task:
+                scheme_id = metadata["scheme"]["scheme_id"]
+                write_owner(job_dir, node_id, executor="mps", scheme_id=scheme_id, role="segment")
+            else:
+                role = "slurm_observer" if ended_slurm_job_id else "stage"
+                write_owner(job_dir, node_id, executor="stage_tool", scheme_id=None, role=role)
             ours = False
     if not ours:
         key = (str(Path(job_dir).resolve()), node_id)
@@ -1627,12 +1655,13 @@ def _claim_node(job_dir: str, node_id: str, *, observe_terminal: bool = False,
 
 
 @contextmanager
-def _node_reservation(job_dir, node_id, *, observe_terminal=False, ended_slurm_job_id=None, stale_owner=None):
+def _node_reservation(job_dir, node_id, *, observe_terminal=False, ended_slurm_job_id=None, stale_owner=None,
+                      mps_task=None):
     """Reserve a node for a guarded write and release only this invocation's claim."""
     from mdclaw.node.owner import owner_is_this_process, read_owner
 
     acquired = _claim_node(job_dir, node_id, observe_terminal=observe_terminal,
-                           ended_slurm_job_id=ended_slurm_job_id, stale_owner=stale_owner)
+                           ended_slurm_job_id=ended_slurm_job_id, stale_owner=stale_owner, mps_task=mps_task)
     try:
         yield
     finally:
@@ -1654,9 +1683,27 @@ def reserve_during_validation(tool=None, *, observe_terminal: bool = False):
     def reserved(*args, **kwargs):
         bound = signature.bind(*args, **kwargs).arguments
         job_dir, node_id = bound.get("job_dir"), bound.get("node_id")
-        if not job_dir or not node_id or not (Path(job_dir) / "nodes" / node_id / "node.json").is_file():
+        if not job_dir or not node_id:
             return tool(*args, **kwargs)
+        # A transient miss during a remote rename must never switch a DAG
+        # call to unreserved execution. Check before creating the lock path.
+        try:
+            node = read_node(job_dir, node_id)
+        except FileNotFoundError:
+            return node_missing_error(job_dir, node_id)
+        except (ValueError, OSError) as exc:
+            from mdclaw._common import create_validation_error
+
+            return create_validation_error("node_id", f"Cannot read node {node_id!r}: {exc}",
+                                           code="node_execution_context_invalid",
+                                           hints=["Restore node.json before retrying."])
         with _node_reservation(job_dir, node_id, observe_terminal=observe_terminal):
+            if not observe_terminal:
+                from mdclaw.node.failure import fixed_condition_refusal
+
+                refusal = fixed_condition_refusal(job_dir, node)
+                if refusal:
+                    return fail_node_from_result(job_dir, node_id, refusal)
             return tool(*args, **kwargs)
 
     return reserved

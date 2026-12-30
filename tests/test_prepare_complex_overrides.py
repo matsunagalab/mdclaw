@@ -106,11 +106,15 @@ def test_confirmation_source_reports_mixed_entry_provenance():
     ]) == "user_override"
 
 
-def test_prepare_forwards_all_scientific_arguments_to_condition_guard(monkeypatch, mini_pdb):
+def test_prepare_forwards_all_scientific_arguments_to_condition_guard(monkeypatch, mini_pdb, tmp_path):
     import importlib
     import inspect
 
     pc = importlib.import_module("mdclaw.structure.prepare_complex")
+    from mdclaw._node import create_node
+
+    job = str(tmp_path / "job")
+    node = create_node(job, "prep")["node_id"]
     captured = {}
     monkeypatch.setattr(pc, "_resolve_prepare_node_structure_file", lambda *a: {
         "structure_file": str(mini_pdb), "source_structure_id": "candidate_001",
@@ -120,7 +124,7 @@ def test_prepare_forwards_all_scientific_arguments_to_condition_guard(monkeypatc
         return {"success": False, "code": "test_stop", "errors": ["stop before chemistry"]}
     monkeypatch.setattr("mdclaw._node.validate_node_execution_context", guard)
     monkeypatch.setattr("mdclaw._node.fail_node_from_result", lambda *a, **k: a[2])
-    prepare_complex(job_dir="job", node_id="prep_001",
+    prepare_complex(job_dir=job, node_id=node,
                     residue_ranges=["A:-1-208", "A:219-305"], join_range_pieces=True)
     expected = set(inspect.signature(prepare_complex).parameters) - {
         "job_dir", "node_id", "structure_file", "output_dir",

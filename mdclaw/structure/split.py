@@ -415,7 +415,6 @@ def _inspect_molecules_impl(structure_file: str) -> dict:
     try:
         logger.info(f"Reading structure with gemmi ({suffix})...")
         structure, _ = read_source_structure(structure_path)
-        structure.setup_entities()
         
         result["num_models"] = len(structure)
         
@@ -1826,11 +1825,9 @@ def split_molecules(
         logger.info(f"Reading structure with gemmi ({suffix})...")
         from mdclaw.source_bundle import mark_pdb_charge_declarations, restore_pdb_fields
 
-        structure, block = read_source_structure(structure_path, preserve_partitions=True)
+        structure, block = read_source_structure(structure_path)
         if block is None:
             mark_pdb_charge_declarations(structure_path, structure[0])
-        structure.merge_chain_parts()
-        structure.setup_entities()
         
         structure.assign_label_seq_id()
         model = structure[0]  # Use first model

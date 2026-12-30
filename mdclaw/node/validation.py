@@ -10,6 +10,23 @@ logger = logging.getLogger(__name__)
 from mdclaw.node.constants import ANALYSIS_DATA_SCOPES, COMPARISON_MAPPING_TYPES, NODE_STATUSES, NODE_STATUS_ALIASES, TERMINAL_NODE_STATUSES  # noqa: E402
 
 
+def fixed_condition_error(node_type: str, conditions: Optional[dict]) -> Optional[dict]:
+    """Validate immutable choices at creation and on re-entry to older jobs."""
+    if node_type != "prep" or not isinstance(conditions, dict) or "keep_waters" not in conditions:
+        return None
+    from mdclaw._common import create_choice_error
+    from mdclaw.structure.crystal_waters import KEEP_WATERS_MODES, normalize_keep_waters
+
+    value = conditions["keep_waters"]
+    if normalize_keep_waters(value) in KEEP_WATERS_MODES:
+        return None
+    error = create_choice_error("conditions.keep_waters", value, KEEP_WATERS_MODES)
+    error["next_action"] = (
+        f"Omit keep_waters from --conditions or choose one of {', '.join(KEEP_WATERS_MODES)}."
+    )
+    return error
+
+
 def _validate_analysis_subjects(value: Any, *, required: bool) -> tuple[bool, set[str], str]:
     if value is None:
         if required:

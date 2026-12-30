@@ -93,6 +93,12 @@ def option_lines(result: dict, explicit: dict, *, node_type: Optional[str],
         if name in ("job_dir", "node_id"):
             continue
         requested = explicit[name]
+        # A prep override uses the parent's polymer identity and the
+        # caller's coordinates. Only the resolver knows whether it was used.
+        if name == "structure_file" and result.get("coordinate_override"):
+            lines.append({"name": name, "requested": requested, "status": "applied",
+                          "effective": result["coordinate_override"], "source": "coordinate_override"})
+            continue
         if name in superseded:
             ignored.append({
                 "name": name, "requested": requested, "status": "superseded_by_dag",

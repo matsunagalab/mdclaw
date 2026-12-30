@@ -107,6 +107,8 @@ def submit_mps_job(
     Args:
         tasks: Non-empty list of task dicts (``job_dir``, ``node_id``,
             ``command``); every task runs at the same time in this job.
+            For a rounds batch, ``batch_node_ids`` names all its segments
+            in execution order, starting with the tracked ``node_id``.
         job_name: Job name (default: ``mdclaw_mps_<random>``).
         partition: SLURM partition (policy default / auto-selected as in
             ``submit_job``).
@@ -184,6 +186,14 @@ def submit_mps_job(
                         hints=["Provide all three fields for every task."],
                     ),
                 }
+        members = task.get("batch_node_ids", [task["node_id"]])
+        if (not isinstance(members, list) or not members or members[0] != task["node_id"]
+                or not all(isinstance(n, str) and n and Path(n).name == n and n != ".." for n in members)):
+            return {**result, **create_validation_error(
+                f"tasks[{idx}].batch_node_ids",
+                "Pass an ordered list of segment IDs starting with this task's node_id.",
+                code="rounds_batch_invalid",
+            )}
         command = str(task["command"])
         container_error, container_message = _check_container_command(
             f"tasks[{idx}].command",
@@ -424,27 +434,25 @@ def submit_mps_job(
     script_file.chmod(0o755)
     result["script_file"] = str(script_file)
 
-    submission_intents: list[tuple[str, str, str, str]] = []
+    # Reserve the entire batch before sbatch. Followers never get a queued
+    # stamp: the driver must be able to resubmit a segment a task did not
+    # reach. Keep their intents until every tracked node has been registered.
+    leaders: list[tuple[str, str, str, str]] = []
+    followers: list[tuple[str, str, str, str]] = []
     intent_group = uuid.uuid4().hex
     for idx, task in enumerate(normalized_tasks):
-        intent_id = f"{intent_group}:{idx}"
-        reserve_error, prior_status = _reserve_slurm_submission_on_node(
-            task["job_dir"],
-            task["node_id"],
-            intent_id,
-            kind="mps",
-            mps_slot=idx,
-        )
-        if reserve_error:
-            for jd, nid, prior_intent, _prior_status in submission_intents:
-                _clear_slurm_submission_intent(jd, nid, prior_intent)
-            return {**result, **reserve_error}
-        submission_intents.append((
-            task["job_dir"],
-            task["node_id"],
-            intent_id,
-            prior_status or "pending",
-        ))
+        members = tasks[idx].get("batch_node_ids", [task["node_id"]])
+        for offset, nid in enumerate(members):
+            intent_id = f"{intent_group}:{idx}:{offset}"
+            reserve_error, prior_status = _reserve_slurm_submission_on_node(
+                task["job_dir"], nid, intent_id, kind="mps", mps_slot=idx,
+            )
+            if reserve_error:
+                for jd, node, prior_intent, _ in leaders + followers:
+                    _clear_slurm_submission_intent(jd, node, prior_intent)
+                return {**result, **reserve_error}
+            group = followers if offset else leaders
+            group.append((task["job_dir"], nid, intent_id, prior_status or "pending"))
 
     timeout = get_timeout("slurm")
     try:
@@ -487,7 +495,7 @@ def submit_mps_job(
                 "node_id": task["node_id"],
             })
 
-            _jd, _nid, intent_id, prior_status = submission_intents[idx]
+            _jd, _nid, intent_id, prior_status = leaders[idx]
             stamp_err = _stamp_slurm_on_node(
                 task["job_dir"],
                 task["node_id"],
@@ -565,10 +573,10 @@ def submit_mps_job(
     except subprocess.TimeoutExpired:
         result["errors"].append(f"sbatch timed out after {timeout}s")
     finally:
-        if not result["success"]:
-            for jd, nid, intent_id, _prior_status in submission_intents:
-                _clear_slurm_submission_intent(
-                    jd, nid, intent_id, submitted_job_id=result.get("slurm_job_id"),
-                )
+        release = followers if result["success"] else leaders + followers
+        for jd, nid, intent_id, _prior_status in release:
+            _clear_slurm_submission_intent(
+                jd, nid, intent_id, submitted_job_id=None if result["success"] else result.get("slurm_job_id"),
+            )
 
     return result

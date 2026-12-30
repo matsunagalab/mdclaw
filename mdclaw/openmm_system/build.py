@@ -925,32 +925,9 @@ def build_openmm_system(
 
             relaxation = minimize_robustly(simulation, minimize_max_iterations)
         if nonbonded_method == "PME":
-            # Re-image so the solute sits at the box center and solvent wraps
-            # around it, instead of OpenMM's corner-origin per-atom wrap that
-            # splits the solute across the boundary (a PyMOL/VMD artifact). A
-            # rigid translation is PBC-invariant, so energy/forces are unchanged.
-            from mdclaw.structure.imaging import center_solute_and_wrap_solvent
+            from mdclaw.structure.imaging import image_periodic_context
 
-            raw_state = simulation.context.getState(
-                getPositions=True, enforcePeriodicBox=False
-            )
-            box_vectors_nm = raw_state.getPeriodicBoxVectors(
-                asNumpy=True
-            ).value_in_unit(unit.nanometer)
-            box_lengths_nm = (
-                box_vectors_nm[0][0],
-                box_vectors_nm[1][1],
-                box_vectors_nm[2][2],
-            )
-            raw_positions_nm = raw_state.getPositions(asNumpy=True).value_in_unit(
-                unit.nanometer
-            )
-            imaged_positions_nm = center_solute_and_wrap_solvent(
-                modeller.topology, raw_positions_nm, box_lengths_nm
-            )
-            simulation.context.setPositions(
-                unit.Quantity(imaged_positions_nm, unit.nanometer)
-            )
+            image_periodic_context(modeller.topology, simulation.context)
         state = simulation.context.getState(
             getEnergy=True,
             getPositions=True,

@@ -94,7 +94,6 @@ def detect_metal_sites(structure_path: Path,
     sites: list[dict] = []
     try:
         structure, _ = read_source_structure(Path(structure_path))
-        structure.setup_entities()
         model = structure[0]
 
         donors = []

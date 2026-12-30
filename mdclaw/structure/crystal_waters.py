@@ -16,6 +16,7 @@ record names it.
 from __future__ import annotations
 
 import json
+import math
 from collections import Counter
 from pathlib import Path
 from typing import Any, Iterable, Optional
@@ -27,7 +28,7 @@ from mdclaw.chemistry_constants import (
     water_resnames,
 )
 
-from mdclaw.structure.source_io import read_source_cif, solute_altlocs
+from mdclaw.structure.source_io import read_source_structure, solute_altlocs
 
 KEEP_WATERS_MODES = ("none", "metal-site", "all")
 DEFAULT_KEEP_WATERS = "metal-site"
@@ -91,6 +92,10 @@ def _water_key(line: str) -> tuple[str, str, str]:
 # ---------------------------------------------------------------------------
 
 
+class _RouteProgressError(ValueError):
+    """A materialized job must provide a readable index before prep can choose a route."""
+
+
 def planned_route_without_waters(job_dir: Optional[str]) -> Optional[str]:
     """The recorded plan of this job, when its route cannot carry crystal waters.
 
@@ -100,15 +105,26 @@ def planned_route_without_waters(job_dir: Optional[str]) -> Optional[str]:
     """
     if not job_dir:
         return None
+    from mdclaw.node.progress import _load_progress_v3
+
+    job = Path(job_dir).resolve()
     try:
-        params = json.loads((Path(job_dir) / "progress.json").read_text()).get("params") or {}
-    except (OSError, ValueError):
-        return None
+        progress = _load_progress_v3(job / "progress.json")
+    except ValueError as exc:
+        raise _RouteProgressError(str(exc)) from exc
+    if progress is None:
+        # Inferring a default before the job is created is allowed. Once
+        # the DAG exists, a missing index must not turn a dry route wet.
+        if not (job / "nodes").is_dir():
+            return None
+        raise _RouteProgressError(f"Missing progress.json for {job}")
+    params = progress.get("params", {})
+    if not isinstance(params, dict):
+        raise _RouteProgressError(f"Invalid params in {job / 'progress.json'}")
     regime = str(params.get("solvent_regime") or "")
     route = regime if regime in ("membrane", "implicit", "vacuum") else None
     # A copied study must use its own plan, even if the old absolute
     # path still exists. Standalone legacy jobs may have no linked plan.
-    job = Path(job_dir).resolve()
     study = params.get("study_dir")
     if job.parent.name == "jobs" and (job.parent.parent / "study.json").is_file():
         study = job.parent.parent
@@ -174,9 +190,10 @@ def resolve_keep_waters(requested: Optional[str], *, solvent_type: Optional[str]
     try:
         planned = planned_route_without_waters(job_dir)
     except ValueError as exc:
+        record = "the job's progress.json" if isinstance(exc, _RouteProgressError) else "the study plan"
         return {"refusal": {
             "code": "study_plan_invalid", "message": str(exc), "errors": [str(exc)],
-            **preflight_recovery(job_dir, node_id, "Restore the study plan before running prepare_complex."),
+            **preflight_recovery(job_dir, node_id, f"Restore {record} before running prepare_complex."),
         }}
     dry = ("implicit", "vacuum")
     fixed_solvent = fixed_mode = None
@@ -295,14 +312,24 @@ def read_source_pdb(path: Path, *, split_chain_on_ter: bool = False):
     return structure
 
 
-def _deposit_structure(path: Path):
-    """Preserve chain boundaries when author residue numbers are reused."""
+def _quality_value(column, row: int) -> Optional[float]:
+    """Read the deposited number, without inventing a value for unknown quality."""
     import gemmi
 
-    if path.suffix.lower() not in (".cif", ".mmcif"):
-        return read_source_pdb(path, split_chain_on_ter=True)
+    if not column:
+        return None
+    # CIF permits a parenthesized standard uncertainty after the number.
+    value = gemmi.cif.as_string(column[row - 1]).partition("(")[0]
+    if not value:
+        return None
+    number = float(value)
+    return number if math.isfinite(number) else None
 
-    return read_source_cif(gemmi.cif.read(str(path))[0])
+
+def _position_quality(position: dict) -> tuple[float, float]:
+    """Known positive occupancy wins. At equal occupancy prefer measured, lower B."""
+    occ, b = position["occupancy"], position["b_iso"]
+    return (-occ if occ is not None else 0.0, b if b is not None else math.inf)
 
 
 def _read_deposit(structure_file: str | Path) -> tuple[list[dict], list[tuple[float, float, float]]]:
@@ -313,7 +340,10 @@ def _read_deposit(structure_file: str | Path) -> tuple[list[dict], list[tuple[fl
     """
     import gemmi
 
-    structure = _deposit_structure(Path(structure_file))
+    structure, block = read_source_structure(Path(structure_file), preserve_partitions=True, index_rows=True)
+    if block is not None:
+        occupancy = block.find_values("_atom_site.occupancy")
+        b_iso = block.find_values("_atom_site.B_iso_or_equiv")
     # Use the very same PDB writer as split_molecules. Python round() and
     # Gemmi disagree at half-milliangstrom ties. Project a copy of the first
     # model so PDB chain length limits never change the author identities.
@@ -350,8 +380,9 @@ def _read_deposit(structure_file: str | Path) -> tuple[list[dict], list[tuple[fl
                 if not groups or not alt or "" in groups[-1] or alt in groups[-1]:
                     groups.append({})
                 groups[-1][alt] = {
-                    "altloc": alt, "occupancy": round(float(atom.occ), 6),
-                    "b_iso": round(float(atom.b_iso), 4), "xyz": xyz,
+                    "altloc": alt, "xyz": xyz,
+                    "occupancy": atom.occ if block is None else _quality_value(occupancy, atom.serial),
+                    "b_iso": atom.b_iso if block is None else _quality_value(b_iso, atom.serial),
                 }
             for positions in groups:
                 waters.append({
@@ -495,7 +526,7 @@ def _nonoverlapping_positions(candidates: list[list[dict]]) -> dict[int, dict]:
 
     # Altlocs within each residue are already ordered by occupancy and B.
     ranked = sorted(
-        ("metal" not in pos, -pos["occupancy"], pos["b_iso"], i, j)
+        ("metal" not in pos, *_position_quality(pos), i, j)
         for i, group in enumerate(candidates) for j, pos in enumerate(group)
         if "reason" not in pos
     )
@@ -563,14 +594,14 @@ def select_crystal_waters(structure_file: str | Path, solute_files: Iterable[str
     chosen = []
     for water in waters:
         positions = water.pop("positions")
-        occupied = [p for p in positions if p["occupancy"] > 0]
+        occupied = [p for p in positions if p["occupancy"] is None or p["occupancy"] > 0]
         if not occupied:
             result["dropped"].append({**water, **positions[0], "reason": "zero_occupancy"})
             continue
         # Rank only positions eligible for this mode. A low B factor breaks
         # occupancy ties, then the altloc label makes exact ties deterministic.
         candidates = []
-        for pos in sorted(occupied, key=lambda p: (-p["occupancy"], p["b_iso"], p["altloc"])):
+        for pos in sorted(occupied, key=lambda p: (*_position_quality(p), p["altloc"])):
             candidate = {**water, **pos}
             if len(metals):
                 distances = np.linalg.norm(metal_xyz - pos["xyz"], axis=1)
@@ -605,7 +636,7 @@ def select_crystal_waters(structure_file: str | Path, solute_files: Iterable[str
     # Keep the deposit order among equal-occupancy sites for residue numbering
     # and hydrogen placement, independently of the B-factor clash tie-break.
     result["kept"] = [accepted[i] for i in sorted(accepted)]
-    result["kept"].sort(key=lambda w: ("metal" not in w, -w["occupancy"]))
+    result["kept"].sort(key=lambda w: ("metal" not in w, _position_quality(w)[0]))
     oxygens = np.array([w["xyz"] for w in result["kept"]], dtype=float).reshape(-1, 3)
     placed: list = []
     for index, water in enumerate(result["kept"]):

@@ -501,9 +501,10 @@ class _Driver:
                 tasks = [{"job_dir": self.job_dir, "node_id": nid, "command": self._segment_command(nid)}
                          for nid in batch]
             else:
-                # The first segment of a task is the node Slurm tracks; the
-                # others carry an owner record while the batch runs them.
-                tasks = [{"job_dir": self.job_dir, "node_id": group[0], "command": self._batch_command(group)}
+                # Track the task by its first segment but reserve and, on
+                # registration failure, revoke the whole group together.
+                tasks = [{"job_dir": self.job_dir, "node_id": group[0], "batch_node_ids": group,
+                          "command": self._batch_command(group)}
                          for group in job_groups]
             # --no-requeue: a node-side launch failure must end the job
             # (FAILED / NODE_FAIL, so the segments are failed and retried)

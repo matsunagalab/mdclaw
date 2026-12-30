@@ -331,9 +331,23 @@ def preflight_recovery(job_dir, node_id, action: str) -> dict:
     return _branch_recovery(job_dir, node["node_type"], node["parent_node_ids"], action)
 
 
+def fixed_condition_refusal(job_dir, node) -> Optional[dict]:
+    """A malformed immutable value cannot be corrected by rerunning this node."""
+    from mdclaw.node.validation import fixed_condition_error
+
+    error = fixed_condition_error(node.get("node_type"), node.get("conditions"))
+    if error:
+        return {**error, **_branch_recovery(job_dir, node["node_type"], node["parent_node_ids"],
+                                            error["next_action"])}
+    return None
+
+
 def refusal_recovery(job_dir, node, *, bundle=None) -> dict:
     """Rebuild a refusal's remedy in the current job, including sealed workers."""
     if node.get("status") == "pending":
+        fixed = fixed_condition_refusal(job_dir, node)
+        if fixed:
+            return fixed
         refusal = (node.get("metadata") or {}).get("last_refusal") or {}
     elif node.get("status") == "failed":
         # A queued worker seals the node even on preflight refusal. Only

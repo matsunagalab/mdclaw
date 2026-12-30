@@ -663,10 +663,10 @@ def restore_solute_identity_by_prefix(
     found the same corruption on bare ZN and CA; those are repaired downstream
     by the bare-ion sanitiser, but a metal or halogen inside a ligand is not.
 
-    Restoring it is safe under the same guarantee the rest of this overlay
-    rests on: the atoms are already matched one to one and checked by name. The
-    element is taken per atom and only where the two names agree, so a target
-    atom the source does not have keeps whatever the writer gave it.
+    Match each atom by position in its residue and by name before using its
+    source element. Do this before identifying hydrogens, since a metal such
+    as Hg or Dy can come back with H or D in the element column. All edits
+    stay local until the entire prefix passes validation.
 
     The safety an ordinal match otherwise lacks is per residue: source residue
     i's heavy-atom name tuple has to equal target residue i's or the whole
@@ -703,12 +703,11 @@ def restore_solute_identity_by_prefix(
 
     from mdclaw.structure.crystal_waters import KEPT_WATER_RESNAME, _water_key, is_water_block
 
+    repaired_elements: list[str] = []
     pending = set(kept_waters or ())
     water_shifts = {}
     shift: Optional[tuple[float, ...]] = None
     for ordinal, (src_block, tgt_block) in enumerate(zip(src_blocks, tgt_blocks), 1):
-        src_names = _heavy_atom_names(src_lines, src_block)
-        tgt_names = _heavy_atom_names(out_lines, tgt_block)
         # The heavy-atom tuple cannot see a shift inside a run of residues that
         # share one -- three consecutive glycines, or the water the writer
         # appended after them -- so the atom COUNT of the block is checked too,
@@ -741,26 +740,10 @@ def restore_solute_identity_by_prefix(
                 water_shifts[src_block[0]] = moved
             else:
                 shift = moved
-        if src_names != tgt_names:
-            logger.warning(
-                "Not restoring solute identity from %s: residue %d has heavy "
-                "atoms %s in the source and %s in the written file, so the two "
-                "are out of step and the overlay would rename by drift.",
-                source_pdb, ordinal, src_names, tgt_names)
-            return None
-    if pending:
-        logger.warning("Prepared waters missing from the solute prefix: %s", pending)
-        return None
-    for start, moved in water_shifts.items():
-        if shift is None or max(abs(a - b) for a, b in zip(moved, shift)) > 0.1:
-            logger.warning(
-                "Cannot confirm the prepared position of crystal water %s from %s.",
-                src_lines[start][17:27], source_pdb)
-            return None
-    repaired_elements: list[str] = []
-    for src_block, tgt_block in zip(src_blocks, tgt_blocks):
+        # Match the named sites before classifying the writer's atoms by
+        # element. An H or D in that column may be a truncated metal symbol.
         identity = src_lines[src_block[0]].ljust(27)[17:27]
-        if src_block[0] in water_shifts:
+        if kept_water:
             identity = f"{KEPT_WATER_RESNAME:<4}" + identity[4:]
         for src_index, index in zip(src_block, tgt_block):
             padded = out_lines[index].ljust(80)
@@ -778,52 +761,30 @@ def restore_solute_identity_by_prefix(
                 out_lines[index] = (
                     padded[:17] + fields + padded[27:76] + element
                     + padded[78:]).rstrip()
+        src_names = _heavy_atom_names(src_lines, src_block)
+        tgt_names = _heavy_atom_names(out_lines, tgt_block)
+        if src_names != tgt_names:
+            logger.warning(
+                "Not restoring solute identity from %s: residue %d has heavy "
+                "atoms %s in the source and %s in the written file, so the two "
+                "are out of step and the overlay would rename by drift.",
+                source_pdb, ordinal, src_names, tgt_names)
+            return None
+    if pending:
+        logger.warning("Prepared waters missing from the solute prefix: %s", pending)
+        return None
+    for start, moved in water_shifts.items():
+        if shift is None or max(abs(a - b) for a, b in zip(moved, shift)) > 0.1:
+            logger.warning(
+                "Cannot confirm the prepared position of crystal water %s from %s.",
+                src_lines[start][17:27], source_pdb)
+            return None
     if repaired_elements:
         logger.info(
             "Restored %d solute element field(s) the solvation writer lost: %s",
             len(repaired_elements), ", ".join(sorted(set(repaired_elements))[:6]))
     trailing = "\n" if pdb_text.endswith("\n") else ""
     return "\n".join(out_lines) + trailing
-
-def _image_positions_for_export(topology: Any, positions: Any) -> Any:
-    """Whole-molecule image the coordinates that go into an exported PDB.
-
-    Run stages hand the exporter OpenMM's integrated positions, which drift out
-    of the cell as the run proceeds — after 2 ns of a membrane system the water
-    spanned more than twice the box edge, so the written PDB no longer showed a
-    system that fits its own box. The build side already images ``topology.pdb``
-    (:func:`mdclaw.structure.imaging.center_solute_and_wrap_solvent`); doing the
-    same on the way out keeps every PDB in the DAG in one frame. Export only:
-    ``state.xml`` / ``.chk`` / trajectory keep the integrated coordinates, so
-    restart and MD results are untouched.
-    """
-    import numpy as np
-    from openmm import unit
-
-    from mdclaw.structure.imaging import center_solute_and_wrap_solvent
-
-    box = topology.getPeriodicBoxVectors()
-    if box is None:
-        return positions
-    vectors = np.asarray(box.value_in_unit(unit.nanometer), dtype=float)
-    lengths = (float(vectors[0][0]), float(vectors[1][1]), float(vectors[2][2]))
-    if not all(v > 0.0 for v in lengths):
-        return positions
-    # Triclinic cells are left as they are: the imaging helper is orthorhombic,
-    # and folding a triclinic cell with its diagonal lengths would place
-    # molecules outside the real cell — a worse picture than an unimaged one.
-    off_diagonal = max(
-        abs(vectors[i][j]) for i in range(3) for j in range(3) if i != j
-    )
-    if off_diagonal > 1e-6 * max(lengths):
-        return positions
-    if unit.is_quantity(positions):
-        raw = np.asarray(positions.value_in_unit(unit.nanometer), dtype=float)
-    else:
-        raw = np.asarray(positions, dtype=float)
-    imaged = center_solute_and_wrap_solvent(topology, raw, lengths)
-    return unit.Quantity(imaged, unit.nanometer)
-
 
 def render_simulation_pdb_preserving_resnames(
     topology: Any,
@@ -854,8 +815,9 @@ def render_simulation_pdb_preserving_resnames(
     equilibrated box was 104.894 x 104.894 x 164.713, a 40% volume error that
     every downstream PBC-aware reader would have believed.
 
-    ``image`` whole-molecule images the exported coordinates around the solute;
-    see :func:`_image_positions_for_export`.
+    ``image`` wraps whole molecules around the solute for orthorhombic cells.
+    This affects the PDB only. State XML, checkpoints and trajectories retain
+    the integrated positions.
 
     ``warnings``, when given, collects the message written if the restore does
     not happen, so a caller can report that its export carries the reader's names
@@ -876,7 +838,9 @@ def render_simulation_pdb_preserving_resnames(
         topology.setPeriodicBoxVectors(box_vectors)
     try:
         if image:
-            positions = _image_positions_for_export(topology, positions)
+            from mdclaw.structure.imaging import image_positions
+
+            positions = image_positions(topology, positions, topology.getPeriodicBoxVectors())
         buffer = io.StringIO()
         # keepIds, because without it PDBFile renumbers every residue 1..N within
         # its chain and relabels chains A, B, C... by index (writeModel lines

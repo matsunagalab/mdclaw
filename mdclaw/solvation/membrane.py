@@ -54,6 +54,7 @@ from mdclaw.solvation.preflight import (
     PATCH_CACHED_EMBED_TIME,
     PATCH_COLD_BUILD_TIME,
     charged_without_ions_result,
+    checked_solute_record,
     estimate_solute_charge,
     in_slurm_job,
     membrane_patch_cache_miss_result,
@@ -2508,11 +2509,11 @@ def embed_in_membrane(
 
     from mdclaw.structure import crystal_waters as cw
 
-    record = cw.prepared_water_record(pdb_path, job_dir, node_id, require_record=True)
+    record = checked_solute_record(pdb_path, job_dir, node_id)
     if "refusal" in record:
         from mdclaw._node import fail_node_from_result
 
-        return fail_node_from_result(job_dir, node_id, record["refusal"])
+        return fail_node_from_result(job_dir, node_id, {**result, **record["refusal"]})
     crystal_waters = cw.water_residue_indices(pdb_path) if record.get("kept") else []
     if crystal_waters and not drop_crystal_waters:
         blocked = {**result, "error_type": "ValidationError", **cw.kept_waters_unsupported(

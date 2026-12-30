@@ -1,6 +1,7 @@
 """Source polymer identity, independent of coordinate numbering and presence."""
 
 from difflib import SequenceMatcher
+from pathlib import Path
 
 from .residue_range import resolve_ordered_ranges
 
@@ -200,34 +201,35 @@ def checked_structure_override(source_file, override_file, output_file):
     """
     import gemmi
 
-    source = gemmi.read_structure(str(source_file))
-    override = gemmi.read_structure(str(override_file))
+    from mdclaw.source_bundle import _read_structure, _write_structure
+    from mdclaw.structure.source_io import distinguish_source_partitions
+
+    source, _, source_block = _read_structure(Path(source_file))
+    override, _, override_block = _read_structure(Path(override_file))
     for structure in (source, override):
-        structure.setup_entities()
         if len(structure) != 1:
             raise ValueError("A prep coordinate override must contain exactly one selected model")
+        distinguish_source_partitions(structure)
 
-    def inventory(structure):
-        return [(chain.name, r["number"], r["icode"], r["name"])
-                for chain in structure[0] for subchain in chain.subchains()
-                if subchain[0].entity_type == gemmi.EntityType.Polymer
-                for r in chain_residues(subchain)]
+    def spans(structure):
+        return [(chain.name, span) for chain in structure[0] for span in chain.subchains()
+                if span[0].entity_type == gemmi.EntityType.Polymer]
 
-    if inventory(source) != inventory(override):
+    def inventory(parts):
+        return [(author, [(r["number"], r["icode"], r["name"]) for r in chain_residues(span)])
+                for author, span in parts]
+
+    # Author chains and first residue numbers can repeat across copies.
+    # Compare ordered polymers, preserving every boundary and correspondence.
+    original, replacement = spans(source), spans(override)
+    if inventory(original) != inventory(replacement):
         raise ValueError(
             "Explicit structure_file changes the source polymer identity. "
             "Keep source author IDs and sequence; use select_chains/residue_ranges "
             "for selection. Deliberate construct changes require a new source node."
         )
-    def spans(structure):
-        return {(chain.name, span[0].seqid.num, str(span[0].seqid.icode)): span
-                for chain in structure[0] for span in chain.subchains()
-                if span[0].entity_type == gemmi.EntityType.Polymer}
-
     labels, entities = {}, {}
-    targets = spans(override)
-    for key, source_span in spans(source).items():
-        target_span = targets[key]
+    for (_, source_span), (_, target_span) in zip(original, replacement, strict=True):
         labels[source_span.subchain_id()] = target_span.subchain_id()
         source_entity = source.get_entity_of(source_span)
         target_entity = override.get_entity_of(target_span)
@@ -235,14 +237,10 @@ def checked_structure_override(source_file, override_file, output_file):
             target_entity.full_sequence = list(source_entity.full_sequence)
             entities[source_entity.name] = target_entity.name
     override.assign_label_seq_id(force=True)
-    output_block = override.make_mmcif_document().sole_block()
-    if str(source_file).lower().endswith((".cif", ".mmcif")):
-        original = gemmi.cif.read(str(source_file)).sole_block()
-        scheme = original.get_mmcif_category("_pdbx_poly_seq_scheme.")
-        if scheme:
-            scheme["asym_id"] = [labels.get(label, label) for label in scheme["asym_id"]]
-            if "entity_id" in scheme:
-                scheme["entity_id"] = [entities.get(entity, entity) for entity in scheme["entity_id"]]
-            output_block.set_mmcif_category("_pdbx_poly_seq_scheme.", scheme)
-    output_block.write_file(str(output_file))
+    scheme = source_block.get_mmcif_category("_pdbx_poly_seq_scheme.") if source_block is not None else None
+    if scheme:
+        scheme["asym_id"] = [labels.get(label, label) for label in scheme["asym_id"]]
+        if "entity_id" in scheme:
+            scheme["entity_id"] = [entities.get(entity, entity) for entity in scheme["entity_id"]]
+    _write_structure(override, Path(output_file), source_block=override_block, polymer_scheme=scheme)
     return str(output_file)

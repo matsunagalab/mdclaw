@@ -43,6 +43,7 @@ from mdclaw.solvation.preflight import (
     SOLVATION_WATER_MODELS,
     box_size_advisory,
     charged_without_ions_result,
+    checked_solute_record,
     elongated_cubic_warning,
     estimate_solute_charge,
     large_system_warning,
@@ -59,7 +60,7 @@ from mdclaw.solvation.pdb_identity import (
     _write_packmol_safe_solute,
 )
 
-from mdclaw.structure.crystal_waters import prepared_water_record, recorded_water_keys, water_residue_indices
+from mdclaw.structure.crystal_waters import recorded_water_keys, water_residue_indices
 
 from mdclaw.solvation._base import (
     WORKING_DIR,
@@ -608,20 +609,12 @@ def solvate_structure(
 
     # Crystal waters prep kept and recorded; any other water in the solute is
     # refused by the identity restore below.
-    record = prepared_water_record(pdb_path, job_dir, node_id, require_record=True)
+    record = checked_solute_record(pdb_path, job_dir, node_id)
     if "refusal" in record:
         from mdclaw._node import fail_node_from_result
 
-        return fail_node_from_result(job_dir, node_id, record["refusal"])
+        return fail_node_from_result(job_dir, node_id, {**result, **record["refusal"]})
     kept_waters = recorded_water_keys(record)
-
-    from mdclaw.amber.content_detection import validate_pdb_ion_identities
-
-    refusal = validate_pdb_ion_identities(pdb_path)
-    if refusal:
-        from mdclaw._node import fail_node_from_result
-
-        return fail_node_from_result(job_dir, node_id, {**result, **refusal})
 
     if not salt:
         # --no-salt places no ions at all, and the topology refuses a charged

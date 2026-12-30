@@ -20,7 +20,7 @@ from __future__ import annotations
 
 from typing import Any, List, Sequence
 
-__all__ = ["center_solute_and_wrap_solvent"]
+__all__ = ["center_solute_and_wrap_solvent", "image_periodic_context", "image_positions"]
 
 # A molecule with an atom this close to the solute's own extent is taken to
 # belong with it — a bound ligand, a coordinated ion, a lipid around a membrane
@@ -56,6 +56,35 @@ def _connected_molecules(topology: Any) -> List[List[int]]:
     for i in range(n):
         groups.setdefault(find(i), []).append(i)
     return list(groups.values())
+
+
+def image_positions(topology: Any, positions: Any, box_vectors: Any) -> Any:
+    """Image an orthorhombic OpenMM frame, preserving all other frames as given.
+
+    The full cell belongs to this frame. Dropping off-diagonal entries from a
+    skew cell would move molecules by non-lattice vectors, changing forces.
+    """
+    import numpy as np
+    from openmm import unit
+
+    if box_vectors is None:
+        return positions
+    vectors = np.asarray(box_vectors.value_in_unit(unit.nanometer), dtype=float)
+    lengths = np.diag(vectors)
+    if not np.all(lengths > 0) or not np.array_equal(vectors, np.diag(lengths)):
+        return positions
+    raw = positions.value_in_unit(unit.nanometer) if unit.is_quantity(positions) else positions
+    imaged = center_solute_and_wrap_solvent(topology, raw, lengths)
+    return unit.Quantity(imaged, unit.nanometer)
+
+
+def image_periodic_context(topology: Any, context: Any) -> None:
+    """Give both builders and run-side PDB exports the same imaging rules."""
+    state = context.getState(getPositions=True, enforcePeriodicBox=False)
+    positions = state.getPositions(asNumpy=True)
+    imaged = image_positions(topology, positions, state.getPeriodicBoxVectors(asNumpy=True))
+    if imaged is not positions:
+        context.setPositions(imaged)
 
 
 def center_solute_and_wrap_solvent(

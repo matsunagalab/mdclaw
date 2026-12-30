@@ -18,7 +18,9 @@ import shutil
 from pathlib import Path
 from typing import Any
 from mdclaw.chemistry_constants import pdb_formal_charge
-from mdclaw.structure.source_io import is_ion_site, read_source_structure, source_format
+from mdclaw.structure.source_io import (
+    distinguish_source_partitions, is_ion_site, read_source_structure, source_format,
+)
 from mdclaw.structure.pdb_utils import overlay_source_resnames  # noqa: E402
 
 SOURCE_BUNDLE_SCHEMA_VERSION = 1
@@ -77,7 +79,7 @@ def _read_structure(path: Path, model_index: int = 0):
     except ImportError as exc:
         raise ValueError("gemmi library not installed; cannot split source models") from exc
 
-    structure, block = read_source_structure(path, preserve_partitions=True)
+    structure, block = read_source_structure(path, preserve_partitions=True, index_rows=True)
     if not structure:
         raise ValueError(f"source structure has no models: {path}")
     if not 0 <= model_index < len(structure):
@@ -172,34 +174,7 @@ def _assembly_generator_metadata(assembly) -> list[dict[str, Any]]:
     return generators
 
 
-def _distinguish_cif_partitions(structure) -> None:
-    """Represent separate PDB chain parts with unique label_asym_id values.
-
-    Gemmi derives the same label from repeated author chains, including
-    chains separated by TER or duplicated by an assembly operator. Preserve
-    all original labels when assigning new ones to the additional parts.
-    """
-    reserved = {span.subchain_id() for span in structure[0].subchains()}
-    used = set()
-    changed = False
-    for span in structure[0].subchains():
-        label = span.subchain_id()
-        if label not in used:
-            used.add(label)
-            continue
-        index = 2
-        while f"{label}_{index}" in reserved:
-            index += 1
-        distinct = f"{label}_{index}"
-        reserved.add(distinct)
-        for residue in span:
-            residue.subchain = distinct
-        changed = True
-    if changed:
-        structure.setup_entities()
-
-
-def _write_structure(structure, out_file: Path, *, source_block=None) -> None:
+def _write_structure(structure, out_file: Path, *, source_block=None, polymer_scheme=None) -> None:
     """Serialize a single transformed model, restoring fields Gemmi cannot encode."""
     from mdclaw.chemistry_constants import is_water_residue
 
@@ -207,7 +182,7 @@ def _write_structure(structure, out_file: Path, *, source_block=None) -> None:
     model = structure[0]
     flags = [site.atom.flag for site in model.all()]
     if source_format(out_file) == "cif":
-        _distinguish_cif_partitions(structure)
+        distinguish_source_partitions(structure)
         document = structure.make_mmcif_document()
         block = document.sole_block()
         charges = block.find_values("_atom_site.pdbx_formal_charge")
@@ -223,9 +198,16 @@ def _write_structure(structure, out_file: Path, *, source_block=None) -> None:
                 "atom_site_id": [ids[i] for i, flag in enumerate(flags) if flag == "!"],
             })
         if source_block is not None:
-            scheme = source_block.get_mmcif_category("_pdbx_poly_seq_scheme.")
-            if scheme:
-                block.set_mmcif_category("_pdbx_poly_seq_scheme.", scheme)
+            # The serial is the original one-based CIF row, even on a
+            # symmetry copy. Do not turn missing measures into Gemmi's
+            # defaults or quantize competing positions during conversion.
+            for field in ("_atom_site.occupancy", "_atom_site.B_iso_or_equiv"):
+                original = source_block.find_values(field)
+                written = block.find_values(field)
+                for i, site in enumerate(model.all()):
+                    written[i] = original[site.atom.serial - 1] if original else "?"
+        if polymer_scheme:
+            block.set_mmcif_category("_pdbx_poly_seq_scheme.", polymer_scheme)
         document.write_file(str(out_file))
         return
 
@@ -296,7 +278,7 @@ def generate_biological_assembly_candidates(
         )
     )
 
-    structure, gemmi, _ = _read_structure(structure_path)
+    structure, gemmi, source_block = _read_structure(structure_path)
     try:
         structure.setup_entities()
     except Exception:
@@ -358,7 +340,7 @@ def generate_biological_assembly_candidates(
 
         safe_id = _safe_id(assembly_id, f"assembly_{selected_index}")
         out_file = output_dir / f"{structure_path.stem}_assembly_{safe_id}.{output_format}"
-        _write_structure(out_structure, out_file)
+        _write_structure(out_structure, out_file, source_block=source_block)
 
         output_chain_names = [chain.name for chain in assembled_model]
         generators = _assembly_generator_metadata(assembly)
@@ -485,7 +467,8 @@ def _write_single_model(path: Path, model_index: int, out_file: Path) -> None:
     except Exception:
         pass
 
-    _write_structure(new_structure, out_file, source_block=block)
+    scheme = block.get_mmcif_category("_pdbx_poly_seq_scheme.") if block is not None else None
+    _write_structure(new_structure, out_file, source_block=block, polymer_scheme=scheme)
 
 
 def _copy_candidate(src: Path, dst: Path) -> None:

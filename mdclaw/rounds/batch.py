@@ -19,7 +19,7 @@ from typing import Any, Optional
 
 from mdclaw._common import setup_logger
 from mdclaw.node.io import _read_node_json
-from mdclaw.node.owner import OwnerHeartbeat, clear_owner, write_owner
+from mdclaw.node.lifecycle import NodeAlreadyRunningError, NodeSealedError, _node_reservation
 from mdclaw.rounds.scheme import (
     RoundsError,
     _error,
@@ -50,13 +50,13 @@ def run_segment_batch(
     ``device_index`` when given; without ``temperature_kelvin`` in
     ``stage_args`` it runs at its scheme's segment temperature (what
     ``run_rounds`` passes); the node carries an owner record with a
-    heartbeat while it runs. A segment that fails or is refused does not
-    stop the batch: the driver retries failed segments and resubmits
-    pending ones. The result lists every segment's outcome.
+    heartbeat while it runs. The driver retries individual failures and
+    resubmits pending segments. Loss of the task's execution rights stops
+    the batch before another segment is started.
 
     Args:
         job_dir: The job holding the scheme.
-        node_ids: Pending (or queued: the task's tracked node) segment nodes
+        node_ids: Pending segments and the task's queued or running leader
             (``metadata.scheme.role == segment``).
         stage_tool: The scheme's stage tool (default ``run_production``).
         stage_args: The scheme's ``stage_args`` (JSON object).
@@ -125,10 +125,10 @@ def run_segment_batch(
 
     for node_id in node_ids:
         status = (_read_node_json(jd, node_id) or {}).get("status")
-        if status not in ("pending", "queued"):
+        if status not in ("pending", "queued", "running"):
             # Completed or sealed by another run (a resubmission after a
-            # partial batch): not ours to touch. The task's first node is
-            # ``queued`` (Slurm tracks it); the others are pending.
+            # partial batch). A running leader needs an ownership check:
+            # the scheduler may have reported RUNNING before task launch.
             results.append({"node_id": node_id, "status": status, "code": "batch_segment_skipped"})
             counts["skipped"] += 1
             continue
@@ -147,23 +147,25 @@ def run_segment_batch(
         if device_index:
             kwargs["device_index"] = device_index
         logger.info("rounds batch: %s <- %s", node_id, stage_tool)
-        write_owner(jd, node_id, executor="mps", scheme_id=scheme_id, role="segment")
-        heartbeat = OwnerHeartbeat(jd, node_id).start()
         try:
-            try:
-                result = fn(**kwargs)
-            except Exception as exc:  # noqa: BLE001 - one crashed segment must not take the batch down
-                logger.error("rounds batch: %s raised %s: %s", node_id, type(exc).__name__, exc)
-                result = {"success": False, "code": "unhandled_exception", "message": f"{type(exc).__name__}: {exc}"}
-            if not isinstance(result, dict):
-                result = {"success": False, "code": "unhandled_exception",
-                          "message": f"tool returned {type(result).__name__}, not a result dict"}
-            if (_read_node_json(jd, node_id) or {}).get("status") == "running":
-                fail_node(jd, node_id, errors=[result.get("message") or "stage tool exited without sealing the node"],
-                          code=result.get("code"))
-        finally:
-            heartbeat.stop()
-            clear_owner(jd, node_id)
+            with _node_reservation(jd, node_id, mps_task=node_ids[0]):
+                try:
+                    result = fn(**kwargs)
+                except (NodeAlreadyRunningError, NodeSealedError):
+                    raise
+                except Exception as exc:  # noqa: BLE001 - isolate individual stage failures
+                    logger.error("rounds batch: %s raised %s: %s", node_id, type(exc).__name__, exc)
+                    result = {"success": False, "code": "unhandled_exception", "message": f"{type(exc).__name__}: {exc}"}
+                if not isinstance(result, dict):
+                    result = {"success": False, "code": "unhandled_exception",
+                              "message": f"tool returned {type(result).__name__}, not a result dict"}
+                if (_read_node_json(jd, node_id) or {}).get("status") == "running":
+                    fail_node(jd, node_id, errors=[result.get("message") or "stage tool exited without sealing the node"],
+                              code=result.get("code"))
+        except (NodeAlreadyRunningError, NodeSealedError) as exc:
+            code = "node_already_running" if isinstance(exc, NodeAlreadyRunningError) else "node_terminal"
+            return _error(RoundsError(code=code, message=str(exc)), job_dir=jd, node_ids=node_ids,
+                          results=results, **counts, next_action="Use run_rounds to resume the scheme.")
         status = (_read_node_json(jd, node_id) or {}).get("status")
         code = result.get("code")
         if status == "completed":

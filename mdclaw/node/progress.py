@@ -92,7 +92,7 @@ def _sync_progress_node_entry(job_dir: str, node_id: str, node_data: dict) -> No
     jd = Path(job_dir)
     with file_lock(jd / "progress.lock"):
         pj = jd / "progress.json"
-        progress = _load_progress_v3(pj, create_if_missing=True)
+        progress = _existing_progress_v3(pj)
         nodes = progress.setdefault("nodes", {})
         node_json = jd / "nodes" / node_id / "node.json"
         latest_data = _read_node_json_path(node_json, strict=True)
@@ -125,11 +125,17 @@ def _load_progress_v3(
     if data is None:
         if not create_if_missing:
             return None
+        # Only a new DAG may bootstrap its index. A prolonged visibility
+        # gap must never erase the plan or any existing node summaries.
+        if any((progress_path.parent / "nodes").glob("*/node.json")):
+            raise ValueError(f"Missing progress.json for an existing job: {progress_path}")
         init_progress_v3(str(progress_path.parent))
         data = _load_json_settled(progress_path)
         if data is None:
             raise ValueError(f"Unreadable progress.json: {progress_path}")
 
+    if not isinstance(data, dict):
+        raise ValueError(f"Expected a progress.json object at {progress_path}")
     version = data.get("schema_version")
     if version != SCHEMA_VERSION:
         raise ValueError(
@@ -140,6 +146,14 @@ def _load_progress_v3(
 
 
 # ── Init progress ──────────────────────────────────────────────────────────
+
+
+def _existing_progress_v3(path: Path) -> dict:
+    """Updating an existing node can never initialize a new job index."""
+    progress = _load_progress_v3(path)
+    if progress is None:
+        raise ValueError(f"Missing progress.json for an existing job: {path}")
+    return progress
 
 
 def init_progress_v3(job_dir: str, job_id: Optional[str] = None) -> None:

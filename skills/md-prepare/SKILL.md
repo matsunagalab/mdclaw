@@ -160,7 +160,7 @@ use the HPacker-based `create_mutated_structure` branch in
    when retrying. To reuse a wet prep for a membrane, run a new solv
    with `embed_in_membrane --drop-crystal-waters`.
    Export the PDB, water record and box dimensions together
-   from a successful solvation. On `study_plan_invalid`, restore the plan.
+   from a successful solvation. On `study_plan_invalid`, restore the named plan or job index.
    Follow `next.action=branch` for failed workers or incompatible parents
    or conditions. Retry in place only when the node is pending and the
    correction fits its conditions. Verify any ion charge conflict against the source.

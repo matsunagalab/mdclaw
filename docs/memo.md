@@ -14,6 +14,67 @@ add the correction and say what it overturns.
 ---
 
 
+## 2026-12-30 — Resolve the thirteen findings from the eleventh crystal-water review
+
+We ran 98 new tests against `2dd47827` and the revised tree. The earlier
+code failed 78 cases, including at least one for each finding, and passed
+20 controls. All 98 passed after the changes.
+
+- Assign labels to polymer copies before grouping author chains. In the
+  two-copy PDB, the five-residue Zn example retained all eight peptide
+  bonds and two OXT atoms. PDB and mmCIF gave the same thiolate and
+  disulfide assignments with Zn on either copy or absent. Only the
+  retained metal positions can suppress a disulfide.
+- Preserve skew cells without orthorhombic wrapping. With no minimization,
+  the two-water test at 110 degrees retained its 11.126 Å minimum-image
+  oxygen separation. The previous result was 2.000 Å.
+- Apply the same ion identity and charge checks to coordinate overrides,
+  water boxes and membranes. Recognize monatomic aliases before filtering
+  components. Restore matched source elements before checking heavy
+  atoms after Packmol. The Dy, Hg, Hf and Mg examples retained one water
+  each and produced neutral systems with ion charges +3, +2, +4 and +2 e.
+- Rank water positions by the deposited occupancy and B factor without
+  presentation rounding. Keep missing values unknown and prefer measured
+  values. Report an applied coordinate override in the receipt. Reject
+  invalid fixed water modes at creation and direct legacy jobs to a sibling.
+- Resolve both the job index and node ownership before committing a prep
+  choice. A persistent index read failure leaves prep pending and preserves
+  the index. Reserve all segments of each MPS task before submission. A
+  simulated cancellation timeout after registration failed left all three
+  segments pending with no trajectories. Authorized workers ran all three
+  for 1,000 steps each with both explicit and automatic packing.
+
+The non-slow suite covered 213 modules with 3,965 passes, 18 skips, one
+failure and one collection error. The macOS mount path assertion and
+the missing optional MCP dependency reproduced on main. The 44 local
+viewer tests passed with loopback access. Five additional slow tests
+covering OPC, FEP and ABFE passed. Ruff and CLI discovery passed.
+
+The 8FNS PDB and mmCIF inputs agreed on water IDs and oxygen positions
+for both the default selection (8 of 167) and all 167 waters. We ran the
+OPC workflow on OpenCL using both 12-6 and 12-6-4, with the default
+heavy-atom restraints on 778 protein atoms and four Nd ions. Equilibration
+used 10,000 NVT and 10,000 NPT steps at 4 fs and a requested seed of 1
+(effective seed 2). We compared each saved state against the deposited
+structure using the 3.2 Å cutoff.
+
+An intermediate build matched all 36 site observations. The first run
+on the final code matched 34 of 36. Both branches retained 7+2, 7+2,
+7+2 and 8+2 protein and water oxygens through minimization. At the end
+of 12-6 equilibration, water 342 was 12.426 Å from Nd 204, leaving 8+1.
+With 12-6-4, Asp 61 OD2 joined OD1 at Nd 202, giving 8+2. This was a
+change in donor count, beyond an exchange of carboxylate oxygen names.
+Both changes appeared in the warnings, node data and results.
+
+A second run with the same final code and settings matched all 36
+observations. The two runs had byte-identical prepared and solvated PDBs
+and identical System XML for each ion model. Coordinates already differed
+at the topology stage. The origin of the different equilibration outcomes
+remains unresolved. All 48 topology, minimization and equilibration site
+records agreed with an independent coordinate audit across both runs.
+Keep the warning and report each run. A single matching endpoint cannot
+establish persistent water retention.
+
 ## 2026-12-30 — Resolve the nine findings from the tenth crystal-water review
 
 The same 82 new cases ran against `19e48aad` and the revised tree. The

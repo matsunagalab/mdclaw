@@ -73,6 +73,21 @@ def _quote(value: Optional[str], placeholder: str) -> str:
 # ---------------------------------------------------------------------------
 
 
+def checked_solute_record(pdb_path: Path, job_dir: Optional[str], node_id: Optional[str]) -> dict:
+    """Verify the preparation before either solvent route rewrites the PDB.
+
+    Packing or orienting a solute can erase formal charges. The deposited
+    declarations must agree with the ion identities used to neutralize it.
+    """
+    from mdclaw.amber.content_detection import validate_pdb_ion_identities
+    from mdclaw.structure.crystal_waters import prepared_water_record
+
+    record = prepared_water_record(pdb_path, job_dir, node_id, require_record=True)
+    if "refusal" not in record and (refusal := validate_pdb_ion_identities(pdb_path)):
+        return {"refusal": refusal}
+    return record
+
+
 def declared_water_model(job_dir: Optional[str], node_id: Optional[str]) -> Optional[str]:
     """The water model a node's ``--conditions`` declared, if any.
 

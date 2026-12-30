@@ -53,10 +53,13 @@ signature, update the relevant section here and the matching skill examples.
   higher, regardless of chain. `all` also keeps waters associated with the
   selected components.
   `none` disables retention. Use this option instead of adding `water` to
-  `--include-types`. For each water, prep checks all positive-occupancy
-  oxygen positions against the requested mode and rejects clashes. Among
+  `--include-types`. For each water, prep excludes zero occupancy and checks
+  oxygen positions against the requested mode and for clashes. Among
   eligible positions it prefers higher occupancy, then lower isotropic B
-  factor, then the first altloc label in lexical order. When waters overlap,
+  factor, then the first altloc label in lexical order. Prep uses deposited
+  mmCIF values before rounding. A missing occupancy ranks below any positive
+  one and a missing B factor loses to a measured one at equal occupancy.
+  Unknown values remain null in the water record. When waters overlap,
   a metal contact takes priority. Only accepted positions exclude other
   waters. If the preferences form a cycle, prep breaks the tie within
   that group and rechecks the remaining candidates. Two water oxygens
@@ -67,14 +70,20 @@ signature, update the relevant section here and the matching skill examples.
   an author identifier, prep preserves PDB TER boundaries and mmCIF
   `label_asym_id` and also records the index to distinguish the sites.
   Inspection and splitting resolve these partitions before grouping by
-  author chain. When separate ions or ligands share an author ID, each
+  author chain. This preserves peptide bonds and keeps protonation assignments
+  on the coordinating copy even when two assembly copies share a chain name.
+  When separate ions or ligands share an author ID, each
   copy gets a distinct file and an `@<chain_id>` suffix on its inspection
   ID. Use the full ID to select or exclude that copy. Ligand member IDs
   retain this distinction when covalently bonded residues are grouped.
   Splitting, metal-site protonation and water clash checks choose the
-  same metal position by occupancy, B factor and altloc label. Only
-  selected metal sites can drive a thiolate assignment. The assignment
-  follows the protein label and residue number including insertion code.
+  same metal position by occupancy, B factor and altloc label. The
+  disulfide check considers only retained metal positions when checking
+  for a bridge between sulfurs. Detected bonds and thiolate assignments
+  follow the protein label, residue number and insertion code through the
+  merge. When an author-only SSBOND record matches multiple copies, prep
+  uses their measured sulfur positions. A missing sulfur and an ambiguous
+  author ID alone cannot identify the bonded copy.
   A recognized four-column PDB water name such as TIP3 keeps its fourth
   character in the residue name and the following column as the chain ID.
   Prep preserves the formal charge of each retained ion through splitting
@@ -87,7 +96,11 @@ signature, update the relevant section here and the matching skill examples.
   competing as alternate locations.
   Use mmCIF output for four-column water names on two-character chains.
   Before water selection, the ion name, element and any declared charge must
-  agree. Direct solvation and topology calls also recognize a single digit
+  agree. Inspection and splitting resolve aliases such as MG2 and ZN2
+  with the same ion catalog as the builders after checking that the
+  residue represents a single atom. The same declaration checks apply
+  to `--structure-file` coordinate overrides, water boxes and direct
+  membrane inputs. Direct solvation and topology calls also recognize a single digit
   in the PDB charge field, including an explicit zero. A malformed field
   on a selected ion survives model and assembly conversion as an invalid
   declaration. Prep checks the original mmCIF integer before conversion
@@ -124,7 +137,12 @@ signature, update the relevant section here and the matching skill examples.
   explicit. For example, the correction in an implicit study is
   `--solvent-type implicit --keep-waters none`, which also excludes explicit
   ions. The runtime, fixed conditions and receipt all treat `metal_site`
-  as equivalent to `metal-site`. A mistaken implicit request
+  as equivalent to `metal-site`. Creation rejects an invalid fixed
+  `keep_waters` value. For a legacy node with such a value, use the
+  suggested sibling prep. Route inference retries transient reads of
+  `progress.json`. An existing node cannot initialize a replacement job
+  index during a status update. Restore an unreadable index before
+  choosing the solvent route. A mistaken implicit request
   can be retried with explicit solvent if the node requires retention and the
   study permits it. If the plan or a fixed solvent prevents retention on such
   a node, create a new prep with compatible conditions.
@@ -326,7 +344,9 @@ signature, update the relevant section here and the matching skill examples.
   resolves from the nearest prep ancestor. The solv receipt distinguishes
   crystal waters by zero-based residue position from bulk solvent. Solvation
   checks that their oxygens move with the solute and protects them from
-  periodic overlap removal. `solute_heavy` excludes them. The solv node
+  periodic overlap removal. When Packmol truncates an element such as
+  Dy to D, the identity check uses the matching source atom name and
+  element before comparing heavy atoms. `solute_heavy` excludes the waters. The solv node
   records `crystal_waters.count` even when zero. For older solv nodes
   without a count, the free-energy builders check the record against the
   original prep PDB so that bulk solvent cannot affect the check. For
@@ -657,6 +677,9 @@ signature, update the relevant section here and the matching skill examples.
   For a periodic build, a matching solvation bundle supplies missing cell
   lengths and the water model. For a legacy record with lengths alone,
   OpenMM uses the CRYST1 angles. Explicit angles must agree with the PDB.
+  Initial relaxation and PDB export center and wrap orthorhombic frames
+  only. For a skew cell the original frame and full cell vectors are
+  preserved so that imaging cannot alter intermolecular distances.
   The builder checks each assigned template,
   including its charges and Lennard-Jones parameters, against installed
   OpenMM references. It checks site counts and charges after adding extra
@@ -1488,7 +1511,10 @@ optional DCD after connection. See [deployment](../agents/deployment.md#molstar-
   any task failed. Every task command must say `--platform CUDA`
   (`mps_task_requires_cuda_platform`); more than 16 tasks per GPU is refused
   (`mps_tasks_per_gpu_exceeded`), more than 8 warned. `cpus_per_task` defaults
-  to `cpus_per_sim` (2) per task. Each node is stamped with the shared
+  to `cpus_per_sim` (2) per task. For packed rounds, the driver supplies
+  `batch_node_ids` in execution order, starting with the tracked node.
+  Submission reserves the full group and revokes every member if job
+  registration fails. Each tracked node is stamped with the shared
   `slurm_job_id`, `slurm_parent_job_id` and its `slurm_mps_slot`, and its own
   `<job_name>_<id>.task<slot>.out/.err`; the tracker carries one record per
   node under the same job id (`mps_slot`, `job_stdout_log`/`job_stderr_log`
@@ -1829,12 +1855,16 @@ unchanged. Design notes: `docs/research/weighted-ensemble-plan.md`.
   without them — a weighted policy then refuses on the weight sum).
 - `run_segment_batch(job_dir, node_ids, stage_tool="run_production",
   stage_args=None, platform=None, device_index=None)`: the MPS task command
-  behind `mps_segments_per_task`: runs the listed pending (or queued: the
-  task's tracked node) segments one after another in this process with the
+  behind `mps_segments_per_task`. It runs the listed segments in order with the
   scheme's stage tool, each with its recorded seed, the scheme's segment
   temperature (unless `stage_args` names one; see `setup_rounds`) and an
-  owner record + heartbeat; a failed or refused segment does not stop the batch (the driver
-  retries / resubmits). Returns per-segment `results` and `completed` /
+  owner record and heartbeat. For a submitted batch, the worker checks
+  the tracked node's Slurm job ID before claiming each segment under lock.
+  The matching worker may start the first segment even if the scheduler
+  has already marked it running. A lost reservation stops the batch.
+  Ordinary stage failures allow subsequent segments to run. Pending
+  segments without a submission history can also run by hand inside an
+  interactive allocation. Returns per-segment `results` and `completed` /
   `failed` / `refused` / `skipped` counts; `rounds_batch_invalid` for a
   non-segment or missing node, `rounds_tool_invalid` for an unknown stage
   tool.
