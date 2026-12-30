@@ -5,6 +5,7 @@ node artifacts and computes recovery advice read-only from the current DAG.
 """
 
 import json
+import shlex
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -200,6 +201,13 @@ def record_node_failure(
         elif never_begun:
             from mdclaw.node.lifecycle import _apply_status
 
+            # A pending refusal can still require a branch when the node's
+            # declared inputs are immutable. Keep the remedy available on
+            # re-entry without reading the whole failure bundle.
+            recovery = {}
+            if result.get("retry_same_node") is False:
+                recovery = {key: result[key] for key in ("retry_same_node", "next_command", "next_action")
+                            if key in result}
             _apply_status(
                 str(jd),
                 node_id,
@@ -207,6 +215,7 @@ def record_node_failure(
                 payload={
                     "metadata": {
                         "last_refusal": {
+                            **recovery,
                             "code": code,
                             "errors": errors[:3],
                             "failure_artifact": manifest_rel,
@@ -279,10 +288,24 @@ def _read_failure_bundle(job_dir: str, node: dict[str, Any]) -> tuple[dict[str, 
 
 
 def _create_node_command(job_dir: str, node_type: str, parents: list[str]) -> str:
-    cmd = f"mdclaw create_node --job-dir {job_dir} --node-type {node_type}"
+    cmd = ["mdclaw", "create_node", "--job-dir", job_dir, "--node-type", node_type]
     if parents:
-        cmd += f" --parent-node-ids {','.join(parents)}"
-    return cmd
+        cmd.extend(["--parent-node-ids", *parents])
+    return shlex.join(cmd)
+
+
+def condition_recovery(job_dir, node_id, field: str, action: str) -> dict:
+    """Recommend a new sibling if a correction changes a fixed condition."""
+    if not job_dir or not node_id:
+        return {"next_action": action}
+    node = read_node(job_dir, node_id)
+    if (node.get("conditions") or {}).get(field) is None:
+        return {"next_action": action}
+    command = _create_node_command(str(Path(job_dir).resolve()), node["node_type"], node["parent_node_ids"])
+    return {
+        "retry_same_node": False, "next_command": command,
+        "next_action": f"The node conditions fix {field}. Branch with {command}. {action}",
+    }
 
 
 def _recovery_from_input_resolution(job_dir: str, node_id: str) -> dict[str, Any] | None:
@@ -380,17 +403,31 @@ def trace_failure(job_dir: str, node_id: str) -> dict[str, Any]:
 
     node_type = str(node.get("node_type") or "")
     non_branch_codes = {"tool_not_available", "missing_required_arguments", "node_context_required"}
-    if node.get("status") == "pending" and (metadata.get("last_refusal") or manifest):
+    refusal = metadata.get("last_refusal") or {}
+    refused = node.get("status") == "pending" and bool(refusal or manifest)
+    can_retry = refused and refusal.get("retry_same_node") is not False
+    retry_message = refusal.get("next_action")
+    if can_retry:
+        retry_message = (
+            "The tool refused before starting. Run the same pending node with corrected arguments "
+            "or the values its --conditions declare. No new node is needed."
+        )
+    if refused and not can_retry:
+        recovery_options.append({
+            "action": "create_node",
+            "reason": "retry_as_new_branch",
+            "node_type": node_type,
+            "next_command": refusal.get("next_command"),
+            "message": refusal.get("next_action"),
+            "source": "trace_failure",
+        })
+    if can_retry:
         recovery_options.append({
             "action": "run_node",
             "reason": "refused_before_start",
             "node_id": node_id,
             "node_type": node_type,
-            "message": (
-                "The tool refused before starting, so this node is still pending: "
-                "run the same node again with corrected arguments (or the values "
-                "its --conditions declare). No new node is needed."
-            ),
+            "message": retry_message,
             "source": "trace_failure",
         })
     if (
@@ -430,8 +467,9 @@ def trace_failure(job_dir: str, node_id: str) -> dict[str, Any]:
         "dependency_statuses": dependency_statuses,
         "blocked_by": blocked_by,
         "recent_events": read_events(str(jd), node_id=node_id)[-10:],
-        "can_retry_same_node": False,
+        "can_retry_same_node": can_retry,
         "same_node_retry_message": (
+            retry_message if refused else
             "Do not rerun a failed workflow node in place with changed inputs; "
             "create a new branch node from an appropriate completed ancestor."
         ),

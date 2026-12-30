@@ -719,6 +719,15 @@ def next_step(job_dir: str, node_id: Optional[str], tools: dict,
                 step["reason"] = (f"{node_id} cannot run until parent {blocker_id} "
                                   f"({blocker_status}) is completed")
                 return step
+        refusal = (node.get("metadata") or {}).get("last_refusal") or {}
+        if refusal.get("retry_same_node") is False:
+            step = {"action": "branch", "node_id": node_id, "node_type": node_type,
+                    "trace_command": (f"mdclaw trace_failure --job-dir {shlex.quote(job_dir)} "
+                                      f"--node-id {shlex.quote(node_id)}"),
+                    "note": "The recorded refusal requires a different parent or fixed conditions."}
+            if refusal.get("next_command"):
+                step["create_command"] = refusal["next_command"]
+            return step
         stage_tools = stage_tools_for(node_type, tools, params, alchemical=_is_alchemical(job_dir, node_id, nodes))
         if node_type == "analyze" and _is_ddg_shape(job_dir, node):
             parents = node.get("parent_node_ids") or []

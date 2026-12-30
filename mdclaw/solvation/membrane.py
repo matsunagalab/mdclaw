@@ -20,6 +20,7 @@ from mdclaw._common import (
     create_validation_error,
     generate_job_id,
     normalize_choice,
+    sha256_file,
     tail_for_agent,
 )
 from mdclaw._common import get_timeout
@@ -2001,6 +2002,15 @@ def _estimate_protein_net_charge(pdb_path) -> int:
     return charge
 
 
+def _write_membrane_metadata(out_dir: Path, result: dict) -> None:
+    """Bind the output to the same portable solvent record as an aqueous box."""
+    metadata = dict(result)
+    if result.get("success") and result.get("output_file"):
+        metadata["output_pdb_sha256"] = sha256_file(Path(result["output_file"]))
+        metadata.setdefault("crystal_waters", {"count": 0})
+    (out_dir / "membrane_metadata.json").write_text(json.dumps(metadata, indent=2, default=str))
+
+
 @node_tool(node_type="solv")
 def embed_in_membrane(
     pdb_file: Optional[str] = None,
@@ -2893,9 +2903,7 @@ def embed_in_membrane(
                         )
                     return result
 
-            metadata_file = out_dir / "membrane_metadata.json"
-            with open(metadata_file, "w") as f:
-                json.dump(result, f, indent=2, default=str)
+            _write_membrane_metadata(out_dir, result)
 
             if _node_mode:
                 from mdclaw._node import complete_node, update_job_summaries
@@ -3429,9 +3437,7 @@ def embed_in_membrane(
             result["errors"].append("Hint: Membrane building timed out. Try reducing nloop values or simplifying the structure.")
     
     # Save metadata
-    metadata_file = out_dir / "membrane_metadata.json"
-    with open(metadata_file, 'w') as f:
-        json.dump(result, f, indent=2, default=str)
+    _write_membrane_metadata(out_dir, result)
 
     # Node state update
     if _node_mode:

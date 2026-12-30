@@ -1,8 +1,10 @@
 """Node lifecycle: create, status writes, complete/fail, workflow state."""
 
+import inspect
 import json
 import logging
 import shlex
+from functools import wraps
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
@@ -1492,19 +1494,8 @@ def _release_owner(job_dir: str, node_id: str) -> None:
     clear_owner(job_dir, node_id)
 
 
-def begin_node(job_dir: str, node_id: str) -> None:
-    """Mark a mutable node as ``running`` at the start of execution, after
-    claiming it: a node that another live process is running is refused.
-
-    010_membrane_6kux r3 of campaign v4: sbatch lost its answer, the agent
-    submitted the prod node again, and two Slurm jobs computed prod_001 side
-    by side for three minutes; the second to finish died on the sealed node.
-    The claim is the owner record of ``mdclaw/node/owner.py`` (host, pid,
-    Slurm job, heartbeat), written under ``node.lock`` and kept fresh by a
-    daemon thread until the node completes or fails. A record whose owner is
-    gone (process dead, Slurm job ended, heartbeat stale) is taken over; this
-    process's own record (an in-process rounds driver) is kept as it is.
-    """
+def _claim_node(job_dir: str, node_id: str) -> bool:
+    """Claim execution under node.lock. Return whether this call acquired the owner."""
     from mdclaw.node.owner import OwnerHeartbeat, owner_is_this_process, owner_liveness, read_owner, write_owner
 
     node_dir = Path(job_dir) / "nodes" / node_id
@@ -1525,14 +1516,59 @@ def begin_node(job_dir: str, node_id: str) -> None:
                 )
         if not ours:
             write_owner(job_dir, node_id, executor="stage_tool", scheme_id=None, role="stage")
-    _apply_status(job_dir, node_id, "running")
-    write_event(job_dir, node_id, "tool_started")
     if not ours:
         key = (str(Path(job_dir).resolve()), node_id)
         old = _HEARTBEATS.pop(key, None)
         if old is not None:
             old.stop()
         _HEARTBEATS[key] = OwnerHeartbeat(job_dir, node_id).start()
+    return not ours
+
+
+def reserve_during_validation(tool):
+    """Protect a tool's in-memory validation before it can call begin_node.
+
+    A validation refusal must keep the status pending, but a second process
+    must not record a failure against the first process's active node.
+    """
+    signature = inspect.signature(tool)
+
+    @wraps(tool)
+    def reserved(*args, **kwargs):
+        from mdclaw.node.owner import owner_is_this_process, read_owner
+
+        bound = signature.bind(*args, **kwargs).arguments
+        job_dir, node_id = bound.get("job_dir"), bound.get("node_id")
+        if not job_dir or not node_id or not (Path(job_dir) / "nodes" / node_id / "node.json").is_file():
+            return tool(*args, **kwargs)
+        acquired = _claim_node(job_dir, node_id)
+        try:
+            return tool(*args, **kwargs)
+        finally:
+            # Completion and failure release the owner themselves. An early
+            # refusal or exception must also release this invocation's claim.
+            if acquired and owner_is_this_process(read_owner(job_dir, node_id)):
+                _release_owner(job_dir, node_id)
+
+    return reserved
+
+
+def begin_node(job_dir: str, node_id: str) -> None:
+    """Mark a mutable node as ``running`` at the start of execution, after
+    claiming it: a node that another live process is running is refused.
+
+    010_membrane_6kux r3 of campaign v4: sbatch lost its answer, the agent
+    submitted the prod node again, and two Slurm jobs computed prod_001 side
+    by side for three minutes; the second to finish died on the sealed node.
+    The claim is the owner record of ``mdclaw/node/owner.py`` (host, pid,
+    Slurm job, heartbeat), written under ``node.lock`` and kept fresh by a
+    daemon thread until the node completes or fails. A record whose owner is
+    gone (process dead, Slurm job ended, heartbeat stale) is taken over; this
+    process's own record (an in-process rounds driver) is kept as it is.
+    """
+    _claim_node(job_dir, node_id)
+    _apply_status(job_dir, node_id, "running")
+    write_event(job_dir, node_id, "tool_started")
 
 
 def complete_node(
@@ -1697,6 +1733,8 @@ def fail_node_from_result(
         record = record_node_failure(job_dir, node_id, result, keep_pending=True)
         if record.get("node_status") == "pending":
             result["node_status"] = "pending"
+            if result.get("retry_same_node") is False:
+                return result
             hints = list(result.get("hints") or [])
             hints.insert(0, (
                 "Nothing ran: this node is still pending. Fix the arguments and run the "

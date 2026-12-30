@@ -282,6 +282,9 @@ def extract_ligand(
             return _fail(code="abfe_ligand_prep_required",
                          message="extract_ligand needs a completed prep parent (prepare_complex) that holds the complex; "
                          "create this prep node with --parent-node-ids <that prep node>")
+        if pdb_file and Path(pdb_file).resolve() != Path(resolved).resolve():
+            return _fail("input_resolution_blocked", "The input PDB differs from the parent prep.",
+                         {"next_action": "Omit --pdb-file or create a child of the intended prep."})
         pdb_file = resolved
         ligand_chemistry = find_ancestor_artifact(job_dir, node_id, "prep", "ligand_chemistry")
     if not pdb_file or not Path(pdb_file).is_file():

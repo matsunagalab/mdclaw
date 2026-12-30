@@ -300,8 +300,8 @@ def stamp_source_resnames(topology: Any, source_pdb: str | Path) -> Optional[int
     reads a residue name: OpenMM's ``Modeller`` keys ``addHydrogens`` on
     ``residue.name`` and tests for HIS and CYS by name, and ``addSolvent``
     hardcodes HOH, so a topology stamped before those runs silently loses its
-    hydrogens. ``addExtraParticles`` and ``createSystem`` are template-driven
-    and do not care.
+    hydrogens. Restore the canonical HOH name before createSystem, which
+    selects rigid waters and exempts them from mass repartitioning by name.
 
     Returns how many residues were renamed, or ``None`` when the file and the
     topology do not correspond and nothing was touched.

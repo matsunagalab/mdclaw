@@ -20,7 +20,7 @@ from mdclaw.chemistry_constants import (  # noqa: E402
     PHOSPHO_RESNAMES,
     INSPECTED_PROTEIN_RESNAMES,
     protein_sequence_symbol,
-    WATER_NAMES,
+    is_water_residue,
     is_standard_bare_ion_resname,
 )
 from mdclaw import forcefield_catalog as _ff_catalog  # noqa: E402
@@ -489,7 +489,7 @@ def inspect_molecules(
                 if res_name in INSPECTED_PROTEIN_RESNAMES:
                     has_protein = True
                     sequence_parts.append(protein_sequence_symbol(res_name))
-                elif res_name in WATER_NAMES:
+                elif is_water_residue(res_name, (a.element.name for a in res_atoms)):
                     has_water = True
                 elif len(res_atoms) == 1 and is_standard_bare_ion_resname(res_name):
                     has_ion = True

@@ -51,9 +51,11 @@ signature, update the relevant section here and the matching skill examples.
   oxygen positions against the requested mode and rejects clashes. Among
   eligible positions it prefers higher occupancy, then lower isotropic B
   factor, then the first altloc label in lexical order. When waters overlap,
-  a metal contact takes priority. Each alternative competes with other
-  residues at its own occupancy and B factor. Distances use the prepared
-  PDB precision (0.001 Å) for both partners, including the 3.200 Å cutoff.
+  a metal contact takes priority. Only accepted positions exclude other
+  waters. Each alternative competes at its own occupancy and B factor.
+  Both partners use the same PDB coordinate conversion (0.001 Å), including
+  ties at the 3.200 Å cutoff. Waters without an mmCIF author number retain
+  a null `resnum` and a zero-based `source_water_index`.
   Prep excludes waters with no occupied position (`zero_occupancy`), adds
   two H atoms per retained O and appends WAT residues to the prepared PDB.
   `crystal_waters.json` records author and merged IDs, oxygen positions,
@@ -62,7 +64,9 @@ signature, update the relevant section here and the matching skill examples.
   `prepare_complex` calls write the record beside each `merge[_N]/merged.pdb`.
   Direct mutations and phosphorylation use a fresh PDB name (`_2`,
   `_3`, ...) on reuse so earlier `<stem>.crystal_waters.json` files remain
-  paired with their own outputs. Use the returned `output_path`. In node
+  paired with their own outputs. Derived prep records include the output
+  basename and SHA-256 so a copied artifact pair works without `node.json`.
+  Use the returned `output_path`. In node
   mode a conflicting `--pdb-file` returns `input_resolution_blocked`.
   Omit it to use the parent prep. An incomplete or mismatched record returns
   `crystal_water_record_invalid` and leaves the node pending.
@@ -70,7 +74,11 @@ signature, update the relevant section here and the matching skill examples.
   overlapping waters. Fragment and ligand extraction report removal of all
   parent waters. Implicit, vacuum, membrane and FEP/ABFE plans default to
   `none`. An explicit request for retention on these routes leaves prep
-  pending with `crystal_waters_route_unsupported`. Both free-energy builders
+  pending with `crystal_waters_route_unsupported`. When the request is fixed
+  in the node conditions, create a new prep with compatible conditions.
+  After a study moves, its local plan under the study root takes precedence
+  over a cached absolute path. An unreadable linked plan blocks prep with
+  `study_plan_invalid`. Both free-energy builders
   refuse retained waters before starting. Branch a fresh prep with
   `--keep-waters none` and solvate that branch.
   Protein `residue_ranges` select deposited polymer positions, not every integer
@@ -268,12 +276,22 @@ signature, update the relevant section here and the matching skill examples.
   original prep PDB so that bulk solvent cannot affect the check. For
   direct calls, keep `solvation_metadata.json` beside the PDB when moving
   a box. New records identify the output by SHA-256. Older records use
-  its basename and the available counts and residue positions. Both
-  free-energy builders reject invalid water records before construction.
+  its basename and the available counts and residue positions. A zero count
+  must agree with the prep and portable records. The membrane path below
+  explicitly accounts for removal. Both free-energy builders reject
+  inconsistent records before construction. Solvation also checks water
+  aliases recognized by the topology reader (including SOL with an extra
+  point) to prevent unrecorded waters from entering the box as solute.
   The OpenMM fallback uses Amber water files for TIP3P, TIP4P-Ew and
   SPC/E. It matches each standard monatomic ion by template name before
   adding extra particles and again before solvation to preserve charge
-  states such as FE (3+) and FE2 (2+). The packmol-memgen path first tries
+  states such as FE (3+) and FE2 (2+). Unambiguous case variants such as
+  TM and Tm resolve to the same ion throughout prep, solvation and coordination
+  reporting. Ambiguous spellings require the exact ion identity. Missing
+  templates return `unsupported_ion_for_water_model`. When no fallback
+  model covers all ions, the remedy identifies a compatible water model
+  for packmol-memgen if one is available.
+  The packmol-memgen path first tries
   the requested salt concentration and warns if it must rerun with
   `--salt_override` to satisfy neutralization. Results expose the prepared
   `solute_net_charge_e` and output-PDB `ion_counts` at top level. Before
@@ -287,6 +305,7 @@ signature, update the relevant section here and the matching skill examples.
   retained water is refused with `crystal_waters_tool_unsupported`. Retry the
   pending node with `--drop-crystal-waters` to strip only its working copy
   before orientation. The receipt and node report `crystal_waters.dropped`.
+  Keep `membrane_metadata.json` beside the exported PDB for direct builds.
   The patch cache
   is probed before orientation: a patch-tile miss with
   `membrane_cache_mode="read-only"` is refused `membrane_patch_cache_miss`, and
@@ -453,6 +472,7 @@ signature, update the relevant section here and the matching skill examples.
   prep for vacuum and implicit solvent, reporting the count. Explicit
   retention requires periodic explicit solvent. A recognized solvated box
   cannot be used for a nonperiodic build. Start directly from prep and skip solv.
+  An explicit-solvent sibling branch does not change this route.
   In node mode both builders, minimization and equilibration compare the
   exported structure with the nearest prepared structure. `metal_coordination`
   lists protein O counts, water counts and donor residues within 3.2 Å of
@@ -533,8 +553,18 @@ signature, update the relevant section here and the matching skill examples.
   artifact check returns `topology_validation_failed`. Its short topology-time
   initial relaxation has the same `scope="topology_initial_relaxation"` and
   `satisfies_min_node_contract=false` markers as `build_amber_system`; it is
-  not a replacement for a `min` node. No FF×water guardrail matrix;
-  users supply XML they already trust. Implicit solvent has two
+  not a replacement for a `min` node. Users supply XML they already trust.
+  For a periodic build, a matching solvation bundle supplies missing cell
+  lengths and the water model. The builder checks the XML names and the
+  loaded HOH atom types against that model on both direct and DAG inputs.
+  It can recognize standard water templates even in a renamed XML or an
+  `Include`. Custom types outside the catalog require independent validation.
+  The builder uses HOH internally for rigid-water
+  constraints and hydrogen mass repartitioning, then restores the exported
+  residue names. Standard ions are bound to the loaded XML by name or by
+  an unambiguous element and charge match. A GB force in the constructed
+  system triggers the same solvent checks even if its XML has a custom
+  filename. Implicit solvent has two
   research tiers: (a) **shipped GB XML** — pass
   `forcefield_xml=[..., "implicit/<model>.xml"]` *plus*
   `implicit_solvent="<MODEL>"` so the canonical name lands on

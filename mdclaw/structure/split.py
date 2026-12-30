@@ -40,7 +40,8 @@ from mdclaw.chemistry_constants import (  # noqa: E402
     classify_glycan_residues,
     INSPECTED_PROTEIN_RESNAMES,
     protein_sequence_symbol,
-    WATER_NAMES,
+    is_water_residue,
+    water_resnames,
     is_standard_bare_ion_resname,
 )
 from mdclaw.selection_utils import (  # noqa: E402
@@ -530,7 +531,7 @@ def _inspect_molecules_impl(structure_file: str) -> dict:
                 if res_name in INSPECTED_PROTEIN_RESNAMES:
                     has_protein = True
                     sequence_parts.append(protein_sequence_symbol(res_name))
-                elif res_name in WATER_NAMES:
+                elif is_water_residue(res_name, (a.element.name for a in res_atoms)):
                     has_water = True
                 elif len(res_atoms) == 1 and is_standard_bare_ion_resname(res_name):
                     has_ion = True
@@ -1160,7 +1161,7 @@ def unmatched_exclusion_refusal(analysis, exclude_ligand_ids) -> Optional[dict]:
         spelled = str(entry).strip()
         resname = spelled.split(":")[1] if spelled.count(":") == 2 else spelled
         resname = resname.upper()
-        if resname in ("HOH", "WAT", "DOD", "H2O"):
+        if resname in water_resnames():
             notes.append(f"{spelled}: crystal water is not selected by id (--keep-waters decides); "
                          "drop it from the list")
             continue
@@ -2404,7 +2405,7 @@ def split_molecules(
                 res_name = residue.name.strip()
                 # Water never leaves the split, whatever the chain type
                 # (prepare_complex adds the crystal waters it keeps).
-                if res_name in WATER_NAMES:
+                if is_water_residue(res_name, (a.element.name for a in residue)):
                     waters_skipped += 1
                     continue
                 if chain_ranges:

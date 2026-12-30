@@ -21,6 +21,7 @@ from typing import Any, Literal, Optional, Union
 
 from mdclaw._common import create_guardrail_result, normalize_choice
 from mdclaw.chemistry_constants import (
+    BARE_ION_CHARGES,
     OPC_STANDARD_ION_RESNAMES,
     OPC3_STANDARD_ION_RESNAMES,
     SPCE_STANDARD_ION_RESNAMES,
@@ -28,6 +29,8 @@ from mdclaw.chemistry_constants import (
     TIP3P_STANDARD_ION_RESNAMES,
     TIP4PFB_STANDARD_ION_RESNAMES,
     TIP4PEW_STANDARD_ION_RESNAMES,
+    bare_ion_template_request,
+    standard_bare_ion_name,
 )
 
 
@@ -793,16 +796,88 @@ def standard_ion_resnames_for_water(water: Optional[str]) -> frozenset[str]:
     return STANDARD_ION_RESNAMES_BY_WATER.get(canon, frozenset())
 
 
-def standard_ion_residue_templates(topology: Any, water_model: str | None) -> dict:
-    """Pin monoatomic standard ions to their exact water-XML templates."""
-    supported = standard_ion_resnames_for_water(water_model)
+def check_ion_coverage(ions: list[str], water_model: str, *, templates=None) -> Optional[dict]:
+    """Prevent OpenMM matching an unsupported oxidation state by element alone."""
+    from mdclaw._common import create_validation_error
+
+    supported = standard_ion_resnames_for_water(water_model) if templates is None else templates
+    missing = sorted(set(ions).difference(supported))
+    if not missing:
+        return None
+    action = ("Choose a water model with exact templates for the retained ions, or supply "
+              "a compatible custom force field. Check the oxidation states before renaming ions.")
+    ambiguous = [name for name in missing if standard_bare_ion_name(name) is None]
+    if ambiguous:
+        alternatives = sorted(n for n in BARE_ION_CHARGES if n.upper() in {a.upper() for a in ambiguous})
+        action = (f"Verify the oxidation state of {ambiguous} and prepare the source again with "
+                  f"an exact ion spelling from {alternatives}.")
+    return {
+        **create_validation_error(
+            "water_model", f"Retained bare ion residue(s) {missing} are not covered by the "
+            f"{water_model!r} water-model XML.",
+            expected="Every retained bare ion must have an exact template in the active water-model XML.",
+            actual=f"water_model={water_model}, unsupported_ions={missing}",
+            hints=[action],
+            context_extra={"water_model": water_model, "retained_ion_residue_names": ions,
+                           "unsupported_ion_residue_names": missing,
+                           "supported_ion_residue_names": sorted(supported)},
+            code="unsupported_ion_for_water_model",
+        ),
+        "next_action": action,
+    }
+
+
+def xml_ion_templates(forcefield, topology) -> tuple[dict[str, str], list[str]]:
+    """Bind standard monoatomic ions to the supplied XML before matching by element.
+
+    Exact custom names remain authoritative. XML families sometimes spell the
+    same ion differently (e.g. I and IOD). Accept a different name only when
+    the loaded template establishes the same element and formal charge.
+    """
+    from collections import defaultdict
+
+    names = set()
+    by_charge = defaultdict(list)
+    for name, template in forcefield._templates.items():
+        if len(template.atoms) != 1:
+            continue
+        names.add(name)
+        atom = template.atoms[0]
+        if atom.element is not None and "charge" in atom.parameters:
+            by_charge[atom.element, float(atom.parameters["charge"])].append(name)
+
+    bindings = {}
+    ions = set()
+    for residue in topology.residues():
+        name = bare_ion_template_request(residue.name)
+        if name is None or residue.name in ions:
+            continue
+        atoms = list(residue.atoms())
+        if len(atoms) != 1:
+            continue
+        ions.add(residue.name)
+        if residue.name in names:
+            bindings[residue.name] = residue.name
+        elif name in names:
+            bindings[residue.name] = name
+        elif name in BARE_ION_CHARGES:
+            matches = by_charge[atoms[0].element, BARE_ION_CHARGES[name]]
+            if len(matches) == 1:
+                bindings[residue.name] = matches[0]
+    return bindings, sorted(ions)
+
+
+def standard_ion_residue_templates(topology: Any, water_model: str | None, *, bindings=None) -> dict:
+    """Pin ions to the current topology's residues, including after extra particles."""
+    supported = standard_ion_resnames_for_water(water_model) if bindings is None else bindings
     if not supported:
         return {}
-    return {
-        residue: residue.name
-        for residue in topology.residues()
-        if residue.name in supported and sum(1 for _ in residue.atoms()) == 1
-    }
+    result = {}
+    for residue in topology.residues():
+        name = standard_bare_ion_name(residue.name) if bindings is None else residue.name
+        if name in supported and sum(1 for _ in residue.atoms()) == 1:
+            result[residue] = name if bindings is None else bindings[name]
+    return result
 
 
 def water_model_supports_standard_ion(water: Optional[str], resname: str) -> bool:
@@ -836,5 +911,7 @@ __all__ = [
     "resolve_internal_frcmod_path",
     "standard_ion_resnames_for_water",
     "standard_ion_residue_templates",
+    "check_ion_coverage",
+    "xml_ion_templates",
     "water_model_supports_standard_ion",
 ]

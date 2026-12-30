@@ -1661,7 +1661,7 @@ def _record_crystal_waters(result: dict, waters_pdb: Optional[str], chain_mappin
         entries = list((result.get("component_disposition") or {}).get("entries") or [])
         for action, waters in (("retained", block["kept"]), ("excluded", block["dropped"])):
             entries.extend({
-                "component_id": f"crystal_water:{w['author_chain']}:{w['resnum']}{w['icode']}",
+                "component_id": f"crystal_water:{cw.source_water_id(w)}",
                 "classification": "crystal_water", "component_type": "water",
                 "default_action": "retain" if "metal" in w else "exclude", "action_taken": action,
                 "atom_count": 1, "author_chain": w["author_chain"], "resnum": w["resnum"],
@@ -2114,7 +2114,7 @@ def prepare_complex(
 
     from mdclaw.structure import crystal_waters as cw
 
-    water_plan = cw.resolve_keep_waters(keep_waters, solvent_type=solvent_type, job_dir=job_dir)
+    water_plan = cw.resolve_keep_waters(keep_waters, solvent_type=solvent_type, job_dir=job_dir, node_id=node_id)
     if "refusal" in water_plan:
         blocked = {**result, "error_type": "ValidationError", **water_plan["refusal"]}
         if job_dir and node_id:

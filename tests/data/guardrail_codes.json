@@ -489,6 +489,7 @@
   "study_dir_not_empty",
   "study_dir_required",
   "study_plan_exists",
+  "study_plan_invalid",
   "study_record_fields_missing",
   "submission_path_not_shared",
   "system_net_charge_without_ions",

@@ -23,8 +23,8 @@ from pathlib import Path
 from typing import Any, Optional
 
 from mdclaw._common import setup_logger
-from mdclaw.chemistry_constants import INSPECTED_PROTEIN_RESNAMES, WATER_NAMES
-from mdclaw.structure.crystal_waters import METAL_WATER_ANGSTROM, SHELL_LIMIT, multivalent_metal
+from mdclaw.chemistry_constants import INSPECTED_PROTEIN_RESNAMES
+from mdclaw.structure.crystal_waters import METAL_WATER_ANGSTROM, SHELL_LIMIT, is_water_block, multivalent_metal
 
 logger = setup_logger(__name__)
 
@@ -60,7 +60,7 @@ def _read(pdb_file: str | Path) -> dict:
     for ordinal, block in enumerate(_pdb_residue_blocks(lines)):
         first = lines[block[0]].ljust(80)
         resname = first[17:21].strip()
-        is_water = resname.upper() in WATER_NAMES
+        is_water = is_water_block(lines, block)
         atoms = []
         for index in block:
             line = lines[index].ljust(80)

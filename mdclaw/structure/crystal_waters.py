@@ -15,7 +15,6 @@ record names it.
 
 from __future__ import annotations
 
-import heapq
 import json
 import shlex
 from pathlib import Path
@@ -23,7 +22,8 @@ from typing import Any, Iterable, Optional
 
 from mdclaw.chemistry_constants import (
     BARE_ION_CHARGES,
-    WATER_NAMES,
+    is_water_residue,
+    standard_bare_ion_name,
 )
 
 KEEP_WATERS_MODES = ("none", "metal-site", "all")
@@ -52,16 +52,28 @@ MAX_LISTED = 50
 
 def multivalent_metal(resname: str) -> Optional[str]:
     """The force-field template name of a bare ion of charge +2 or more, else None."""
-    from mdclaw.amber.content_detection import _standard_bare_ion_resname
-
-    canonical = _standard_bare_ion_resname(resname)
+    canonical = standard_bare_ion_name(resname)
     if canonical is None or BARE_ION_CHARGES.get(canonical, 0) < 2:
         return None
     return canonical
 
 
-def _is_water_line(line: str) -> bool:
-    return line[17:21].strip().upper() in WATER_NAMES
+def is_water_block(lines, block) -> bool:
+    """Classify a whole PDB residue, including four-column OpenMM aliases."""
+
+    def element(line):
+        symbol = line[76:78].strip()
+        if symbol:
+            return symbol
+        # Unspecified extra points have no chemical element. Resolve the
+        # leading atom letter just as for an O/H record, treating unknown
+        # symbols as X independently of the virtual site's particular name.
+        import gemmi
+
+        name = line[12:16].strip().strip("0123456789").upper()
+        return gemmi.Element(name[:1]).name if name else "X"
+
+    return is_water_residue(lines[block[0]][17:21], (element(lines[i]) for i in block))
 
 
 def _water_key(line: str) -> tuple[str, str, str]:
@@ -90,13 +102,26 @@ def planned_route_without_waters(job_dir: Optional[str]) -> Optional[str]:
     regime = str(params.get("solvent_regime") or "")
     if regime in ("membrane", "implicit", "vacuum"):
         return regime
-    if not params.get("study_dir"):
+    # A copied study must use its own plan, even if the old absolute
+    # path still exists. Standalone legacy jobs may have no linked plan.
+    job = Path(job_dir).resolve()
+    study = params.get("study_dir")
+    if job.parent.name == "jobs" and (job.parent.parent / "study.json").is_file():
+        study = job.parent.parent
+    if not study:
         return None
+    from mdclaw.study._base import _study_plan_path
     from mdclaw.study.plans import get_study_plan
 
     plan_id = params.get("study_plan_id")
-    stored = get_study_plan(str(params["study_dir"]), plan_id=None if plan_id == "active" else plan_id)
-    plan = ((stored.get("plan") or {}).get("plan") or {}) if stored.get("success") else {}
+    path = _study_plan_path(study, plan_id)
+    if not path.is_file() and not plan_id:
+        return None
+    stored = get_study_plan(str(study), plan_id=plan_id)
+    data = stored.get("plan")
+    if not isinstance(data, dict) or not isinstance(data.get("plan"), dict):
+        raise ValueError(f"Cannot determine the solvent route from the study plan at {path}.")
+    plan = data["plan"]
     # Custom plans may give a step count. Only a list of job steps can
     # identify a free-energy route.
     steps = plan.get("workflow_steps")
@@ -104,7 +129,7 @@ def planned_route_without_waters(job_dir: Optional[str]) -> Optional[str]:
         return None
     for step in steps:
         if (isinstance(step, dict) and step.get("node_type") == "fep"
-                and step.get("job_id") in (None, params.get("study_job_id"))):
+                and step.get("job_id") in (None, params.get("study_job_id") or job.name)):
             return "fep"
     return None
 
@@ -116,7 +141,7 @@ _ROUTE_NAMES = {
 
 
 def resolve_keep_waters(requested: Optional[str], *, solvent_type: Optional[str],
-                        job_dir: Optional[str]) -> dict:
+                        job_dir: Optional[str], node_id: Optional[str] = None) -> dict:
     """``{"mode", "source", "note"}`` or a refusal (``{"refusal": {...}}``).
 
     ``requested`` is ``None`` when the caller did not ask: the default then
@@ -130,7 +155,11 @@ def resolve_keep_waters(requested: Optional[str], *, solvent_type: Optional[str]
         error = create_choice_error("keep_waters", requested, KEEP_WATERS_MODES)
         error["next_action"] = "Retry the pending node with --keep-waters none, metal-site or all."
         return {"refusal": error}
-    route = solvent_type if solvent_type in ("implicit", "vacuum") else planned_route_without_waters(job_dir)
+    try:
+        route = solvent_type if solvent_type in ("implicit", "vacuum") else planned_route_without_waters(job_dir)
+    except ValueError as exc:
+        return {"refusal": {"code": "study_plan_invalid", "message": str(exc), "errors": [str(exc)],
+                            "next_action": "Restore the study plan JSON object and retry this pending prep."}}
     if route is None:
         return {"mode": mode or DEFAULT_KEEP_WATERS, "source": "argument" if mode else "default",
                 "note": None}
@@ -141,11 +170,15 @@ def resolve_keep_waters(requested: Optional[str], *, solvent_type: Optional[str]
                     f"Crystal waters are not kept: {_ROUTE_NAMES[route]} does not support them.")}
     message = (f"--keep-waters {mode} was requested, but this preparation is for "
                f"{_ROUTE_NAMES[route]}, which cannot carry crystal waters yet.")
+    from mdclaw.node.failure import condition_recovery
+
+    recovery = condition_recovery(
+        job_dir, node_id, "keep_waters",
+        "Run prepare_complex --keep-waters none and report the omitted waters.")
     return {"refusal": {
         "code": "crystal_waters_route_unsupported", "message": message, "errors": [message],
         "context": {"field": "keep_waters", "requested": mode, "route": route},
-        "next_action": ("Run the same (still pending) node again with --keep-waters none, and report "
-                        "the missing structural waters as a limitation of the model."),
+        **recovery,
     }}
 
 
@@ -162,42 +195,60 @@ def _read_deposit(structure_file: str | Path) -> tuple[list[dict], list[tuple[fl
     """
     import gemmi
 
-    def pdb_xyz(atom):
-        # The prepared solute and the final WAT oxygens are written as
-        # 8.3 PDB fields. Use that same coordinate frame for every distance.
-        return tuple(round(v, 3) for v in (atom.pos.x, atom.pos.y, atom.pos.z))
-
     path = Path(structure_file)
     if path.suffix.lower() in (".cif", ".mmcif"):
         structure = gemmi.make_structure_from_block(gemmi.cif.read(str(path))[0])
     else:
         structure = gemmi.read_pdb(str(path))
+    # Use the very same PDB writer as split_molecules. Python round() and
+    # Gemmi disagree at half-milliangstrom ties. Project a copy of the first
+    # model so PDB chain length limits never change the author identities.
+    model = structure[0]
+    projection = gemmi.Structure()
+    projection.add_model(model)
+    for chain in projection[0]:
+        chain.name = "A"
+    coords = iter(
+        (float(line[30:38]), float(line[38:46]), float(line[46:54]))
+        for line in projection.make_minimal_pdb().splitlines()
+        if line.startswith(("ATOM  ", "HETATM"))
+    )
     waters: list[dict] = []
     deposited: list[tuple[float, float, float]] = []
-    for chain in structure[0]:
+    for chain in model:
         for residue in chain:
+            atoms = [(a, next(coords)) for a in residue]
             name = residue.name.strip().upper()
-            if name in WATER_NAMES:
-                oxygens = [atom for atom in residue if atom.element.name == "O"]
-                if not oxygens:
+            if not is_water_residue(name, (a.element.name for a, _ in atoms)):
+                # Match split_molecules. An unused B conformer on a retained
+                # chain is not an omitted component (8FNS waters 301 and 305).
+                deposited.extend(xyz for a, xyz in atoms
+                                 if not a.element.is_hydrogen and a.altloc in ("\0", " ", "", "A"))
+                continue
+            # Gemmi groups unnumbered waters into one residue. Blank oxygen
+            # labels are separate sites. A repeated label starts a new set of
+            # alternatives. Preserve a missing author number as null.
+            groups: list[dict] = []
+            for atom, xyz in atoms:
+                if atom.element.name != "O":
                     continue
+                alt = atom.altloc.strip("\0 ")
+                if not groups or (residue.seqid.num is None and
+                                  (not alt or "" in groups[-1] or alt in groups[-1])):
+                    groups.append({})
+                groups[-1][alt] = {
+                    "altloc": alt, "occupancy": round(float(atom.occ), 6),
+                    "b_iso": round(float(atom.b_iso), 4), "xyz": xyz,
+                }
+            for positions in groups:
                 waters.append({
                     "author_chain": chain.name,
                     "resnum": residue.seqid.num,
+                    **({"source_water_index": len(waters)} if residue.seqid.num is None else {}),
                     "icode": str(residue.seqid.icode or "").strip(),
                     "resname": name,
-                    "positions": [{
-                        "altloc": atom.altloc.strip("\0 "),
-                        "occupancy": round(float(atom.occ), 6),
-                        "b_iso": round(float(atom.b_iso), 4),
-                        "xyz": pdb_xyz(atom),
-                    } for atom in oxygens],
+                    "positions": list(positions.values()),
                 })
-            else:
-                # Match split_molecules. An unused B conformer on a retained
-                # chain is not an omitted component (8FNS waters 301 and 305).
-                deposited.extend(pdb_xyz(a) for a in residue
-                                 if not a.element.is_hydrogen and a.altloc in ("\0", " ", "", "A"))
     return waters, deposited
 
 
@@ -211,7 +262,7 @@ def _read_solute(pdb_files: Iterable[str | Path]) -> dict[str, list]:
         lines = Path(pdb_file).read_text(errors="ignore").splitlines()
         for block in _pdb_residue_blocks(lines):
             first = lines[block[0]].ljust(80)
-            if _is_water_line(first):
+            if is_water_block(lines, block):
                 continue
             resname = first[17:21].strip()
             for index in block:
@@ -289,6 +340,54 @@ def _water_hydrogens(oxygen: Any, metals: Any, heavy: Any, hydrogen: Any) -> Any
     return best
 
 
+def _nonoverlapping_positions(candidates: list[list[dict]]) -> dict[int, dict]:
+    """Resolve competing oxygen positions before discarding any viable water.
+
+    Within a residue the higher quality altloc wins. Between residues a
+    metal contact wins first, then quality. A position can eliminate its
+    neighbours only after all the positions preferred to it have lost.
+    """
+    import numpy as np
+
+    # Altlocs within each residue are already ordered by occupancy and B.
+    ranked = sorted(
+        ("metal" not in pos, -pos["occupancy"], pos["b_iso"], i, j)
+        for i, group in enumerate(candidates) for j, pos in enumerate(group)
+        if "reason" not in pos
+    )
+    xyz = np.asarray([candidates[i][j]["xyz"] for *_, i, j in ranked])
+    conflicts = [set() for _ in ranked]
+    preferred = [set() for _ in ranked]
+    by_water: dict[int, list[int]] = {}
+    for n, (*_, i, j) in enumerate(ranked):
+        # Earlier positions outrank this one at overlapping sites, except
+        # that alternative positions of the same water compete by quality
+        # even when far apart or on different sides of the shell boundary.
+        nearby = np.flatnonzero(np.linalg.norm(xyz[:n] - xyz[n], axis=1) < DUPLICATE_WATER_ANGSTROM)
+        alternatives = by_water.setdefault(i, [])
+        for k in set(nearby.tolist()).union(alternatives):
+            conflicts[n].add(k)
+            conflicts[k].add(n)
+            if ranked[k][-2] == i and ranked[k][-1] > j:
+                preferred[k].add(n)
+            else:
+                preferred[n].add(k)
+        alternatives.append(n)
+
+    accepted = {}
+    remaining = set(range(len(ranked)))
+    while remaining:
+        ready = [n for n in remaining if preferred[n].isdisjoint(remaining)]
+        # A mixed intra/inter-residue preference cycle has no outright
+        # winner. Break that tie by the same global metal/quality ordering.
+        for n in ready or [min(remaining)]:
+            *_, i, j = ranked[n]
+            accepted[i] = candidates[i][j]
+            remaining.remove(n)
+            remaining.difference_update(conflicts[n])
+    return accepted
+
+
 def select_crystal_waters(structure_file: str | Path, solute_files: Iterable[str | Path],
                           *, mode: str) -> dict:
     """Choose the crystal waters of ``structure_file`` that go with the prepared solute.
@@ -341,37 +440,22 @@ def select_crystal_waters(structure_file: str | Path, solute_files: Iterable[str
             result["not_selected"] += 1
             continue
         chosen.append(candidates)
-    # Each residue offers its best remaining position. If it loses a clash,
-    # its next position competes with all other residues on its own merits.
-    def priority(i, j):
-        pos = chosen[i][j]
-        return ("metal" not in pos, -pos["occupancy"], pos["b_iso"], i, j)
+    # Static exclusions apply independently of other deposited waters.
+    for group in chosen:
+        for water in group:
+            xyz = np.asarray(water["xyz"])
+            if ("metal" not in water
+                    and _nearest(deposited_xyz, xyz) < _nearest(retained, xyz) - OWNER_SLACK_ANGSTROM):
+                water["reason"] = "belongs_to_unselected_component"
+            elif (clash := _clash(xyz, heavy, hydrogen, ion)) is not None:
+                water["reason"] = "clashes_with_prepared_solute"
+                water["clash_angstrom"] = round(clash, 2)
 
-    queue = [priority(i, 0) for i in range(len(chosen))]
-    heapq.heapify(queue)
-    accepted: dict[int, dict] = {}
-    kept_xyz: list = []
-    while queue:
-        *_, i, j = heapq.heappop(queue)
-        water = chosen[i][j]
-        xyz = np.array(water["xyz"])
-        if ("metal" not in water
-                and _nearest(deposited_xyz, xyz) < _nearest(retained, xyz) - OWNER_SLACK_ANGSTROM):
-            water["reason"] = "belongs_to_unselected_component"
-        elif kept_xyz and _nearest(np.array(kept_xyz), xyz) < DUPLICATE_WATER_ANGSTROM:
-            water["reason"] = "alternative_position_of_a_kept_water"
-        elif (clash := _clash(xyz, heavy, hydrogen, ion)) is not None:
-            water["reason"] = "clashes_with_prepared_solute"
-            water["clash_angstrom"] = round(clash, 2)
-        else:
-            kept_xyz.append(water["xyz"])
-            accepted[i] = water
-            continue
-        if j + 1 < len(chosen[i]):
-            heapq.heappush(queue, priority(i, j + 1))
-        else:
-            # One exclusion per deposited water, with the best candidate's reason.
-            result["dropped"].append(chosen[i][0])
+    accepted = _nonoverlapping_positions(chosen)
+    for i, group in enumerate(chosen):
+        if i not in accepted:
+            group[0].setdefault("reason", "alternative_position_of_a_kept_water")
+            result["dropped"].append(group[0])
 
     # Keep the deposit order among equal-occupancy sites for residue numbering
     # and hydrogen placement, independently of the B-factor clash tie-break.
@@ -405,8 +489,15 @@ def write_waters_pdb(kept: list[dict], output_file: str | Path) -> None:
     Path(output_file).write_text("\n".join([*lines, "TER", "END", ""]))
 
 
+def source_water_id(entry: dict) -> str:
+    number = entry["resnum"]
+    if number is None:
+        number = f"site-{entry['source_water_index'] + 1}"
+    return f"{entry['author_chain']}:{number}{entry['icode']}"
+
+
 def describe_water(entry: dict) -> str:
-    text = f"{entry['resname']} {entry['author_chain']}:{entry['resnum']}{entry['icode']}"
+    text = f"{entry['resname']} {source_water_id(entry)}"
     metal = entry.get("metal")
     if metal:
         text += f" ({entry['metal_distance_angstrom']} A from {metal['resname']} {metal['chain']}:{metal['resnum']})"
@@ -445,21 +536,35 @@ def _direct_water_record_path(pdb_file):
     sidecar = pdb.with_suffix(".crystal_waters.json")
     if sidecar.is_file():
         return sidecar
-    # Direct prep writes its record alongside merged.pdb. Node artifacts and
-    # older direct outputs can also have the record above merge[_N].
     parent = pdb.parent
-    # A caller can pass a completed DAG child's PDB directly to a library
-    # function. Bind the shared artifact name to this node's merged PDB only.
-    if parent.name == "artifacts" and (parent.parent / "node.json").is_file():
-        node = json.loads((parent.parent / "node.json").read_text())
-        artifacts = node.get("artifacts") or {}
-        if artifacts.get("merged_pdb") == f"artifacts/{pdb.name}" and artifacts.get("crystal_waters"):
-            return parent.parent / artifacts["crystal_waters"]
-    if pdb.name == "merged.pdb":
-        candidates = [parent / CRYSTAL_WATERS_FILE]
-        if parent.name.split("_")[0] == "merge":
-            candidates.append(parent.parent / CRYSTAL_WATERS_FILE)
-        return next((path for path in candidates if path.is_file()), None)
+    # New derived DAG bundles carry the PDB name and digest inside the
+    # record. They remain usable outside the original node directory.
+    shared = parent / CRYSTAL_WATERS_FILE
+    if shared.is_file():
+        from mdclaw._common import sha256_file
+
+        record = json.loads(shared.read_text())
+        if "output_pdb_sha256" in record:
+            if record.get("output_file") == pdb.name or record["output_pdb_sha256"] == sha256_file(pdb):
+                return shared
+            return None
+        if pdb.name == "merged.pdb":
+            return shared
+        # Legacy variants used a common name. Bind it by the node manifest
+        # or, in a copied single-PDB bundle, the validated water identities.
+        manifest = parent.parent / "node.json"
+        if parent.name == "artifacts" and manifest.is_file():
+            artifacts = json.loads(manifest.read_text()).get("artifacts") or {}
+            if artifacts.get("merged_pdb") == f"artifacts/{pdb.name}" and artifacts.get("crystal_waters"):
+                return parent.parent / artifacts["crystal_waters"]
+        elif list(parent.glob("*.pdb")) == [pdb]:
+            return shared
+    if pdb.name == "merged.pdb" and parent.name.split("_")[0] == "merge":
+        legacy = parent.parent / CRYSTAL_WATERS_FILE
+        # A shared record predating per-merge directories cannot identify
+        # a later water-free merge_N. Never inherit its retained waters.
+        if legacy.is_file() and (parent.name == "merge" or water_residue_indices(pdb)):
+            return legacy
     return None
 
 
@@ -487,7 +592,10 @@ def _validate_water_record(record: dict) -> None:
         raise ValueError("invalid not_selected_ids")
     for water in record["kept"]:
         if (not all(isinstance(water.get(k), str) for k in ("resname", "author_chain", "icode", "merged_chain"))
-                or not isinstance(water.get("resnum"), int) or not isinstance(water.get("merged_resnum"), int)):
+                or not isinstance(water.get("merged_resnum"), int)
+                or not (type(water.get("resnum")) is int or (
+                    "resnum" in water and water["resnum"] is None
+                    and type(water.get("source_water_index")) is int and water["source_water_index"] >= 0))):
             raise ValueError("incomplete water identity")
         if "metal" in water:
             metal = water["metal"]
@@ -509,7 +617,14 @@ def prepared_water_record(pdb_file, job_dir, node_id, *, require_record=False) -
             # record. Never pair an explicit override with a different prep.
             prep = _find_ancestor_node_id(job_dir, node_id, "prep")
             merged = _read_artifact_from_node(job_dir, prep, "merged_pdb") if prep else None
-            if prep and (not merged or Path(pdb_file).resolve() != Path(merged).resolve()):
+            if not prep:
+                return {"refusal": {
+                    "success": False, "code": "input_resolution_blocked", "error_type": "ValidationError",
+                    "message": "A prepared PDB requires a completed prep ancestor in node mode.",
+                    "next_action": "Create a child of a completed prep that provides merged_pdb.",
+                    "retry_same_node": False,
+                }}
+            if not merged or Path(pdb_file).resolve() != Path(merged).resolve():
                 message = f"The input PDB must be the merged_pdb of the nearest prep node ({prep})."
                 return {"refusal": {
                     "success": False, "code": "input_resolution_blocked", "error_type": "ValidationError",
@@ -524,10 +639,15 @@ def prepared_water_record(pdb_file, job_dir, node_id, *, require_record=False) -
             return {}
         record = json.loads(Path(path).read_text()) if path else {}
         lines = Path(pdb_file).read_text().splitlines()
-        water = [b for b in _pdb_residue_blocks(lines) if _is_water_line(lines[b[0]])]
+        water = [b for b in _pdb_residue_blocks(lines) if is_water_block(lines, b)]
         if not path:
             return {"refusal": _record_error("water without a prep record")} if water else {}
         _validate_water_record(record)
+        if "output_pdb_sha256" in record:
+            from mdclaw._common import sha256_file
+
+            if record["output_pdb_sha256"] != sha256_file(pdb_file):
+                raise ValueError("prepared PDB differs from its crystal water record")
         kept = record["kept"]
         if len(kept) != len(water):
             raise ValueError("water count differs from prep")
@@ -554,7 +674,7 @@ def water_residue_indices(pdb_file: str | Path, keys: Optional[set] = None) -> l
 
     lines = Path(pdb_file).read_text(errors="ignore").splitlines()
     return [i for i, block in enumerate(_pdb_residue_blocks(lines))
-            if _is_water_line(lines[block[0]]) and (keys is None or _water_key(lines[block[0]]) in keys)]
+            if is_water_block(lines, block) and (keys is None or _water_key(lines[block[0]]) in keys)]
 
 
 def drop_residues(source: str | Path, output: str | Path, indices: Iterable[int]) -> None:
@@ -565,7 +685,7 @@ def drop_residues(source: str | Path, output: str | Path, indices: Iterable[int]
     blocks = _pdb_residue_blocks(lines)
     gone: set[int] = set()
     for i in indices:
-        if not _is_water_line(lines[blocks[i][0]]):
+        if not is_water_block(lines, blocks[i]):
             raise ValueError(f"residue {i} of {source} is not water")
         gone.update(blocks[i])
     Path(output).write_text("\n".join(line for i, line in enumerate(lines) if i not in gone) + "\n")
@@ -590,7 +710,7 @@ def kept_waters_unsupported(tool: str, count: int, *, job_dir: Optional[str],
     }
 
 
-def _solvated_count(pdb: Path, block: dict, statistics: Optional[dict] = None) -> int:
+def _solvated_count(block: dict, statistics: Optional[dict], actual: set[int]) -> int:
     """Validate the same solv record for DAG and standalone topology inputs."""
     if not isinstance(block, dict) or type(block.get("count")) is not int or block["count"] < 0:
         raise ValueError("missing or invalid crystal water count on solv")
@@ -603,7 +723,6 @@ def _solvated_count(pdb: Path, block: dict, statistics: Optional[dict] = None) -
         if type(reported) is not int or reported != count:
             raise ValueError("inconsistent crystal water counts on solv")
     if count or "residue_indices" in block or "bulk_waters" in statistics:
-        actual = set(water_residue_indices(pdb))
         if count > len(actual) or statistics.get("bulk_waters", len(actual) - count) != len(actual) - count:
             raise ValueError("solv water counts differ from the PDB")
         if "residue_indices" in block:
@@ -615,63 +734,94 @@ def _solvated_count(pdb: Path, block: dict, statistics: Optional[dict] = None) -
     return count
 
 
-def _direct_solvated_count(pdb: Path) -> Optional[int]:
-    """Identify a solvation bundle even after it moves. None means an unrelated PDB."""
+def _solvation_bundle(pdb: Path) -> Optional[dict]:
+    """Return the matching portable water or membrane bundle, if present."""
     from mdclaw._common import sha256_file
 
-    metadata = pdb.parent / "solvation_metadata.json"
-    if not metadata.is_file():
-        return None
-    info = json.loads(metadata.read_text())
-    if not isinstance(info, dict) or not isinstance(info.get("output_file"), str) or not info["output_file"]:
-        raise ValueError("missing output_file in solvation_metadata.json")
-    same_name = Path(info["output_file"]).name == pdb.name
-    if "output_pdb_sha256" in info:
-        if info["output_pdb_sha256"] != sha256_file(pdb):
-            if same_name:
-                raise ValueError("solvated PDB differs from solvation_metadata.json")
-            return None
-    elif not same_name:
-        # Older bundles recorded an absolute path. Only the output basename
-        # is portable, so also cross-check the counts and residue positions.
-        return None
-    if "crystal_waters" not in info and "output_pdb_sha256" in info:
-        raise ValueError("missing crystal water record on solv")
-    return _solvated_count(pdb, info.get("crystal_waters", {"count": 0}), info.get("statistics"))
+    matched = None
+    for filename in ("solvation_metadata.json", "membrane_metadata.json"):
+        path = pdb.parent / filename
+        if not path.is_file():
+            continue
+        info = json.loads(path.read_text())
+        if not isinstance(info, dict) or not isinstance(info.get("output_file"), str) or not info["output_file"]:
+            raise ValueError(f"missing output_file in {filename}")
+        same_name = Path(info["output_file"]).name == pdb.name
+        if "output_pdb_sha256" in info:
+            if info["output_pdb_sha256"] != sha256_file(pdb):
+                if same_name:
+                    raise ValueError(f"solvated PDB differs from {filename}")
+                continue
+            if "crystal_waters" not in info:
+                raise ValueError(f"missing crystal water record in {filename}")
+        elif not same_name:
+            continue
+        if matched is not None:
+            raise ValueError("multiple matching solvation records")
+        matched = info
+    return matched
+
+
+def _checked_solvation(pdb: Path, bundle, job_dir, node_id, solv) -> dict:
+    """Cross-check all available accounts of the same box, including explicit zeroes."""
+    from mdclaw._node import _find_ancestor_node_id, _read_artifact_from_node, _read_metadata_field
+
+    records = []
+    if bundle is not None:
+        records.append((bundle.get("crystal_waters", {"count": 0}), bundle.get("statistics")))
+    if solv:
+        block = _read_metadata_field(job_dir, solv, "crystal_waters")
+        if block is not None:
+            records.append((block, None))
+
+    # Both records describe the same potentially large PDB. Scan it once.
+    actual = set(water_residue_indices(pdb)) if records else set()
+    counts = {_solvated_count(block, statistics, actual) for block, statistics in records}
+    indices = {tuple(block["residue_indices"]) for block, _ in records if "residue_indices" in block}
+    dropped = {block["dropped"] for block, _ in records if "dropped" in block}
+    if solv:
+        # Compare prep with its own PDB. Bulk water reuses residue identifiers.
+        prep = _find_ancestor_node_id(job_dir, node_id, "prep")
+        merged = _read_artifact_from_node(job_dir, prep, "merged_pdb") if prep else None
+        if merged:
+            record = prepared_water_record(merged, job_dir, node_id, require_record=True)
+            if "refusal" in record:
+                return record
+            expected = len(record.get("kept", []))
+            if dropped:
+                if not _read_metadata_field(job_dir, solv, "is_membrane") or dropped != {expected}:
+                    raise ValueError("inconsistent membrane crystal water removal")
+                expected = 0
+            counts.add(expected)
+        elif prep and _read_artifact_from_node(job_dir, prep, "crystal_waters"):
+            raise ValueError("missing prepared PDB for crystal water record")
+    if len(counts) > 1 or len(indices) > 1:
+        raise ValueError("conflicting crystal water records for this solvated box")
+    result = {"solvated": True, "count": next(iter(counts), 0)}
+    if bundle:
+        if bundle.get("box_dimensions"):
+            result["box_dimensions"] = bundle["box_dimensions"]
+        parameters = bundle.get("parameters") or {}
+        if not isinstance(parameters, dict):
+            raise ValueError("invalid solvation parameters")
+        model = parameters.get("water_model") or bundle.get("water_model")
+        if model:
+            result["water_model"] = model
+    return result
 
 
 def topology_water_record(pdb_file, job_dir, node_id) -> dict:
-    """Resolve the actual input stage before interpreting waters in a topology PDB.
-
-    A solvated box has a retained count and bulk solvent. Only an unsolvated
-    prep may have its default waters removed to build a nonperiodic system.
-    """
+    """Resolve the input stage and reconcile portable metadata with its DAG."""
     try:
         pdb = Path(pdb_file).resolve()
+        solv = None
         if job_dir and node_id:
-            from mdclaw._node import _find_ancestor_node_id, _read_artifact_from_node, _read_metadata_field
+            from mdclaw._node import _find_ancestor_node_id
 
             solv = _find_ancestor_node_id(job_dir, node_id, "solv")
-            if solv:
-                block = _read_metadata_field(job_dir, solv, "crystal_waters")
-                if block is not None:
-                    return {"solvated": True, "count": _solvated_count(pdb, block)}
-                # Legacy solv nodes omitted zero counts. Compare the nearest
-                # prep record with its own PDB, never with the bulk solvent.
-                prep = _find_ancestor_node_id(job_dir, node_id, "prep")
-                merged = _read_artifact_from_node(job_dir, prep, "merged_pdb") if prep else None
-                if not merged:
-                    if prep and _read_artifact_from_node(job_dir, prep, "crystal_waters"):
-                        raise ValueError("missing prepared PDB for crystal water record")
-                    return {"solvated": True, "count": 0}
-                record = prepared_water_record(merged, job_dir, node_id, require_record=True)
-                if "refusal" in record:
-                    return record
-                return {"solvated": True, "count": len(record.get("kept", []))}
-        else:
-            count = _direct_solvated_count(pdb)
-            if count is not None:
-                return {"solvated": True, "count": count}
+        bundle = _solvation_bundle(pdb)
+        if solv or bundle is not None:
+            return _checked_solvation(pdb, bundle, job_dir, node_id, solv)
         return prepared_water_record(pdb, job_dir, node_id)
     except (OSError, ValueError, KeyError, TypeError) as exc:
         return {"refusal": _record_error(exc)}
@@ -721,7 +871,7 @@ def derive_water_record(result: dict, record: dict, output: Path, directory: Pat
         return {}
     lines = output.read_text().splitlines()
     blocks = _pdb_residue_blocks(lines)
-    indices = {_water_key(lines[b[0]]): i for i, b in enumerate(blocks) if _is_water_line(lines[b[0]])}
+    indices = {_water_key(lines[b[0]]): i for i, b in enumerate(blocks) if is_water_block(lines, b)}
     atoms = _read_solute([output])
     heavy, hydrogen, ion = (np.asarray(atoms[k], dtype=float).reshape(-1, 3)
                             for k in ("heavy", "hydrogen", "ion"))
@@ -751,6 +901,10 @@ def derive_water_record(result: dict, record: dict, output: Path, directory: Pat
     record["dropped"].extend(dropped)
     record.update(kept_count=len(kept), dropped_count=len(record["dropped"]), dropped_in_step=len(dropped))
     child = directory / CRYSTAL_WATERS_FILE if node_id else output.with_suffix(".crystal_waters.json")
+    from mdclaw._common import sha256_file
+
+    # Bind every generation to its own final output, after any clash removal.
+    record.update(output_file=output.name, output_pdb_sha256=sha256_file(output))
     child.write_text(json.dumps(record, indent=2))
     result.update(crystal_waters_file=str(child), crystal_waters=summarize(record))
     return {"crystal_waters": f"artifacts/{child.name}"}

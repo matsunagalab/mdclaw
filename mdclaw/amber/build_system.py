@@ -469,6 +469,7 @@ def build_amber_system(
         box_dimensions = _resolved["box_dimensions"]
         is_membrane = _resolved["is_membrane"]
         solvation_water_model = _resolved["solvation_water_model"]
+        solvation_node_id = _resolved["solvation_node_id"]
         neutralization_expected = _resolved["neutralization_expected"]
 
     if is_membrane is None:
@@ -568,8 +569,9 @@ def build_amber_system(
                     logger.warning(f"Found {gly_link_json} but could not read: {e}")
                 break
 
-    # Auto-detect box_dimensions.json if not provided
-    if box_dimensions is None:
+    # A bare prep in the DAG has no solvent box. A JSON file beside its
+    # PDB can belong to a different structure in the same input directory.
+    if box_dimensions is None and (solvation_node_id or not (job_dir and node_id)):
         box_json = pdb_path.parent / "box_dimensions.json"
         if box_json.exists():
             try:
@@ -582,8 +584,10 @@ def build_amber_system(
     # This prevents the bug where solvent_type="explicit" but no PBC is set
     box_dim_warning = None
     original_box_dim = box_dimensions  # Store original for warning
-    explicit_requested = False
-    if job_dir:
+    # A sibling solv branch can update the job cache. Only this node's
+    # resolved ancestry determines whether a periodic box is required.
+    explicit_requested = bool(solvation_node_id)
+    if job_dir and not node_id:
         try:
             progress_path = Path(job_dir) / "progress.json"
             progress = json.loads(progress_path.read_text())
@@ -618,10 +622,11 @@ def build_amber_system(
             ],
             "warnings": [box_dim_warning] if box_dim_warning else [],
         }
-        if job_dir and node_id:
-            from mdclaw._node import fail_node
-            fail_node(job_dir, node_id, errors=blocked["errors"], warnings=blocked["warnings"])
-        return blocked
+        blocked["next_action"] = ("Restore the box dimensions recorded by solv and retry, "
+                                  "or create a new solv branch and build from it.")
+        from mdclaw._node import fail_node_from_result
+
+        return fail_node_from_result(job_dir, node_id, blocked)
 
     # --- Implicit-solvent guardrails ------------------------------------
     # Mutual exclusion with an explicit periodic box (these come from
@@ -1051,47 +1056,10 @@ def build_amber_system(
 
     if retained_ion_residue_names and solvent_type in {"explicit", "vacuum"}:
         ion_water_model = _ff_catalog.normalize_water(actual_water_model)
-        supported_ion_resnames = _ff_catalog.standard_ion_resnames_for_water(
-            ion_water_model
-        )
         result["parameters"]["ion_parameter_water_model"] = ion_water_model
-        unsupported_ion_resnames = sorted(
-            {
-                resname
-                for resname in retained_ion_residue_names
-                if resname not in supported_ion_resnames
-            }
-        )
-        if unsupported_ion_resnames:
-            blocked = {
-                **result,
-                **create_validation_error(
-                    "water_model",
-                    "Retained bare ion residue(s) are not covered by the "
-                    f"{ion_water_model!r} water-model XML.",
-                    expected=(
-                        "Every retained bare ion residue name must have an "
-                        "exact template in the active water-model XML."
-                    ),
-                    actual=(
-                        f"water_model={ion_water_model}, "
-                        f"unsupported_ions={unsupported_ion_resnames}"
-                    ),
-                    hints=[
-                        "Use a water model whose standard ion XML supports the retained ion residue name.",
-                        "Rename the bare ion residue to a template name supported by the selected water model when chemically equivalent.",
-                        "For coordination-specific metal-site chemistry, use build_openmm_system(forcefield_xml=...).",
-                    ],
-                    context_extra={
-                        "water_model": ion_water_model,
-                        "retained_ion_residue_names": retained_ion_residue_names,
-                        "unsupported_ion_residue_names": unsupported_ion_resnames,
-                        "supported_ion_residue_names": sorted(supported_ion_resnames),
-                    },
-                    warnings=result["warnings"],
-                    code="unsupported_ion_for_water_model",
-                ),
-            }
+        refusal = _ff_catalog.check_ion_coverage(retained_ion_residue_names, ion_water_model)
+        if refusal:
+            blocked = {**result, **refusal, "warnings": result["warnings"]}
             if job_dir and node_id:
                 from mdclaw._node import fail_node_from_result
                 return fail_node_from_result(

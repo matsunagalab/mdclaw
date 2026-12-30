@@ -22,7 +22,11 @@ from mdclaw.chemistry_constants import (  # noqa: E402
     CANONICAL_WATER_MODELS,
 )
 from mdclaw._tool_meta import node_tool
-from mdclaw.forcefield_catalog import standard_ion_residue_templates
+from mdclaw.forcefield_catalog import (
+    check_ion_coverage,
+    standard_ion_residue_templates,
+    standard_ion_resnames_for_water,
+)
 from mdclaw.solvation.box import (
     _write_box_dimensions_json,
     extract_box_size_from_cryst1,
@@ -33,6 +37,7 @@ from mdclaw.solvation.constants import (
     _normalize_water_model_name,
 )
 from mdclaw.solvation.preflight import (
+    SOLVATION_WATER_MODELS,
     box_size_advisory,
     charged_without_ions_result,
     elongated_cubic_warning,
@@ -569,26 +574,35 @@ def solvate_structure(
 
     # Check packmol-memgen availability; fall back to OpenMM if not available
     if not packmol_memgen_wrapper.is_available():
+        from mdclaw._node import fail_node_from_result
+        from mdclaw.amber.content_detection import _scan_pdb_ion_residue_names
+        from mdclaw.node.failure import condition_recovery
+
+        ions = _scan_pdb_ion_residue_names(pdb_path, heterogens_only=False)
         guardrail_results = _evaluate_solvation_water_model_guardrails(
-            water_model,
-            backend="openmm_fallback",
+            water_model, backend="openmm_fallback",
         )
         blocking_results, warning_results = split_guardrail_results(guardrail_results)
         if blocking_results:
-            blocked = {
-                **result,
-                **create_validation_error_from_guardrails(
-                    "water_model",
-                    guardrail_results,
-                    summary=guardrail_results[0]["message"],
-                    actual=water_model,
-                ),
-            }
-            if job_dir and node_id:
-                from mdclaw._node import fail_node
-                fail_node(job_dir, node_id, errors=blocked.get("errors", [blocked.get("message", "")]), code=blocked.get("code"))
-            return blocked
+            blocked = create_validation_error_from_guardrails(
+                "water_model", guardrail_results, summary=blocking_results[0]["message"], actual=water_model)
+            action = f"Install AmberTools/packmol-memgen and retry solvate_structure --water-model {water_model}."
+            blocked.update(next_action=action, hints=[action])
+            return fail_node_from_result(job_dir, node_id, {**result, **blocked})
         result["warnings"].extend(guardrail_messages(warning_results))
+        refusal = check_ion_coverage(ions, water_model)
+        if refusal:
+            models = [m for m in SOLVATION_WATER_MODELS if set(ions) <= standard_ion_resnames_for_water(m)]
+            if models:
+                model = next((m for m in models if m in OPENMM_FALLBACK_WATER_MAP), models[0])
+                backend = "" if model in OPENMM_FALLBACK_WATER_MAP else " in an AmberTools/packmol-memgen environment"
+                action = f"Run solvate_structure --water-model {model}{backend} to cover all retained ions."
+                refusal.update(condition_recovery(job_dir, node_id, "water_model", action))
+            else:
+                # The prepared ion identities need attention upstream.
+                refusal["retry_same_node"] = False
+            refusal["hints"] = [refusal["next_action"]]
+            return fail_node_from_result(job_dir, node_id, {**result, **refusal})
         logger.warning("packmol-memgen not available, trying OpenMM fallback")
         _node_mode = job_dir and node_id
         if _node_mode:

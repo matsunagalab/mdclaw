@@ -14,6 +14,69 @@ add the correction and say what it overturns.
 ---
 
 
+## 2026-12-30 — Validate water identity and ion charge through system creation
+
+The fourth review exposed three cases in which a successful build could
+change the physical system. Restoring WAT before force-field assignment
+allowed hydrogen mass repartitioning on retained waters, element matching
+could change an ion's charge, and a SOL residue could bypass the prep
+record check. Apply the same water and ion identities across readers,
+solvation, topology generation and metal-site reporting.
+
+- In TIP3P, TIP4P-Ew and SPC/E systems the saved XML showed an H–H
+  constraint and hydrogen masses near 1.008 Da for both retained and
+  bulk water. The fallback and XML builder refuse unsupported CU1, AG
+  and TL templates. Fe and FE2 retained charges of +3 and +2.
+- Select compatible oxygen positions by resolving conflicts between
+  eligible alternatives. A rejected position cannot evict another water.
+  Match the PDB writer's rounding for both partners. In 8FNS the PDB and
+  mmCIF runs agreed on all oxygen positions and identifiers for the eight
+  metal-site waters and all 167 waters requested with `all`.
+- Check a moved study's local plan, keep variant records bound to their
+  PDBs, and reconcile prep, solv and portable records before accepting a
+  zero count. Check the built forces for GB even with renamed XML. An
+  implicit Amber branch ignores a sibling solvent box and any stray
+  box file next to a prep PDB.
+- The XML builder reserves the node during validation and releases the
+  reservation on a refusal. This preserves stage history and prevents a
+  second process from failing the active build. Check the loaded HOH
+  types even when a renamed or included XML hides the water model.
+  When a fixed condition prevents a retry, the CLI and failure trace
+  recommend the same new branch. The suggested command ran successfully
+  in a study with spaces in its path.
+- A POPC/OPC membrane run refused the wet input and then completed on
+  the same node with eight removals, leaving the original prep unchanged.
+  Both the direct and DAG GB checks refused the resulting 101,690-atom box.
+- The 1UBQ and 3PTB controls matched the baseline at all 1,231 and 3,222
+  non-water prep atom positions. Both Ca-bound waters stayed in the shell
+  in 3PTB. GLU A:77 joined during minimization, increasing the protein
+  oxygen count from four to five and generating a coordination warning.
+
+In an independent 8FNS run and the final rerun, all four Nd sites kept
+the same protein oxygen sets and original water pairs through OPC
+solvation, topology relaxation, minimization and short equilibration.
+The 3.2 Å counts were 7+2, 7+2, 7+2 and 8+2 with both 12-6 and 12-6-4.
+OpenCL equilibration used 500 warm-up steps followed by 10,000 steps
+each of NVT and NPT. The restraints covered 778 protein atoms and four
+Nd ions. At the final endpoints Nd–water distances were 2.376–2.535 Å
+and 2.397–2.616 Å respectively. The closest bulk oxygens were 4.370 Å
+and 4.327 Å away. These are stage endpoints. Coordinates varied across
+runs and the checks do not establish continuous occupancy.
+
+Of 78 new regression cases, 76 failed against the pre-review commit.
+The other two caught regressions in ownership and stage reporting in an
+intermediate build. All 78 passed after the fixes. The focused suite
+passed 200 cases, including these 78, the ligand receipt checks and five
+12-6-4 force comparisons against tleap and ParmEd. Both OPC pipelines
+and 11 related smoke cases passed.
+
+The non-slow suite ran from a separate checkout snapshot with identical
+code and tests and Python UTF-8 mode enabled. It reported 3,342 passes,
+18 skips, 153 deselections, one failure and one collection error. The
+macOS memory-filesystem path assertion and missing MCP import reproduced
+on main and on the pre-review commit. The version test passed. Ruff and
+CLI discovery passed.
+
 ## 2026-12-30 — Recheck crystal waters across topology routes and metal sites
 
 The second review found that a topology could combine implicit solvent

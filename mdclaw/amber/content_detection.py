@@ -44,6 +44,9 @@ from mdclaw.chemistry_constants import (  # noqa: E402
     is_glycan_residue_name,
     PHOSPHO_RESNAMES,
     STANDARD_BARE_ION_RESNAMES,
+    PDB_ION_ALIASES,
+    bare_ion_template_request,
+    standard_bare_ion_name,
 )
 from mdclaw.forcefield_catalog import DNA_XML, RNA_XML  # noqa: E402
 from mdclaw.forcefield_templates import nucleic_residue_name_map  # noqa: E402
@@ -102,47 +105,6 @@ def _scan_pdb_text_for_ptm_residues(path: Path) -> list[dict]:
     return sites
 
 
-_PABLO_ION_RESNAME_RENAMES = {
-    "NA": "NA",
-    "NA+": "NA",
-    "SOD": "NA",
-    "CL": "CL",
-    "CL-": "CL",
-    "CLA": "CL",
-    "K": "K",
-    "K+": "K",
-    "POT": "K",
-    "MG": "MG",
-    "MG+": "MG",
-    "MG2": "MG",
-    "ZN": "ZN",
-    "ZN+": "ZN",
-    "ZN2": "ZN",
-    "CA": "CA",
-    "CA+": "CA",
-    "CA2": "CA",
-    "FE": "FE",
-    "FE+": "FE",
-    "FE2": "FE2",
-    "FE3": "FE",
-    "MN": "MN",
-    "MN2": "MN",
-    "CU": "CU",
-    "CU1": "CU1",
-    "CU2": "CU",
-    "CO": "CO",
-    "CO2": "CO",
-    # wwPDB component IDs whose water-XML template is spelled in mixed case.
-    # Only IDs with the template's charge belong here: PDB "SM" is Sm(III),
-    # which is template "SM", while template "Sm" is Sm(II). The template name
-    # must be a CCD ID too, or Pablo rejects the whole file (ER3 -> "Er" is not).
-    "ND": "Nd",
-    "DY": "Dy",
-    "TH": "Th",
-    "ZR": "Zr",
-}
-
-
 def _normalize_pdb_chain_id(chain_id: Optional[str]) -> str:
     return str(chain_id or "").strip()
 
@@ -155,15 +117,12 @@ def _canonical_pablo_ion_resname(resname: str) -> Optional[str]:
         # alias table so RNA inosine (also named ``I``) is never rewritten as
         # iodide. Full standard-ion recognition happens in
         # _standard_bare_ion_resname after residue grouping.
-        return stripped if stripped in _PABLO_ION_RESNAME_RENAMES else None
-    return _PABLO_ION_RESNAME_RENAMES.get(stripped.upper())
+        return stripped if stripped in PDB_ION_ALIASES else None
+    return PDB_ION_ALIASES.get(stripped.upper())
 
 
 def _standard_bare_ion_resname(resname: str) -> Optional[str]:
-    stripped = str(resname or "").strip()
-    if stripped in STANDARD_BARE_ION_RESNAMES:
-        return stripped
-    return _canonical_pablo_ion_resname(stripped)
+    return standard_bare_ion_name(resname)
 
 
 def _ion_element_symbol(canonical_resname: str) -> str:
@@ -205,38 +164,19 @@ def _rewrite_pablo_ion_pdb_line(line: str) -> tuple[str, bool]:
     return rewritten, rewritten != line
 
 
-def _scan_pdb_ion_residue_names(path: Path) -> list[str]:
-    """Return retained standard bare-ion residue names in a PDB file.
+def _scan_pdb_ion_residue_names(path: Path, *, heterogens_only: bool = True) -> list[str]:
+    """Collect canonical monoatomic ions, respecting TER and repeated residue ids."""
+    from mdclaw.structure.pdb_utils import _pdb_residue_blocks
 
-    Only single-atom HETATM residues are treated as bare ions. This avoids
-    misclassifying residues such as RNA inosine (``I``) or metal-containing
-    cofactors as water-model ion templates.
-    """
-    residues: dict[tuple[str, str, str, str], dict[str, Any]] = {}
     try:
         lines = path.read_text().splitlines()
     except OSError:
         return []
-    for line in lines:
-        if not line.startswith("HETATM"):
-            continue
-        ion_resname = _standard_bare_ion_resname(line[17:20])
-        if ion_resname is None:
-            continue
-        key = (
-            line[21:22],
-            line[22:26],
-            line[26:27],
-            line[17:20],
-        )
-        entry = residues.setdefault(key, {"resname": ion_resname, "atom_count": 0})
-        entry["atom_count"] += 1
-    ions = {
-        str(entry["resname"])
-        for entry in residues.values()
-        if int(entry["atom_count"]) == 1
-    }
-    return sorted(ions)
+    return sorted({
+        name for block in _pdb_residue_blocks(lines)
+        if len(block) == 1 and (not heterogens_only or lines[block[0]].startswith("HETATM"))
+        and (name := bare_ion_template_request(lines[block[0]][17:21]))
+    })
 
 
 def _residue_is_phosphodiester_linked(residue: dict, residues: dict) -> bool:

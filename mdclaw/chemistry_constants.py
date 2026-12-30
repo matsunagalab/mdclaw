@@ -7,6 +7,7 @@ from here keeps the values consistent. Consumers import directly from
 ``mdclaw.chemistry_constants``.
 """
 
+from functools import lru_cache
 from typing import Any
 
 # Standard amino-acid residue names (includes SEC/PYL).
@@ -92,6 +93,38 @@ def protein_sequence_symbol(resname: str) -> str:
 
 # Water residue names (light and deuterated variants).
 WATER_NAMES = {"HOH", "WAT", "H2O", "DOD", "D2O"}
+
+
+@lru_cache(maxsize=1)
+def water_resnames() -> frozenset[str]:
+    """Residue names that name water: MDClaw's own list plus every name
+    ``openmm.app.PDBFile`` rewrites to ``HOH`` (WAT, SOL, TIP3, T4P, ...), so
+    the Pablo path canonicalises exactly what the PDBFile fallback does."""
+    names = {str(n).upper() for n in WATER_NAMES}
+    try:
+        from openmm.app import PDBFile
+
+        PDBFile._loadNameReplacementTables()
+        names |= {k.upper() for k, v in PDBFile._residueNameReplacements.items() if v == "HOH"}
+    except Exception:  # noqa: BLE001 - the table is a convenience, not a contract
+        pass
+    return frozenset(names)
+
+
+def is_water_residue(name: str, elements) -> bool:
+    """Recognise OpenMM solvent aliases without treating a same-named ligand as water.
+
+    Deposits may contain alternate oxygen positions, deuterium or extra sites.
+    Explicit water names also identify incomplete waters for downstream validation.
+    """
+    name = name.strip().upper()
+    if name in WATER_NAMES:
+        return True
+    if name not in water_resnames():
+        return False
+    symbols = {element.upper() for element in elements}
+    return "O" in symbols and symbols <= {"O", "H", "D", "M", "EP", "LP", "MW", "X", ""}
+
 
 # Bare monatomic ion residue names with templates in the default OpenMM water
 # XMLs shipped through openmmforcefields. These are exact ForceField template
@@ -209,6 +242,71 @@ COMMON_IONS = {
     "NA", "CL", "K", "MG", "CA", "ZN", "FE", "FE2", "MN", "CU", "CU1",
     "CO", "NI", "CD", "HG",
 }
+
+
+PDB_ION_ALIASES = {
+    "NA": "NA",
+    "NA+": "NA",
+    "SOD": "NA",
+    "CL": "CL",
+    "CL-": "CL",
+    "CLA": "CL",
+    "K": "K",
+    "K+": "K",
+    "POT": "K",
+    "MG": "MG",
+    "MG+": "MG",
+    "MG2": "MG",
+    "ZN": "ZN",
+    "ZN+": "ZN",
+    "ZN2": "ZN",
+    "CA": "CA",
+    "CA+": "CA",
+    "CA2": "CA",
+    "FE": "FE",
+    "FE+": "FE",
+    "FE2": "FE2",
+    "FE3": "FE",
+    "MN": "MN",
+    "MN2": "MN",
+    "CU": "CU",
+    "CU1": "CU1",
+    "CU2": "CU",
+    "CO": "CO",
+    "CO2": "CO",
+    # wwPDB component IDs whose water-XML template is spelled in mixed case.
+    # Only IDs with the template's charge belong here: PDB "SM" is Sm(III),
+    # which is template "SM", while template "Sm" is Sm(II). The template name
+    # must be a CCD ID too, or Pablo rejects the whole file (ER3 -> "Er" is not).
+    "ND": "Nd",
+    "DY": "Dy",
+    "TH": "Th",
+    "ZR": "Zr",
+}
+
+
+# Exact names encode oxidation state. A case-insensitive match is safe only
+# for a unique template, even if just one of two templates ships with a model.
+_UNIQUE_ION_SPELLINGS = {
+    name.upper(): name for name in STANDARD_BARE_ION_RESNAMES
+    if sum(other.upper() == name.upper() for other in STANDARD_BARE_ION_RESNAMES) == 1
+}
+
+
+def standard_bare_ion_name(resname: str) -> str | None:
+    """Canonical water-XML ion identity, after checking the residue is monoatomic."""
+    name = str(resname or "").strip()
+    if name in STANDARD_BARE_ION_RESNAMES:
+        return name
+    return PDB_ION_ALIASES.get(name.upper()) or _UNIQUE_ION_SPELLINGS.get(name.upper())
+
+
+def bare_ion_template_request(resname: str) -> str | None:
+    """Keep ambiguous spellings visible until the template coverage check."""
+    canonical = standard_bare_ion_name(resname)
+    if canonical is None and is_standard_bare_ion_resname(resname):
+        return resname.strip()
+    return canonical
 
 
 def is_standard_bare_ion_resname(resname: str) -> bool:

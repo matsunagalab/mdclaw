@@ -209,7 +209,8 @@ Whenever a job dir is known, `_emit_result` attaches `dag_context(...)`:
 - `dag`: `dag_snapshot(progress.nodes)` from `mdclaw/node/snapshot.py`
   (`node_count`, `leaves`, and the ids per status, in creation order).
 - `next`: `next_step(...)`, the structurally next command. An empty job gets
-  `create source`; a pending node gets `run` with `stage_tools` (the declared
+  `create source`. A pending refusal that requires different fixed conditions
+  gets `branch`. Other pending nodes get `run` with `stage_tools` (the declared
   tools of its type, the normal-path one first, `embed_in_membrane` first
   when `params.solvent_regime == "membrane"`) and, for `min`/`eq`/`prod`, a
   `batch_command`; a completed node gets `create` of the canonical forward
@@ -256,7 +257,12 @@ job's node index (`_preflight_fix`), plus `dag` and `next`:
   disulfide plan that differs from the prep's, a missing input file) leaves
   the node **pending**: the evidence bundle is written under
   `artifacts/failure/latest`, `metadata.last_refusal` records the code, the
-  result says so in its first hint, and `trace_failure` answers `run_node`.
+  result normally recommends a retry, and `trace_failure` answers `run_node`.
+  If the remedy requires a different parent or a change to a fixed condition,
+  the refusal carries `retry_same_node=false`. The node stays pending,
+  `next.action` becomes `branch`, and `trace_failure` recommends `create_node`.
+  The OpenMM XML builder reserves the node during in-memory validation so
+  another process cannot start or seal it while those checks are running.
   This is the `fail_node_from_result` path every structured pre-start
   refusal uses; a tool that calls `fail_node` outright still seals the node.
   `prepare_complex` begins its node only after `split_molecules` has

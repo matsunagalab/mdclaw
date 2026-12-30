@@ -31,6 +31,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Sequence
 
+from mdclaw.chemistry_constants import water_resnames as _water_resnames
+
 logger = logging.getLogger(__name__)
 
 
@@ -241,23 +243,6 @@ def _append_solvent_block(topology: Any, positions: Any, solvent_lines: list[str
         np.asarray(solvent.positions.value_in_unit(unit.nanometer), dtype=float).reshape(-1, 3),
     ])
     return topology, unit.Quantity(merged, unit.nanometer), len(atoms)
-
-
-def _water_resnames() -> frozenset[str]:
-    """Residue names that name water: MDClaw's own list plus every name
-    ``openmm.app.PDBFile`` rewrites to ``HOH`` (WAT, SOL, TIP3, T4P, ...), so
-    the Pablo path canonicalises exactly what the PDBFile fallback does."""
-    from mdclaw.chemistry_constants import WATER_NAMES
-
-    names = {str(n).upper() for n in WATER_NAMES}
-    try:
-        from openmm.app import PDBFile
-
-        PDBFile._loadNameReplacementTables()
-        names |= {k.upper() for k, v in PDBFile._residueNameReplacements.items() if v == "HOH"}
-    except Exception:  # noqa: BLE001 - the table is a convenience, not a contract
-        pass
-    return frozenset(names)
 
 
 def _looks_like_water(residue: Any) -> bool:
