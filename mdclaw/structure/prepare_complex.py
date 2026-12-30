@@ -72,6 +72,7 @@ from mdclaw.structure.merge import _build_nucleic_residue_mapping, _build_residu
 from mdclaw.structure.pdb_utils import _apply_component_disposition_to_split_result, _component_disposition_payload, _normalize_prepare_solvent_type  # noqa: E402
 from mdclaw.structure.phosphorylation import _build_source_to_merged_chain_map, _build_source_to_topology_index_map, _remap_detected_ptm_chains, _remap_disulfide_chains, _remap_histidine_state_chains, _remap_protonation_state_chains, _resolve_source_site_mapping  # noqa: E402
 from mdclaw.structure.protonation import _normalize_protonation_state_overrides  # noqa: E402
+from mdclaw.structure.source_io import read_source_structure  # noqa: E402
 from mdclaw.structure.split import _inspect_molecules_impl, _split_listed_ids, split_molecules  # noqa: E402
 from mdclaw.structure.terminal_caps import _resolve_terminal_cap_settings  # noqa: E402
 
@@ -478,14 +479,8 @@ def _parse_gemmi_glycan_link_records(structure_path: Path) -> list[dict]:
         return []
 
     try:
-        suffix = structure_path.suffix.lower()
-        if suffix in {".cif", ".mmcif"}:
-            doc = gemmi.cif.read(str(structure_path))
-            structure = gemmi.make_structure_from_block(doc[0])
-            source = "mmcif_struct_conn"
-        else:
-            structure = gemmi.read_pdb(str(structure_path))
-            source = "pdb_struct_conn"
+        structure, block = read_source_structure(structure_path)
+        source = "mmcif_struct_conn" if block is not None else "pdb_struct_conn"
     except Exception:
         return []
 
@@ -1748,7 +1743,7 @@ def prepare_complex(
     protonation_method: str = "propka",
     preserve_input_protonation: bool = False,
     strip_input_caps: bool = False,
-    solvent_type: Optional[str] = "explicit",
+    solvent_type: Optional[str] = None,
     source_structure_id: Optional[str] = None,
     source_candidate_id: Optional[str] = None,
     source_model_index: Optional[int] = None,
@@ -1898,7 +1893,8 @@ def prepare_complex(
                        resolves to "none" for implicit / vacuum solvent and for a job recorded
                        as membrane or FEP; asking for waters there is refused
                        (``crystal_waters_route_unsupported``).
-        solvent_type: Prep-stage solvent intent. Defaults to ``"explicit"``.
+        solvent_type: Prep-stage solvent intent. Defaults to the study's
+                      implicit or vacuum regime when specified, otherwise ``"explicit"``.
                       Pass ``"implicit"`` when building an implicit-solvent
                       topology downstream so explicit ion components are
                       excluded before merge and recorded in component_disposition.
@@ -2089,7 +2085,8 @@ def prepare_complex(
     result["source_selection_file"] = _resolved_structure.get("source_selection_file")
     result["source_selection"] = _resolved_structure.get("source_selection")
     result["source_structure_id"] = _resolved_structure.get("source_structure_id")
-    solvent_type = _normalize_prepare_solvent_type(solvent_type)
+    if solvent_type is not None:
+        solvent_type = _normalize_prepare_solvent_type(solvent_type)
     missing_residue_method = str(
         missing_residue_method or "auto"
     ).strip().lower()
@@ -2124,6 +2121,8 @@ def prepare_complex(
             from mdclaw._node import fail_node_from_result
             return fail_node_from_result(job_dir, node_id, blocked)
         return blocked
+    solvent_type = water_plan["solvent_type"]
+    result["solvent_type"] = solvent_type
     result["keep_waters"] = water_plan["mode"]
 
     if _resolved_structure.get("input_resolution_error"):

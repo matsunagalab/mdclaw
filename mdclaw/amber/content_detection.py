@@ -26,7 +26,6 @@ support; ligand parameterization is not a prep-stage mdclaw artifact.
 
 # Configure logging early to suppress noisy third-party logs
 import os
-import re
 import sys
 
 sys.path.append(os.path.dirname(os.path.dirname(__file__)))
@@ -46,6 +45,7 @@ from mdclaw.chemistry_constants import (  # noqa: E402
     PHOSPHO_RESNAMES,
     STANDARD_BARE_ION_RESNAMES,
     PDB_ION_ALIASES,
+    pdb_formal_charge,
     bare_ion_template_request,
     is_standard_bare_ion_resname,
     ion_element_symbol as _ion_element_symbol,
@@ -193,11 +193,17 @@ def validate_pdb_ion_identities(path: Path, *, xml_requests: Optional[dict] = No
         name = line[17:21].strip()
         element = line[76:78].strip().capitalize()
         charge_field = line[78:80].strip()
-        charge = None
-        if re.fullmatch(r"[0-9][+-]", charge_field):
-            charge = int(charge_field[1] + charge_field[0])
-        elif re.fullmatch(r"[+-][0-9]", charge_field):
-            charge = int(charge_field)
+        try:
+            charge = pdb_formal_charge(charge_field)
+        except ValueError as exc:
+            if not is_standard_bare_ion_resname(name) and element not in _ION_ELEMENTS:
+                continue
+            action = "Verify the ion oxidation state and correct columns 79–80 in the PDB."
+            return {
+                **create_validation_error("pdb_file", str(exc), actual=line, hints=[action],
+                                          code="unsupported_ion_for_water_model"),
+                "next_action": action,
+            }
         canonical = standard_bare_ion_name(name)
         if canonical:
             symbol = _ion_element_symbol(canonical)

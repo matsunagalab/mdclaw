@@ -29,6 +29,7 @@ from mdclaw.selection_utils import (  # noqa: E402
     associated_ligands_by_author_chain,
     likely_additive_ligands,
 )
+from mdclaw.structure.source_io import read_source_structure, source_format  # noqa: E402
 from mdclaw.structure.residue_range import compact_numbering, residue_numbering_summary  # noqa: E402
 
 logger = setup_logger(__name__)
@@ -48,22 +49,12 @@ def detect_ptm_sites(structure_file: str) -> list[dict]:
     pre-cleaning probe and a malformed input will fail more loudly downstream
     in `prepare_complex`.
     """
-    try:
-        import gemmi
-    except ImportError:
-        return []
-
     structure_path = Path(structure_file)
     if not structure_path.exists():
         return []
 
-    suffix = structure_path.suffix.lower()
     try:
-        if suffix in (".cif", ".mmcif"):
-            doc = gemmi.cif.read(str(structure_path))
-            structure = gemmi.make_structure_from_block(doc[0])
-        else:
-            structure = gemmi.read_pdb(str(structure_path))
+        structure, _ = read_source_structure(structure_path)
         structure.setup_entities()
     except Exception:
         return []
@@ -214,7 +205,7 @@ def inspect_molecules(
         caller needs to remember.
 
     Args:
-        structure_file: Path to the mmCIF (.cif) or PDB (.pdb/.ent) file to inspect.
+        structure_file: Path to the mmCIF (.cif/.mmcif) or PDB (.pdb/.ent) file to inspect.
             In node mode, this is optional and auto-resolves from the current
             source node or a source ancestor's ``structure_file`` artifact.
         source_structure_id: Candidate ID from ``source_bundle.json`` to inspect,
@@ -360,23 +351,17 @@ def inspect_molecules(
         return result
 
     suffix = structure_path.suffix.lower()
-    if suffix not in [".cif", ".mmcif", ".pdb", ".ent"]:
+    file_format = source_format(structure_path)
+    if file_format not in ("cif", "pdb"):
         result["errors"].append(f"Unsupported file format: {suffix}")
         result["errors"].append("Hint: Supported formats are .cif, .mmcif, .pdb, and .ent")
         logger.error(f"Unsupported file format: {suffix}")
         return result
 
-    result["file_format"] = "cif" if suffix in (".cif", ".mmcif") else "pdb"
-
+    result["file_format"] = file_format
     try:
-        # Read structure with gemmi
         logger.info(f"Reading structure with gemmi ({suffix})...")
-        if suffix in (".cif", ".mmcif"):
-            doc = gemmi.cif.read(str(structure_path))
-            block = doc[0]
-            structure = gemmi.make_structure_from_block(block)
-        else:
-            structure = gemmi.read_pdb(str(structure_path))
+        structure, _ = read_source_structure(structure_path)
         structure.setup_entities()
 
         result["num_models"] = len(structure)

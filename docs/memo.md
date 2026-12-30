@@ -14,6 +14,58 @@ add the correction and say what it overturns.
 ---
 
 
+## 2026-12-30 — Resolve the twelve findings from the eighth crystal-water review
+
+The same 76 cases ran against `bcc7e2c2` and the revised implementation.
+Each finding had at least one failing example. The original code failed 63
+cases and passed 13 controls. All 76 passed after the changes.
+
+An OPC water could add one positional restraint when the component map
+was missing. Restraints and distance analysis now use the same residue
+name and element checks, including virtual sites. An ACE–LEU–NME control
+with one four-site water gave 13 restrained atoms for both OPC and WAT.
+The first full run also caught a stale import in distance analysis used
+by weighted ensemble sampling.
+
+Assembly conversion now maps TER boundaries to distinct mmCIF labels and
+restores boundaries when author residue numbers collide in PDB output.
+The two-copy test kept all four waters in every format combination.
+Direct builders read single-digit charge declarations, including zero.
+Inspection, prep and chemical checks share a coordinate reader. A second
+check on identical `.cif` and `.mmcif` files caught missed zinc thiolates
+and disulfides even after direct prep had started accepting both suffixes.
+The zinc fixture now yields three thiolates and the BPTI fixture yields
+three disulfides under either suffix.
+
+Solvation provenance determines whether a periodic cell is required.
+Both free-energy builders refuse a missing cell before starting a
+solvated build. A failed solvation record, contradictory CRYST1 records
+or impossible cell angles also block topology construction. Implicit
+and vacuum studies supply the omitted prep solvent and guide recovery.
+An implicit retry omitted Zn and built an OBC2 system. Water mode aliases
+resolve consistently in fixed conditions and CLI arguments.
+
+A failed Slurm worker now derives recovery from its final refusal.
+Both alchemical workflows directed a new prep to the source after a job
+directory move. A local scheduler simulation delayed confirmation past
+the original worker timeout. The worker waited through the submitter's
+queue checks and still required a matching job ID.
+
+The 8FNS run used default prep, OPC and separate 12-6 and 12-6-4
+branches through topology, minimization and restrained OpenCL
+equilibration (40 ps NVT and 40 ps NPT after warmup). All 36 saved site
+observations retained the original protein oxygen donors and water IDs
+within 3.2 Å. The four Nd counts stayed at 7+2, 7+2, 7+2 and 8+2.
+The 782 restrained atoms were 778 protein heavy atoms and four Nd ions.
+The eight retained waters had OPC virtual sites and no positional
+restraints. These endpoint checks do not establish long-term stability.
+
+The non-slow suite passed 3,710 tests, skipped 18 and deselected 153.
+The macOS path test failed and the MCP test could not collect without
+`mcp`. Both reproduced on `main`. All 44 viewer tests, five additional
+slow pipeline tests and Ruff passed. CLI discovery succeeded and the
+541 generated guardrail codes matched the tracked set.
+
 ## 2026-12-30 — Recheck the seven crystal-water commits
 
 All 134 regressions from the sixth review passed on `c946f470`. Extending

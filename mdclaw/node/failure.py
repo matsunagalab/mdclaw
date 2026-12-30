@@ -314,9 +314,21 @@ def _branch_recovery(job_dir, node_type, parents, action) -> dict:
     }
 
 
-def pending_recovery(job_dir, node) -> dict:
-    """Rebuild actionable refusal advice each time a pending node is read."""
-    refusal = (node.get("metadata") or {}).get("last_refusal") or {}
+def refusal_recovery(job_dir, node, *, bundle=None) -> dict:
+    """Rebuild a refusal's remedy in the current job, including sealed workers."""
+    if node.get("status") == "pending":
+        refusal = (node.get("metadata") or {}).get("last_refusal") or {}
+    elif node.get("status") == "failed":
+        # A queued worker seals the node even on preflight refusal. Only
+        # the final failure bundle describes that invocation. last_refusal
+        # can still refer to an earlier attempt while the node was pending.
+        manifest, result, _ = bundle or _read_failure_bundle(job_dir, node)
+        if ((manifest or {}).get("node_status_after") != "failed"
+                or not isinstance(result, dict) or result.get("retry_same_node") is not False):
+            return {}
+        refusal = result
+    else:
+        return {}
     if refusal.get("retry_same_node") is not False:
         return refusal
     branch = refusal.get("recovery_branch")
@@ -417,7 +429,8 @@ def trace_failure(job_dir: str, node_id: str) -> dict[str, Any]:
     node = read_node(str(jd), node_id)
     metadata = node.get("metadata") or {}
     artifacts = node.get("artifacts") or {}
-    manifest, tool_result, evidence_files = _read_failure_bundle(str(jd), node)
+    bundle = _read_failure_bundle(str(jd), node)
+    manifest, tool_result, evidence_files = bundle
     progress = _load_progress_v3(jd / "progress.json") or {}
     nodes_index = progress.get("nodes", {})
 
@@ -462,16 +475,17 @@ def trace_failure(job_dir: str, node_id: str) -> dict[str, Any]:
 
     node_type = str(node.get("node_type") or "")
     non_branch_codes = {"tool_not_available", "missing_required_arguments", "node_context_required"}
-    refusal = pending_recovery(jd, node)
+    refusal = refusal_recovery(jd, node, bundle=bundle)
     refused = node.get("status") == "pending" and bool(refusal or manifest)
-    can_retry = refused and refusal.get("retry_same_node") is not False
+    requires_branch = refusal.get("retry_same_node") is False
+    can_retry = refused and not requires_branch
     retry_message = refusal.get("next_action")
     if can_retry:
         retry_message = (
             "The tool refused before starting. Run the same pending node with corrected arguments "
             "or the values its --conditions declare. No new node is needed."
         )
-    if refused and not can_retry:
+    if requires_branch:
         # Only rebase the actionable fields in the returned view. The evidence
         # under artifacts/failure still describes the invocation as it ran.
         if tool_result and refusal.get("next_command"):
@@ -481,11 +495,16 @@ def trace_failure(job_dir: str, node_id: str) -> dict[str, Any]:
             if original and tool_result.get("hints"):
                 tool_result["hints"] = [retry_message if hint == original else hint
                                         for hint in tool_result["hints"]]
+        # Without a known branch point (e.g. a legacy job with no source),
+        # only the remedy is known. Do not suggest the same unusable parents.
+        branch = refusal.get("recovery_branch") or {}
+        command = refusal.get("next_command")
         recovery_options.append({
             "action": "create_node",
             "reason": "retry_as_new_branch",
-            "node_type": (refusal.get("recovery_branch") or {}).get("node_type", node_type),
-            "next_command": refusal.get("next_command"),
+            "node_type": branch.get("node_type", node_type) if command else None,
+            "parent_node_ids": branch.get("parents", parents) if command else None,
+            "next_command": command,
             "message": refusal.get("next_action"),
             "source": "trace_failure",
         })
@@ -500,6 +519,7 @@ def trace_failure(job_dir: str, node_id: str) -> dict[str, Any]:
         })
     if (
         node.get("status") == "failed"
+        and not requires_branch
         and node_type
         and node_type != "source"
         and not blocked_by
@@ -537,7 +557,7 @@ def trace_failure(job_dir: str, node_id: str) -> dict[str, Any]:
         "recent_events": read_events(str(jd), node_id=node_id)[-10:],
         "can_retry_same_node": can_retry,
         "same_node_retry_message": (
-            retry_message if refused else
+            retry_message if refused or requires_branch else
             "Do not rerun a failed workflow node in place with changed inputs; "
             "create a new branch node from an appropriate completed ancestor."
         ),

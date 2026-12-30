@@ -164,10 +164,14 @@ def _select(topology, selection: str, label: str) -> np.ndarray:
 
 
 def _reject_solvent(topology, indices: np.ndarray, label: str) -> None:
-    from mdclaw.simulation.restraints import WATER_NAMES, is_standard_bare_ion_resname
+    from mdclaw.chemistry_constants import is_standard_bare_ion_resname, is_water_residue
 
     residues = {topology.atom(int(i)).residue for i in indices}
-    water = sum(res.name.strip().upper() in WATER_NAMES for res in residues)
+    # MDTraj represents OpenMM's elementless virtual sites as element zero.
+    water = sum(is_water_residue(res.name, (
+        atom.element.symbol if atom.element and atom.element.atomic_number else ""
+        for atom in res.atoms
+    )) for res in residues)
     ions = sum(res.n_atoms == 1 and is_standard_bare_ion_resname(res.name.strip()) for res in residues)
     if water or ions:
         raise CVError(

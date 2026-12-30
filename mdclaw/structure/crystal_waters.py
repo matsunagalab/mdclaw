@@ -143,6 +143,13 @@ _ROUTE_NAMES = {
 }
 
 
+def normalize_keep_waters(value):
+    """Use the same spelling for a CLI value and a scalar DAG condition."""
+    if isinstance(value, (list, tuple)) and len(value) == 1:
+        value = value[0]
+    return value.strip().lower().replace("_", "-") if isinstance(value, str) else value
+
+
 def resolve_keep_waters(requested: Optional[str], *, solvent_type: Optional[str],
                         job_dir: Optional[str], node_id: Optional[str] = None) -> dict:
     """``{"mode", "source", "note"}`` or a refusal (``{"refusal": {...}}``).
@@ -151,7 +158,7 @@ def resolve_keep_waters(requested: Optional[str], *, solvent_type: Optional[str]
     steps aside for a route that cannot carry the waters, with a note. A
     request for waters on such a route is refused instead.
     """
-    mode = None if requested is None else str(requested).strip().lower().replace("_", "-")
+    mode = normalize_keep_waters(requested)
     if mode is not None and mode not in KEEP_WATERS_MODES:
         from mdclaw._common import create_choice_error
 
@@ -173,18 +180,24 @@ def resolve_keep_waters(requested: Optional[str], *, solvent_type: Optional[str]
         # before the node exists, in which case no conditions are fixed.
         declared = (_read_node_json(job_dir, node_id) or {}).get("conditions") or {}
         fixed_solvent = next((s for s in (*dry, "explicit") if _values_match(declared.get("solvent_type"), s)), None)
-        fixed_mode = next((m for m in KEEP_WATERS_MODES if _values_match(declared.get("keep_waters"), m)), None)
+        fixed_mode = normalize_keep_waters(declared.get("keep_waters"))
+        if fixed_mode not in KEEP_WATERS_MODES:
+            fixed_mode = None
+    # Only dry routes name a prep solvent directly. FEP and membrane
+    # describe later stages and must never be used as --solvent-type.
+    planned_solvent = planned if planned in dry else None
+    solvent_type = solvent_type or planned_solvent or "explicit"
     route = planned or (fixed_solvent if fixed_solvent in dry else None) or (
         solvent_type if solvent_type in dry else None)
     if route is None:
         return {"mode": mode or DEFAULT_KEEP_WATERS, "source": "argument" if mode else "default",
-                "note": None}
+                "solvent_type": solvent_type, "note": None}
     from mdclaw.node.failure import condition_recovery
 
     # Only a plan or fixed solvent makes the dry route unavoidable. A
     # mistaken dry invocation can still satisfy fixed retention in explicit
     # solvent. Check the whole correction against both immutable conditions.
-    solvent = fixed_solvent or solvent_type or "explicit"
+    solvent = planned_solvent or fixed_solvent or solvent_type
     if not planned and fixed_solvent not in dry and fixed_mode in ("all", "metal-site"):
         solvent = "explicit"
     keep = (fixed_mode or mode or DEFAULT_KEEP_WATERS) if not planned and solvent == "explicit" else "none"
@@ -196,14 +209,14 @@ def resolve_keep_waters(requested: Optional[str], *, solvent_type: Optional[str]
             job_dir, node_id, ("solvent_type", "keep_waters"), action,
             corrected={"solvent_type": solvent, "keep_waters": keep})
     if recovery.get("retry_same_node") is False:
-        message = (f"The fixed keep_waters condition conflicts with {_ROUTE_NAMES[route]}, "
-                   "which requires --keep-waters none.")
-    elif keep != "none" or solvent != solvent_type:
+        message = (f"The fixed prep conditions conflict with {_ROUTE_NAMES[route]}, "
+                   f"which requires --solvent-type {solvent} --keep-waters {keep}.")
+    elif keep != "none" or (fixed_solvent and fixed_solvent != solvent_type):
         message = (f"The requested preparation does not satisfy the node conditions. "
                    f"{_ROUTE_NAMES[route]} cannot carry crystal waters.")
     elif mode in (None, "none"):
         return {"mode": "none", "source": "argument" if mode else f"default for {route}",
-                "route": route,
+                "route": route, "solvent_type": solvent_type,
                 "note": None if mode else (
                     f"Crystal waters are not kept: {_ROUTE_NAMES[route]} does not support them.")}
     else:
@@ -918,6 +931,11 @@ def _solvation_bundle(pdb: Path) -> Optional[dict]:
                 raise ValueError(f"missing crystal water record in {filename}")
         elif not same_name:
             continue
+        # Failed identity checks can leave a parseable PDB beside a failure
+        # report. Only trust a matching bundle. Legacy records omit success.
+        if info.get("success", True) is not True:
+            reason = info.get("code") or "unsuccessful solvation"
+            raise ValueError(f"{filename} reports {reason}. Repeat solvation before building a topology")
         if matched is not None:
             raise ValueError("multiple matching solvation records")
         matched = info

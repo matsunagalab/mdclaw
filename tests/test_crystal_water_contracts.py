@@ -249,3 +249,35 @@ def test_openmm_fallback_pins_ion_charge_across_modeller_steps(tmp_path, model, 
     assert result["ion_counts"]["anion_count"] == charge
     assert result["ion_counts"]["cation_count"] == 0
     assert cw.topology_water_count(Path(result["output_file"]), None, None) == int(wet)
+
+
+@pytest.mark.parametrize("filename", ["solvation_metadata.json", "membrane_metadata.json"])
+@pytest.mark.parametrize("builder", ["amber", "openmm"])
+def test_direct_topology_rejects_failed_solvation(tmp_path, filename, builder):
+    from mdclaw.amber.build_system import build_amber_system
+    from mdclaw.openmm_system.build import build_openmm_system
+
+    pdb = tmp_path / "box.pdb"
+    pdb.write_text("CRYST1   32.000   32.000   32.000  90.00  90.00  90.00 P 1           1\n"
+                   + _water(1, 12) + "END\n")
+    # The failed identity check leaves a readable PDB without a content digest.
+    (tmp_path / filename).write_text(json.dumps({
+        "output_file": str(pdb), "success": False, "code": "solute_identity_not_preserved",
+        "water_model": "tip3p", "box_dimensions": dict(box_a=32, box_b=32, box_c=32)}))
+    args = dict(pdb_file=str(pdb), output_dir=str(tmp_path / "out"), pablo_auto_download=False)
+    if builder == "amber":
+        result = build_amber_system(**args, minimize_max_iterations=1)
+    else:
+        result = build_openmm_system(**args, forcefield_xml=["amber14/tip3p.xml"], minimize=False)
+    assert result.get("code") == "crystal_water_record_invalid"
+    assert not result["success"] and "solute_identity_not_preserved" in result["message"]
+    assert not list(tmp_path.rglob("*system.xml"))
+
+
+def test_solvation_status_is_checked_only_for_matching_records(tmp_path):
+    pdb = tmp_path / "box.pdb"
+    pdb.write_text(_water(1, 10) + "END\n")
+    failed = tmp_path / "solvation_metadata.json"
+    failed.write_text(json.dumps({"output_file": "other.pdb", "success": False}))
+    (tmp_path / "membrane_metadata.json").write_text(json.dumps({"output_file": pdb.name}))
+    assert cw.topology_water_record(pdb, None, None)["solvated"]

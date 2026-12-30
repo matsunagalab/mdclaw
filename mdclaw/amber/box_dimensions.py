@@ -10,15 +10,20 @@ _ANGLES = ("alpha", "beta", "gamma")
 
 def _cryst1(pdb: Path):
     # A malformed cell is different from an absent one (normal for Packmol).
+    cell = None
     with pdb.open() as stream:
         for line in stream:
             if line.startswith("CRYST1"):
                 try:
-                    return {key: float(line[start:end]) for key, start, end in zip(
+                    current = {key: float(line[start:end]) for key, start, end in zip(
                         _LENGTHS + _ANGLES, (6, 15, 24, 33, 40, 47), (15, 24, 33, 40, 47, 54))}
                 except ValueError as exc:
                     raise ValueError("invalid CRYST1 record") from exc
-    return None
+                # Readers disagree on whether the first or last record wins.
+                if cell is not None and current != cell:
+                    raise ValueError("conflicting CRYST1 records")
+                cell = current
+    return cell
 
 
 def _check_dimensions(boxes: dict, *, allow_skew: bool) -> None:
@@ -44,6 +49,28 @@ def _check_dimensions(boxes: dict, *, allow_skew: bool) -> None:
             raise ValueError(f"conflicting {key} values ({detail})")
         if key in _ANGLES and not allow_skew and any(abs(v - 90) > tolerance for v in values.values()):
             raise ValueError("this builder requires an orthorhombic solvation box")
+
+    # The three angles between independent vectors obey strict triangle
+    # inequalities and sum to less than a full turn (positive Gram determinant).
+    # Test in degrees to avoid cancellation near a flat cell.
+    cell = boxes.get("CRYST1", {})
+    for name, box in boxes.items():
+        if not any(key in box for key in _ANGLES):
+            continue
+        a, b, c = sorted(box.get(key, cell.get(key, 90)) for key in _ANGLES)
+        if c >= 180 or a + b - c <= 1e-9 or 360 - (a + b + c) <= 1e-9:
+            raise ValueError(f"{name} angles do not define a positive-volume periodic box")
+
+
+def box_refusal(reason="no box_dimensions or CRYST1 record for explicit solvent") -> dict:
+    message = f"Invalid solvation box: {reason}"
+    return {
+        "success": False, "error_type": "ValidationError",
+        "code": "explicit_solvent_box_dimensions_missing",
+        "message": message, "errors": [message], "warnings": [],
+        "next_action": "Use matching box dimensions and PDB from the same solvation, "
+                       "or create a new solv branch and build from it.",
+    }
 
 
 def resolve_box_record(pdb_file, record, *, job_dir, solv_id, node_box, requested=None,
@@ -79,25 +106,23 @@ def resolve_box_record(pdb_file, record, *, job_dir, solv_id, node_box, requeste
             metadata = _read_metadata_field(job_dir, solv_id, "box_dimensions")
             if metadata is not None:
                 boxes["solv metadata"] = metadata
+        pdb = Path(pdb_file).resolve()
         if bound or (legacy_sidecar and not boxes):
-            pdb = Path(pdb_file).resolve()
             sidecar = pdb.parent / "box_dimensions.json"
             if sidecar.is_file():
                 boxes[sidecar.name] = json.loads(sidecar.read_text())
-            if bound and (cell := _cryst1(pdb)) is not None:
+        # PDB readers parse CRYST1 even in vacuum builds. Check a standalone
+        # crystal cell independently so it never supplies a solvation box.
+        if pdb.is_file() and (cell := _cryst1(pdb)) is not None:
+            if bound:
                 boxes["CRYST1"] = cell
+            else:
+                _check_dimensions({"CRYST1": cell}, allow_skew=True)
         if not boxes:
             if required:
-                raise ValueError("no box_dimensions or CRYST1 record for explicit solvent")
+                return {**record, "refusal": box_refusal()}
             return record
         _check_dimensions(boxes, allow_skew=openmm and "CRYST1" in boxes)
         return {**record, "box_dimensions": next(iter(boxes.values()))}
     except (OSError, ValueError, OverflowError) as exc:
-        message = f"Invalid solvation box: {exc}"
-        return {**record, "refusal": {
-            "success": False, "error_type": "ValidationError",
-            "code": "explicit_solvent_box_dimensions_missing",
-            "message": message, "errors": [message], "warnings": [],
-            "next_action": "Use matching box dimensions and PDB from the same solvation, "
-                           "or create a new solv branch and build from it.",
-        }}
+        return {**record, "refusal": box_refusal(exc)}

@@ -46,9 +46,12 @@ signature, update the relevant section here and the matching skill examples.
   resolves the source bundle from the `source` ancestor, selects one normalized
   candidate via `source_structure_id` / `source_candidate_id` /
   `source_model_index` when needed, and records `source_selection.json`.
-  `--keep-waters metal-site` (default) keeps a deposited water when its O is
-  within 3.2 Å of a retained bare ion of charge +2 or higher, regardless of
-  chain. `all` also keeps waters associated with the selected components.
+  Inspection and prep accept the same PDB (`.pdb`, `.ent`) and mmCIF
+  (`.cif`, `.mmcif`) inputs. Metal-site protonation and disulfide checks
+  use the same reader. `--keep-waters metal-site` (default) keeps a deposited
+  water when its O is within 3.2 Å of a retained bare ion of charge +2 or
+  higher, regardless of chain. `all` also keeps waters associated with the
+  selected components.
   `none` disables retention. Use this option instead of adding `water` to
   `--include-types`. For each water, prep checks all positive-occupancy
   oxygen positions against the requested mode and rejects clashes. Among
@@ -69,9 +72,15 @@ signature, update the relevant section here and the matching skill examples.
   and merging. An explicit zero remains distinct from a missing charge,
   including when selecting a model or making symmetry copies in a biological
   assembly. Each copy also retains its water residue name and chain assignment.
+  When converting an assembly, distinct TER partitions receive distinct
+  mmCIF labels. PDB output inserts a TER where two label chains reuse the
+  same author residue identity. This keeps separate water sites from
+  competing as alternate locations.
   Use mmCIF output for four-column water names on two-character chains.
   Before water selection, the ion name, element and any declared charge must
-  agree. A conflict leaves the node pending with
+  agree. Direct solvation and topology calls also recognize a single digit
+  in the PDB charge field, including an explicit zero. A conflict leaves
+  the node pending with
   `unsupported_ion_for_water_model`. Check the source oxidation state
   before choosing a matching template name.
   Prep excludes waters with no occupied position (`zero_occupancy`), adds
@@ -93,7 +102,12 @@ signature, update the relevant section here and the matching skill examples.
   parent waters. Implicit, vacuum, membrane and FEP/ABFE plans default to
   `none`. An explicit request for retention on these routes leaves prep
   pending with `crystal_waters_route_unsupported`. Recovery checks the study
-  route and both fixed prep conditions together. A mistaken implicit request
+  route and both fixed prep conditions together. Omitted `--solvent-type`
+  inherits an implicit or vacuum study regime and otherwise defaults to
+  explicit. For example, the correction in an implicit study is
+  `--solvent-type implicit --keep-waters none`, which also excludes explicit
+  ions. The runtime and fixed conditions accept `metal_site` as an alias for
+  `metal-site`. A mistaken implicit request
   can be retried with explicit solvent if the node requires retention and the
   study permits it. If the plan or a fixed solvent prevents retention on such
   a node, create a new prep with compatible conditions.
@@ -301,9 +315,11 @@ signature, update the relevant section here and the matching skill examples.
   its basename and the available counts and residue positions. A zero count
   must agree with the prep and portable records. The membrane path below
   explicitly accounts for removal. The Amber, OpenMM and free-energy
-  builders check these records before construction. Reordering waters in
-  a hashed box invalidates the record even if their coordinates and labels
-  are unchanged. Solvation also checks water
+  builders check these records before construction. They reject a matching
+  solvation or membrane record marked as failed, even if its PDB can still
+  be read. Repeat the failed step and use the new artifacts together.
+  Reordering waters in a hashed box invalidates the record even if their
+  coordinates and labels are unchanged. Solvation also checks water
   aliases recognized by the topology reader (including SOL with an extra
   point) to prevent unrecorded waters from entering the box as solute.
   The OpenMM fallback uses Amber water files for TIP3P, TIP4P-Ew and
@@ -528,7 +544,9 @@ signature, update the relevant section here and the matching skill examples.
   also inherits the recorded box dimensions when they are omitted.
   Builders compare the unpadded cell lengths in the bundle, solv artifacts,
   node metadata and any explicit arguments, allowing for CRYST1 rounding
-  in the solvated PDB. Invalid or inconsistent dimensions return
+  in the solvated PDB. Repeated CRYST1 declarations must agree, and the
+  three angles must define a positive-volume cell. Invalid or inconsistent
+  dimensions return
   `explicit_solvent_box_dimensions_missing` before the builder adds its
   packing margin. Use the PDB and dimensions from the same solvation.
   The bundle, node and requested model must agree. Each water must fit the
@@ -694,7 +712,10 @@ signature, update the relevant section here and the matching skill examples.
   `wall_seconds`) for
   downstream `eq` nodes. Its `solute_heavy` default uses prep provenance to
   include structural solute components while excluding added solvent, ions,
-  and membrane lipids.
+  and membrane lipids. Without a component map, positional restraints
+  recognize water aliases such as OPC and T5P by name and composition,
+  including virtual sites. The same rule protects distance restraints
+  and distance-based progress coordinates from accidental solvent selection.
   Every minimization (this node and the ten-iteration relaxation inside both
   topology builders) goes through `mdclaw/simulation/relax.py`:
   `minimize_robustly` runs a capped steepest descent while the largest force
@@ -985,6 +1006,12 @@ signature, update the relevant section here and the matching skill examples.
 Hybrid-topology free energy perturbation for one point mutation, pure OpenMM
 (no Perses/OpenFE dependency). Research notes and the design rationale are in
 `docs/research/fep-references.md`; the agent procedure is `skills/md-fep/`.
+
+Both the hybrid and decoupled builders require a periodic cell for inputs
+from a solv node or a matching solvation bundle. Missing dimensions leave
+the topo node pending with `explicit_solvent_box_dimensions_missing` after
+the mutation or ligand checks. A vacuum calculation can start directly
+from a suitable unsolvated structure.
 
 - `build_hybrid_system(mutation, ...)` (`topo` node, `mdclaw/fep/build.py`):
   parses `[CHAIN:]<wt><resseq><mut>` against the prep PDB
@@ -1450,7 +1477,13 @@ optional DCD after connection. See [deployment](../agents/deployment.md#molstar-
   (`adopted_slurm_job_id`) — or, when the queue was listed and holds none,
   the reservation is cleared and the node is free again
   (`slurm_submit_not_found`, state `NOT_SUBMITTED`); an unanswered queue
-  leaves the reservation (`slurm_status_unavailable`). A terminal Slurm state
+  leaves the reservation (`slurm_status_unavailable`). A worker that starts
+  before the submitter receives its job ID waits through the submitter's
+  queue confirmation window and final query. The job ID must still match.
+  If a worker seals a node after a refusal, `next` and `trace_failure`
+  reconstruct the recorded branch from the current job directory. For
+  example, retained waters in an alchemical input require a new prep from
+  the source. A terminal Slurm state
   never fails a `running` node whose owner record names another live job or
   process (`_live_owner_elsewhere`): the duplicate's end is an event only.
   Missing/expired records return `slurm_status_unavailable`, never inferred

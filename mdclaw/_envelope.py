@@ -699,8 +699,8 @@ def next_step(job_dir: str, node_id: Optional[str], tools: dict,
         # The next useful command on a batch cluster is the forward stage,
         # submitted now and held by Slurm until this node's job succeeds.
         return _wait_step(job_dir, node_id, node, nodes, tools, params)
-    if status in _OPEN:
-        blocker = blocking_ancestor(node, nodes)
+    if status in {"pending", "failed"}:
+        blocker = blocking_ancestor(node, nodes) if status == "pending" else None
         if blocker and _depth < 32:
             blocker_id, blocker_status = blocker
             if blocker_status == "running" or blocker_status == "queued":
@@ -719,16 +719,20 @@ def next_step(job_dir: str, node_id: Optional[str], tools: dict,
                 step["reason"] = (f"{node_id} cannot run until parent {blocker_id} "
                                   f"({blocker_status}) is completed")
                 return step
-        from mdclaw.node.failure import pending_recovery
+        from mdclaw.node.failure import _create_node_command, refusal_recovery
 
-        refusal = pending_recovery(job_dir, node)
-        if refusal.get("retry_same_node") is False:
+        refusal = refusal_recovery(job_dir, node)
+        if status == "failed" or refusal.get("retry_same_node") is False:
             step = {"action": "branch", "node_id": node_id, "node_type": node_type,
                     "trace_command": (f"mdclaw trace_failure --job-dir {shlex.quote(job_dir)} "
-                                      f"--node-id {shlex.quote(node_id)}"),
-                    "note": "The recorded refusal requires a different parent or fixed conditions."}
-            if refusal.get("next_command"):
-                step["create_command"] = refusal["next_command"]
+                                      f"--node-id {shlex.quote(node_id)}")}
+            if refusal.get("retry_same_node") is False:
+                step["note"] = refusal.get("next_action") or "The refusal requires a new branch."
+                if refusal.get("next_command"):
+                    step["create_command"] = refusal["next_command"]
+            else:
+                step["note"] = "nodes run once; put corrected arguments on the new node"
+                step["create_command"] = _create_node_command(job_dir, node_type, node.get("parent_node_ids") or [])
             return step
         stage_tools = stage_tools_for(node_type, tools, params, alchemical=_is_alchemical(job_dir, node_id, nodes))
         if node_type == "analyze" and _is_ddg_shape(job_dir, node):
@@ -789,15 +793,6 @@ def next_step(job_dir: str, node_id: Optional[str], tools: dict,
             if chain_ranges:
                 step["chain_ranges"] = chain_ranges
         return step
-    if status == "failed":
-        parents = node.get("parent_node_ids") or []
-        return {"action": "branch", "node_id": node_id, "node_type": node_type,
-                "trace_command": (f"mdclaw trace_failure --job-dir {shlex.quote(job_dir)} "
-                                  f"--node-id {shlex.quote(node_id)}"),
-                "create_command": (f"mdclaw create_node --job-dir {shlex.quote(job_dir)} "
-                                   f"--node-type {node_type}"
-                                   + (f" --parent-node-ids {' '.join(parents)}" if parents else "")),
-                "note": "nodes run once; put corrected arguments on the new node"}
     return None
 
 

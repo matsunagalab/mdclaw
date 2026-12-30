@@ -17,6 +17,8 @@ import re
 import shutil
 from pathlib import Path
 from typing import Any
+from mdclaw.chemistry_constants import pdb_formal_charge
+from mdclaw.structure.source_io import read_source_structure, source_format
 from mdclaw.structure.pdb_utils import overlay_source_resnames  # noqa: E402
 
 SOURCE_BUNDLE_SCHEMA_VERSION = 1
@@ -40,17 +42,8 @@ def _safe_id(value: Any, fallback: str) -> str:
     return text or fallback
 
 
-def _infer_format(path: Path) -> str:
-    suffix = path.suffix.lower()
-    if suffix in {".cif", ".mmcif"}:
-        return "cif"
-    if suffix in {".pdb", ".ent"}:
-        return "pdb"
-    return suffix.lstrip(".") or "unknown"
-
-
 def _candidate_suffix(path: Path) -> str:
-    fmt = _infer_format(path)
+    fmt = source_format(path)
     if fmt == "cif":
         return ".cif"
     if fmt == "pdb":
@@ -67,16 +60,7 @@ def _node_relative(path: Path, node_dir: Path) -> str:
 
 def _gemmi_models(path: Path) -> list[tuple[int, str]]:
     try:
-        import gemmi
-    except ImportError:
-        return []
-
-    try:
-        if _infer_format(path) == "cif":
-            doc = gemmi.cif.read(str(path))
-            structure = gemmi.make_structure_from_block(doc[0])
-        else:
-            structure = gemmi.read_pdb(str(path))
+        structure, _ = read_source_structure(path)
     except Exception:
         return []
 
@@ -93,14 +77,9 @@ def _read_structure(path: Path, model_index: int = 0):
     except ImportError as exc:
         raise ValueError("gemmi library not installed; cannot split source models") from exc
 
-    from mdclaw.structure.crystal_waters import read_source_cif, read_source_pdb
+    from mdclaw.structure.crystal_waters import read_source_cif
 
-    block = None
-    if _infer_format(path) == "cif":
-        block = gemmi.cif.read(str(path))[0]
-        structure = read_source_cif(block)
-    else:
-        structure = read_source_pdb(path, split_chain_on_ter=True)
+    structure, block = read_source_structure(path, preserve_partitions=True)
     if not structure:
         raise ValueError(f"source structure has no models: {path}")
     if not 0 <= model_index < len(structure):
@@ -199,6 +178,33 @@ def _assembly_generator_metadata(assembly) -> list[dict[str, Any]]:
     return generators
 
 
+def _distinguish_cif_partitions(structure) -> None:
+    """Represent separate PDB chain parts with unique label_asym_id values.
+
+    Gemmi derives the same label from repeated author chains, including
+    chains separated by TER or duplicated by an assembly operator. Preserve
+    all original labels when assigning new ones to the additional parts.
+    """
+    reserved = {span.subchain_id() for span in structure[0].subchains()}
+    used = set()
+    changed = False
+    for span in structure[0].subchains():
+        label = span.subchain_id()
+        if label not in used:
+            used.add(label)
+            continue
+        index = 2
+        while f"{label}_{index}" in reserved:
+            index += 1
+        distinct = f"{label}_{index}"
+        reserved.add(distinct)
+        for residue in span:
+            residue.subchain = distinct
+        changed = True
+    if changed:
+        structure.setup_entities()
+
+
 def _write_structure(structure, out_file: Path, *, source_block=None) -> None:
     """Serialize a single transformed model, restoring fields Gemmi cannot encode."""
     from mdclaw.chemistry_constants import is_water_residue
@@ -206,7 +212,8 @@ def _write_structure(structure, out_file: Path, *, source_block=None) -> None:
     out_file.parent.mkdir(parents=True, exist_ok=True)
     model = structure[0]
     neutral = [site.atom.flag == "0" for site in model.all()]
-    if _infer_format(out_file) == "cif":
+    if source_format(out_file) == "cif":
+        _distinguish_cif_partitions(structure)
         document = structure.make_mmcif_document()
         block = document.sole_block()
         if any(neutral):
@@ -224,10 +231,19 @@ def _write_structure(structure, out_file: Path, *, source_block=None) -> None:
     # The extended fourth residue column doubles as the first column of
     # a two-character chain ID. Do not silently lose either field.
     extended = {}
+    boundaries = set()
     offset = 0
     for chain in model:
+        # A PDB has no label_asym_id. Start a new TER partition if a
+        # distinct label would reuse a residue identity within this chain.
+        sites = {}
         for residue in chain:
             name = residue.name
+            identity = (name, str(residue.seqid))
+            if identity in sites and sites[identity] != residue.subchain:
+                boundaries.add(offset)
+                sites.clear()
+            sites[identity] = residue.subchain
             if len(name) == 4 and is_water_residue(name, (a.element.name for a in residue)):
                 if len(chain.name) > 1:
                     raise ValueError(f"Water {name} on chain {chain.name} needs mmCIF output.")
@@ -236,8 +252,8 @@ def _write_structure(structure, out_file: Path, *, source_block=None) -> None:
     # Repeated chain identifiers require TER boundaries even after waters.
     names = [chain.name for chain in model]
     structure.write_pdb(str(out_file), ter_ignores_type=len(set(names)) < len(names))
-    if any(neutral) or extended:
-        restore_pdb_zero_charges(out_file, neutral, extended_names=extended)
+    if any(neutral) or extended or boundaries:
+        restore_pdb_fields(out_file, neutral, extended_names=extended, boundaries=boundaries)
 
 
 def generate_biological_assembly_candidates(
@@ -434,9 +450,15 @@ def declared_zero_atoms(path: Path, model, *, block=None, model_index: int = 0, 
                 current += 1
                 if current > model_index:
                     break
-            if current != model_index:
+            if current != model_index or not line.startswith(("ATOM  ", "HETATM")):
                 continue
-            if line.startswith(("ATOM  ", "HETATM")) and line[78:80].strip() in {"0+", "0-", "+0", "-0", "0"}:
+            # This pass only locates explicit zeros. Charge validation belongs
+            # to the ion reader, not to every protein atom in a loose PDB.
+            try:
+                charge = pdb_formal_charge(line[78:80])
+            except ValueError:
+                continue
+            if charge == 0:
                 record = gemmi.read_pdb_string(line)
                 neutral.update(key(cra) for cra in record[0].all())
     if not neutral:
@@ -444,10 +466,11 @@ def declared_zero_atoms(path: Path, model, *, block=None, model_index: int = 0, 
     return {cra.atom for cra in model.all() if key(cra) in neutral}
 
 
-def restore_pdb_zero_charges(
+def restore_pdb_fields(
     path: Path, neutral_atoms: list[bool], *, extended_names: dict[int, str] | None = None,
+    boundaries: set[int] | None = None,
 ) -> None:
-    """Gemmi leaves columns 79-80 blank for a zero-valued Atom.charge."""
+    """Restore explicit zeros, four-column water names and site boundaries in atom order."""
     lines = path.read_text().splitlines()
     records = (i for i, line in enumerate(lines) if line.startswith(("ATOM  ", "HETATM")))
     for index, (i, declared) in enumerate(zip(records, neutral_atoms, strict=True)):
@@ -455,6 +478,8 @@ def restore_pdb_zero_charges(
             lines[i] = lines[i][:17] + extended_names[index] + lines[i][21:]
         if declared:
             lines[i] = lines[i][:78].ljust(78) + "0+"
+        if boundaries and index in boundaries and not lines[i - 1].startswith("TER"):
+            lines[i] = "TER\n" + lines[i]
     path.write_text("\n".join(lines) + "\n")
 
 
@@ -521,7 +546,7 @@ def _append_candidate_record(
         "file": rel_candidate,
         "candidate_file": rel_candidate,
         "raw_file": rel_raw,
-        "format": _infer_format(candidate_file),
+        "format": source_format(candidate_file),
         "rank": len(structures) + 1,
         "is_primary": not structures,
         "origin": origin,

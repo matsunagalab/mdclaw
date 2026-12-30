@@ -492,7 +492,8 @@ def build_openmm_system(
         solvation_node_id = _inputs.get("solvation_node_id")
         box_dimensions = _inputs.get("box_dimensions")
 
-    if pdb_file and Path(pdb_file).is_file():
+    has_pdb = bool(pdb_file and Path(pdb_file).is_file())
+    if has_pdb:
         from mdclaw.amber.content_detection import validate_pdb_ion_identities
 
         water_record = topology_water_record(pdb_file, job_dir, node_id)
@@ -537,12 +538,12 @@ def build_openmm_system(
     if solvation_water_model and any(model != solvation_water_model for model in xml_waters):
         return water_model_mismatch(xml_waters)
 
-    if water_record.get("solvated"):
+    if has_pdb:
         from mdclaw.amber.box_dimensions import resolve_box_record
 
         water_record = resolve_box_record(
             pdb_file, water_record, job_dir=job_dir, solv_id=solvation_node_id,
-            node_box=box_dimensions, openmm=True, required=True,
+            node_box=box_dimensions, openmm=True, required=bool(water_record.get("solvated")),
         )
         if refusal := water_record.get("refusal"):
             return _emit_failure(refusal)

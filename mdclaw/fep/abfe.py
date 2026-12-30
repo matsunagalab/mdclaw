@@ -497,6 +497,7 @@ def build_decoupled_system(
                         "output_name": output_name, "platform": platform})
         record = select_ligand_record(inputs.ligand_chemistry, ligand)
         _refuse_charged(record, record.get("net_charge"))   # before the build, so the node stays pending
+        inputs.validate_box()
     except BuildStepError as exc:
         if exc.recorded:
             return {**result, **exc.extra, "success": False, "code": exc.code}

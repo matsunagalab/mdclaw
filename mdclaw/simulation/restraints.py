@@ -6,7 +6,7 @@ import re
 from pathlib import Path
 from typing import Any, Optional
 
-from mdclaw.chemistry_constants import WATER_NAMES, is_standard_bare_ion_resname
+from mdclaw.chemistry_constants import is_standard_bare_ion_resname, is_water_residue
 
 
 RESTRAINT_SELECTIONS = ("solute_heavy", "CA", "backbone", "heavy")
@@ -202,10 +202,7 @@ def resolve_centroid_groups(
                 topology_atoms[atom_index].residue
                 for atom_index in indices
             }
-            water_count = sum(
-                residue.name.strip().upper() in WATER_NAMES
-                for residue in selected_residues.values()
-            )
+            water_count = sum(_is_water(residue) for residue in selected_residues.values())
             ion_count = sum(
                 len(list(residue.atoms())) == 1
                 and is_standard_bare_ion_resname(residue.name.strip())
@@ -374,10 +371,18 @@ def _is_heavy_atom(atom) -> bool:
     return atom.element is not None and atom.element.symbol != "H"
 
 
+def _is_water(residue) -> bool:
+    # Serialized topologies may retain solvent aliases and virtual sites.
+    # A ligand with the same residue name must still be selectable.
+    return is_water_residue(residue.name, (
+        atom.element.symbol if atom.element is not None else "" for atom in residue.atoms()
+    ))
+
+
 def _is_legacy_solute_atom(atom) -> bool:
     residue = atom.residue
     resname = residue.name.strip()
-    if resname.upper() in WATER_NAMES:
+    if _is_water(residue):
         return False
     residue_atoms = list(residue.atoms())
     return not (
@@ -462,7 +467,7 @@ def select_restraint_atoms(
                     continue
                 label = _component_label(component)
                 for atom in atoms[start:end]:
-                    if atom.residue.name.strip().upper() in WATER_NAMES:
+                    if _is_water(atom.residue):
                         warnings.append(
                             "prep chain_identity_map component "
                             f"{component.get('component_id')} covers solvent at "
@@ -489,7 +494,7 @@ def select_restraint_atoms(
         indices = []
         for atom in topology.atoms():
             resname = atom.residue.name.strip().upper()
-            if resname in WATER_NAMES or resname in _COMMON_LIPID_RESNAMES:
+            if resname in _COMMON_LIPID_RESNAMES:
                 continue
             if not _is_legacy_solute_atom(atom) or not _is_heavy_atom(atom):
                 continue

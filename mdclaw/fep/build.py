@@ -190,6 +190,15 @@ class _Inputs:
     disulfide_bonds: Optional[list]
     neutralization_expected: bool = False
     warnings: list[str] = field(default_factory=list)
+    solvated: bool = False
+
+    def validate_box(self) -> None:
+        """Run after mutation or ligand selection, still before claiming the node."""
+        if self.solvated and not self.box_dimensions:
+            from mdclaw.amber.box_dimensions import box_refusal
+
+            refusal = box_refusal()
+            raise BuildStepError(refusal["code"], refusal["message"], extra=refusal)
 
 
 def _resolve_inputs(
@@ -281,6 +290,7 @@ def _resolve_inputs(
         pdb_file=wt_pdb, forcefield=forcefield, water_model=water_model, box_dimensions=box_dimensions,
         is_membrane=is_membrane, ligand_chemistry=ligand_chemistry, disulfide_bonds=disulfide_bonds,
         neutralization_expected=neutralization_expected, warnings=warnings,
+        solvated=bool(record.get("solvated")),
     )
 
 
@@ -695,6 +705,7 @@ def build_hybrid_system(
             softcore_alpha=softcore_alpha, endstate_builder=endstate_builder, forcefield_xml=forcefield_xml,
             charge_correction=charge_correction, output_name=output_name, platform=platform)
         spec = parse_single_mutation(mutation, inputs.pdb_file)
+        inputs.validate_box()
     except BuildStepError as exc:
         return _fail(exc)
     except MutantBuildError as exc:

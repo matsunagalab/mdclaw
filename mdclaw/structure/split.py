@@ -50,7 +50,7 @@ from mdclaw.selection_utils import (  # noqa: E402
     selected_associated_ligand_candidates,
 )
 from mdclaw.structure.residue_range import residue_numbering_summary  # noqa: E402
-from mdclaw.structure.crystal_waters import read_source_pdb  # noqa: E402
+from mdclaw.structure.source_io import read_source_structure, source_format  # noqa: E402
 
 # Default working directory for prepare_complex when output_dir is not specified
 WORKING_DIR = Path(".")
@@ -292,7 +292,7 @@ def _inspect_molecules_impl(structure_file: str) -> dict:
     - Get chain IDs for selective extraction with split_molecules
     
     Args:
-        structure_file: Path to the mmCIF (.cif) or PDB (.pdb/.ent) file to inspect.
+        structure_file: Path to the mmCIF (.cif/.mmcif) or PDB (.pdb/.ent) file to inspect.
     
     Returns:
         Dict with:
@@ -403,23 +403,17 @@ def _inspect_molecules_impl(structure_file: str) -> dict:
         return result
     
     suffix = structure_path.suffix.lower()
-    if suffix not in ['.cif', '.pdb', '.ent']:
+    file_format = source_format(structure_path)
+    if file_format not in ("cif", "pdb"):
         result["errors"].append(f"Unsupported file format: {suffix}")
-        result["errors"].append("Hint: Supported formats are .cif, .pdb, and .ent")
+        result["errors"].append("Hint: Supported formats are .cif, .mmcif, .pdb, and .ent")
         logger.error(f"Unsupported file format: {suffix}")
         return result
-    
-    result["file_format"] = "cif" if suffix == ".cif" else "pdb"
-    
+
+    result["file_format"] = file_format
     try:
-        # Read structure with gemmi
         logger.info(f"Reading structure with gemmi ({suffix})...")
-        if suffix == '.cif':
-            doc = gemmi.cif.read(str(structure_path))
-            block = doc[0]
-            structure = gemmi.make_structure_from_block(block)
-        else:  # .pdb or .ent
-            structure = read_source_pdb(structure_path)
+        structure, _ = read_source_structure(structure_path)
         structure.setup_entities()
         
         result["num_models"] = len(structure)
@@ -1335,7 +1329,7 @@ def split_molecules(
     ``chain_id_map`` in the summary.
 
     Args:
-        structure_file: Path to the mmCIF (.cif) or PDB (.pdb) file to split.
+        structure_file: Path to the mmCIF (.cif/.mmcif) or PDB (.pdb) file to split.
         output_dir: Output directory (auto-generated if None).
         select_chains: List of chain IDs to extract. Matches ``chain_id``
                        (label_asym_id) first and falls back to
@@ -1826,10 +1820,9 @@ def split_molecules(
     try:
         # Read structure with gemmi
         logger.info(f"Reading structure with gemmi ({suffix})...")
-        block = gemmi.cif.read(str(structure_path))[0] if suffix == '.cif' else None
-        from mdclaw.source_bundle import declared_zero_atoms, restore_pdb_zero_charges
+        from mdclaw.source_bundle import declared_zero_atoms, restore_pdb_fields
 
-        structure = gemmi.make_structure_from_block(block) if block is not None else read_source_pdb(structure_path)
+        structure, block = read_source_structure(structure_path)
         structure.setup_entities()
         
         structure.assign_label_seq_id()
@@ -2583,7 +2576,7 @@ def split_molecules(
 
                 new_structure.write_pdb(str(out_file))
                 if any(neutral_ions[component_key]):
-                    restore_pdb_zero_charges(out_file, neutral_ions[component_key])
+                    restore_pdb_fields(out_file, neutral_ions[component_key])
                 logger.info(f"Wrote {chain_type}: {out_file}")
                 file_info = {
                     "chain_id": chain_id,

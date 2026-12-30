@@ -303,6 +303,10 @@ def comparable_condition_values(key: str, expected: object, actual: object) -> t
     ``'ff99SBildn'``. Anything else is returned unchanged for the strict
     comparison.
     """
+    if key == "keep_waters":
+        from mdclaw.structure.crystal_waters import normalize_keep_waters
+
+        return normalize_keep_waters(expected), normalize_keep_waters(actual)
     if isinstance(actual, (list, tuple)) and len(actual) > 1 and isinstance(expected, str):
         parts = [p for p in re.split(_LIST_SPLIT.get(key, r"\s*,\s*|\s+"), expected.strip()) if p]
         if len(parts) > 1:

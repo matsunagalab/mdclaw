@@ -165,3 +165,50 @@ def test_water_defaults_do_not_require_a_materialized_node(tmp_path, solvent, ex
     plan = resolve_keep_waters(None, solvent_type=solvent, job_dir=str(tmp_path), node_id="prep_001")
     assert plan["mode"] == expected
     assert not (tmp_path / "nodes").exists()
+
+
+def _zinc_study(tmp_path, regime, **fixed):
+    from tests.test_phosphorylation import _write_ser_pdb
+
+    src = tmp_path / "source.pdb"
+    _write_ser_pdb(src)
+    src.write_text(src.read_text().replace("END\n", "TER\n") + _atom(8, 101, 12, res="ZN")
+                   + _atom(9, 201, 14.4) + "END\n")
+    boot = bootstrap_md_workflow(str(tmp_path / "study"), "Check solvent intent", solvent_regime=regime)
+    job = boot["job_dir"]
+    complete_node(job, boot["source_node_id"], artifacts={"structure_file": str(src)})
+    node = create_node(job, "prep", conditions=fixed)["node_id"]
+    return dict(job_dir=job, node_id=node, process_proteins=False)
+
+
+@pytest.mark.parametrize("regime", ["implicit", "vacuum"])
+@pytest.mark.parametrize("fixed", [{}, {"solvent_type": "explicit"}, {"keep_waters": "metal_site"}])
+def test_dry_study_recovery_matches_plan_and_node(tmp_path, regime, fixed):
+    opts = _zinc_study(tmp_path, regime, **fixed)
+    result = prepare_complex(**opts, keep_waters="all")
+    assert result["code"] == "crystal_waters_route_unsupported"
+    _check_recovery(opts["job_dir"], opts["node_id"], result, branch=bool(fixed))
+    assert f"--solvent-type {regime} --keep-waters none" in result["next_action"]
+    if not fixed:
+        retry = prepare_complex(**opts, solvent_type=regime, keep_waters="none")
+        assert retry["success"], retry.get("errors")
+        if regime == "implicit":
+            assert not retry["retained_ion_files"]
+
+
+def test_implicit_study_default_excludes_explicit_ions(tmp_path):
+    result = prepare_complex(**_zinc_study(tmp_path, "implicit"))
+    assert result["success"], result.get("errors")
+    assert result["solvent_type"] == "implicit" and result["keep_waters"] == "none"
+    assert not result["retained_ion_files"]
+
+
+@pytest.mark.parametrize("fixed", ["metal_site", ["METAL_SITE"]])
+def test_keep_waters_spelling_agrees_across_retry_and_execution(tmp_path, fixed):
+    opts = _zinc_study(tmp_path, "explicit", keep_waters=fixed)
+    refusal = prepare_complex(**opts, solvent_type="implicit", keep_waters="metal_site")
+    _check_recovery(opts["job_dir"], opts["node_id"], refusal, branch=False)
+    assert "--solvent-type explicit --keep-waters metal-site" in refusal["next_action"]
+    result = prepare_complex(**opts, keep_waters="metal_site")
+    assert result["success"] and result["keep_waters"] == "metal-site"
+    assert result["crystal_waters"]["kept_count"] == 1

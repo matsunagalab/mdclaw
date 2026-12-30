@@ -11,6 +11,7 @@ these tools only handle the SLURM layer.
 from __future__ import annotations
 
 import json
+import math
 import os
 import time
 from datetime import datetime, timezone
@@ -245,6 +246,7 @@ def _reserve_slurm_submission_on_node(
                 "slurm_submission_kind": kind,
                 "slurm_submission_intent_at": datetime.now(timezone.utc).isoformat(),
                 "slurm_submission_prior_status": prior_status,
+                "slurm_submission_wait_seconds": _submission_wait_seconds(kind),
             })
             if array_task_id is not None:
                 metadata["slurm_array_task_id"] = array_task_id
@@ -525,6 +527,23 @@ def _squeue_markers() -> Optional[list[tuple[str, str]]]:
     return rows
 
 
+def _confirmation_seconds() -> float:
+    try:
+        seconds = float(os.environ.get("MDCLAW_SLURM_CONFIRM_SECONDS") or 30.0)
+    except ValueError:
+        return 30.0
+    return max(0.0, seconds) if math.isfinite(seconds) else 30.0
+
+
+def _submission_wait_seconds(kind: str) -> float:
+    """Budget from the submitter's settings, even for clean-environment workers."""
+    timeout = get_timeout("slurm")
+    # Only single-job submission searches for a marker after losing the
+    # sbatch reply. Its last squeue can start at the confirmation deadline.
+    confirmation = _confirmation_seconds() + timeout if kind == "single" else 0.0
+    return timeout + confirmation + 5.0  # allow the final locked stamp
+
+
 def find_marked_job(marker: str, *, wait_seconds: Optional[float] = None,
                     poll_seconds: float = 5.0) -> tuple[Optional[str], bool]:
     """``(job_id, answered)``: the queued job whose ``--comment`` is
@@ -536,10 +555,7 @@ def find_marked_job(marker: str, *, wait_seconds: Optional[float] = None,
     the controller is still catching up.
     """
     if wait_seconds is None:
-        try:
-            wait_seconds = float(os.environ.get("MDCLAW_SLURM_CONFIRM_SECONDS") or 30.0)
-        except ValueError:
-            wait_seconds = 30.0
+        wait_seconds = _confirmation_seconds()
     deadline = time.monotonic() + max(0.0, wait_seconds)
     answered = False
     while True:
@@ -584,7 +600,10 @@ def wait_for_worker_stamp(job_dir: str, node_id: str, metadata: dict, worker: st
     The worker can adopt its own job on a positive marker match.
     """
     intent = metadata["slurm_submission_intent_id"]
-    deadline = time.monotonic() + get_timeout("slurm") + 5.0
+    budget = metadata.get("slurm_submission_wait_seconds")
+    if budget is None:  # a reservation made by an older submitter
+        budget = _submission_wait_seconds(metadata.get("slurm_submission_kind", "single"))
+    deadline = time.monotonic() + budget
     while metadata.get("slurm_submission_intent_id") == intent:
         if metadata.get("slurm_submission_uncertain_at"):
             settle_uncertain_submission(job_dir, node_id, wait_seconds=0, worker_job_id=worker)

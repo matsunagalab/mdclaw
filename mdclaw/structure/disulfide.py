@@ -25,6 +25,7 @@ from pathlib import Path  # noqa: E402
 from typing import List, Optional, Dict  # noqa: E402
 
 from mdclaw.structure.pdb_utils import resolve_residue_site  # noqa: E402
+from mdclaw.structure.source_io import read_source_structure  # noqa: E402
 
 # One S-S bond window for every reader of a disulfide geometry. A declared or
 # detected pair *outside* it is not the same finding on both sides: longer than
@@ -93,16 +94,9 @@ def measure_disulfide_pairs(structure_path, pairs) -> List[dict]:
     ``chain1``/``resnum1`` shape; an endpoint that cannot be found yields
     ``sg_sg_angstrom: None`` rather than being dropped.
     """
-    try:
-        import gemmi
-    except ImportError:
-        return []
     path = Path(structure_path)
     try:
-        if path.suffix.lower() == ".cif":
-            st = gemmi.make_structure_from_block(gemmi.cif.read(str(path))[0])
-        else:
-            st = gemmi.read_pdb(str(path))
+        st, _ = read_source_structure(path)
     except Exception as exc:  # noqa: BLE001 - measurement is advisory
         logger.warning(f"Could not read {path.name} to measure disulfides: {exc}")
         return []
@@ -484,21 +478,10 @@ def _detect_disulfide_candidates(structure_path: Path) -> list[dict]:
 
     This is a read-only analysis that doesn't modify the structure.
     """
-    try:
-        import gemmi
-    except ImportError:
-        return []
-
     candidates = []
 
     try:
-        suffix = structure_path.suffix.lower()
-        if suffix == ".cif":
-            doc = gemmi.cif.read(str(structure_path))
-            block = doc[0]
-            st = gemmi.make_structure_from_block(block)
-        else:
-            st = gemmi.read_pdb(str(structure_path))
+        st, _ = read_source_structure(Path(structure_path))
 
         model = st[0]
 
@@ -609,13 +592,7 @@ def _parse_ssbond_records(structure_path: Path) -> list[dict]:
 
     out: list[dict] = []
     try:
-        suffix = structure_path.suffix.lower()
-        if suffix == ".cif":
-            doc = gemmi.cif.read(str(structure_path))
-            block = doc[0]
-            st = gemmi.make_structure_from_block(block)
-        else:
-            st = gemmi.read_pdb(str(structure_path))
+        st, _ = read_source_structure(Path(structure_path))
 
         if len(st) == 0:
             return []

@@ -32,6 +32,7 @@ from pathlib import Path
 
 sys.path.append(os.path.dirname(os.path.dirname(__file__)))
 from mdclaw._common import setup_logger  # noqa: E402
+from mdclaw.structure.source_io import read_source_structure  # noqa: E402
 
 logger = setup_logger(__name__)
 
@@ -85,22 +86,9 @@ def detect_metal_sites(structure_path: Path,
     the filter every copy's cysteines would be assigned.
     """
     selected = set(select_chains) if select_chains is not None else None
-    try:
-        import gemmi
-    except ImportError:
-        logger.warning(
-            "gemmi is unavailable, so metal sites cannot be detected; metal-bound "
-            "cysteines will keep whatever state pdb2pqr assigns them")
-        return []
-
     sites: list[dict] = []
     try:
-        suffix = Path(structure_path).suffix.lower()
-        if suffix == ".cif":
-            doc = gemmi.cif.read(str(structure_path))
-            structure = gemmi.make_structure_from_block(doc[0])
-        else:
-            structure = gemmi.read_pdb(str(structure_path))
+        structure, _ = read_source_structure(Path(structure_path))
         model = structure[0]
 
         donors = []

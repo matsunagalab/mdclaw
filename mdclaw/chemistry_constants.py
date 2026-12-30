@@ -129,6 +129,22 @@ def is_water_residue(name: str, elements) -> bool:
     return "O" in symbols and symbols <= {"O", "H", "D", "M", "EP", "LP", "MW", "X", ""}
 
 
+def pdb_formal_charge(field: str) -> int | None:
+    """Read PDB columns 79–80, distinguishing a blank from an explicit zero.
+
+    Accept the standard trailing sign and Gemmi's leading-sign or single
+    unsigned digit forms. A nonempty invalid declaration cannot be inferred.
+    """
+    field = field.strip()
+    if not field:
+        return None
+    if re.fullmatch(r"[0-9][+-]", field):
+        return int(field[::-1])
+    if re.fullmatch(r"[+-]?[0-9]", field):
+        return int(field)
+    raise ValueError(f"Invalid PDB formal charge {field!r}")
+
+
 # Bare monatomic ion residue names with templates in the default OpenMM water
 # XMLs shipped through openmmforcefields. These are exact ForceField template
 # names: mixed-case entries such as ``Ag`` or ``Be`` intentionally preserve the

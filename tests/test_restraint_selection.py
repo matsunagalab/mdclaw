@@ -22,6 +22,7 @@ from mdclaw.simulation.restraints import (
     distance_restraint_signature,
     load_distance_restraints,
     normalize_distance_restraints,
+    resolve_centroid_groups,
     select_restraint_atoms,
 )
 
@@ -316,3 +317,50 @@ def test_load_distance_restraint_rejects_water_and_bare_ions():
     assert exc.value.code == "distance_restraints_invalid"
     assert "1 water residue(s) and 1 bare-ion residue(s)" in str(exc.value)
     assert "use resid rather than resSeq" in str(exc.value)
+
+
+@pytest.mark.parametrize("name", ["OPC", "T5P", "WAT"])
+@pytest.mark.parametrize("selection", ["solute_heavy", "heavy", "backbone"])
+def test_restraints_classify_water_by_name_and_composition(name, selection):
+    topology = Topology()
+    protein = _add_component(topology, "ALA", [("CA", element.carbon)])
+    # The same alias can denote an organic ligand, even with an oxygen named O.
+    ligand = _add_component(topology, "OPC", [("O", element.oxygen), ("C1", element.carbon)])
+    _add_component(topology, name, [("O", element.oxygen), ("H1", element.hydrogen),
+                                    ("H2", element.hydrogen), ("M", None)])
+    expected = protein + (ligand[:1] if selection == "backbone" else ligand)
+    assert select_restraint_atoms(topology, selection)["atom_indices"] == expected
+
+
+def test_component_range_cannot_include_alias_water(tmp_path):
+    topology = Topology()
+    _add_component(topology, "ALA", [("CA", element.carbon)])
+    _add_component(topology, "OPC", [("O", element.oxygen), ("M", None)])
+    mapping = tmp_path / "components.json"
+    mapping.write_text(json.dumps({"components": [
+        {"source_chain_type": "protein", "atom_index_start": 0, "atom_index_end_exclusive": 3}
+    ]}))
+    result = select_restraint_atoms(topology, "solute_heavy", chain_identity_map_file=str(mapping))
+    assert result["atom_indices"] == [0]
+    assert "covers solvent" in result["warnings"][0]
+
+
+def test_centroid_cannot_use_alias_water():
+    topology, _, restraints = _distance_restraint_fixture()
+    oxygen, = _add_component(topology, "OPC", [("O", element.oxygen)])
+    restraints[0]["selection_group1"] = f"index 0 {oxygen}"
+    with pytest.raises(DistanceRestraintError, match="1 water residue"):
+        resolve_centroid_groups(topology, restraints)
+
+
+def test_distance_analysis_recognizes_the_same_water_as_the_restraint():
+    import mdtraj as md
+    from mdclaw.analyze.cv import CVError, _reject_solvent
+
+    topology = Topology()
+    ligand = _add_component(topology, "OPC", [("C", element.carbon), ("O", element.oxygen)])
+    water = _add_component(topology, "OPC", [("O", element.oxygen), ("M", None)])
+    analysis = md.Topology.from_openmm(topology)
+    _reject_solvent(analysis, ligand, "ligand")
+    with pytest.raises(CVError, match="1 water"):
+        _reject_solvent(analysis, water, "water")
