@@ -157,7 +157,9 @@ use the HPacker-based `create_mutated_structure` branch in
    `--keep-waters metal-site` (default) keeps waters within 3.2 Å of retained
    multivalent metals. Use `all` for other structural waters or `none` for
    implicit, vacuum, membrane and FEP/ABFE. Keep the study's solvent type
-   when retrying. Export the PDB, water record and box dimensions together
+   when retrying. To reuse a wet prep for a membrane, run a new solv
+   with `embed_in_membrane --drop-crystal-waters`.
+   Export the PDB, water record and box dimensions together
    from a successful solvation. Follow `next.action=branch`
    when a refusal requires a new parent or conditions. Verify any ion charge
    conflict against the source.

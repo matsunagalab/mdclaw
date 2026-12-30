@@ -56,7 +56,11 @@ def _compact(mapping: dict) -> dict:
             if value is not None and value != [] and value != {}}
 
 
-def _same(requested: Any, effective: Any) -> bool:
+def _same(requested: Any, effective: Any, *, name: str) -> bool:
+    if name == "keep_waters":
+        from mdclaw.structure.crystal_waters import normalize_keep_waters
+
+        return normalize_keep_waters(requested) == normalize_keep_waters(effective)
     if isinstance(requested, bool) or isinstance(effective, bool):
         return bool(requested) == bool(effective)
     if isinstance(requested, (int, float)) and isinstance(effective, (int, float)):
@@ -103,7 +107,7 @@ def option_lines(result: dict, explicit: dict, *, node_type: Optional[str],
             lines.append({"name": name, "requested": requested, "status": "not_reported"})
             continue
         line = {"name": name, "requested": requested, "effective": effective,
-                "status": "applied" if _same(requested, effective) else "changed"}
+                "status": "applied" if _same(requested, effective, name=name) else "changed"}
         source = parameters.get(f"{name}_source")
         if source:
             line["source"] = source

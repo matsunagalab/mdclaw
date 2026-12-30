@@ -388,7 +388,7 @@ def build_amber_system(
             return fail_node_from_result(job_dir, node_id, blocked,
                                          default_error="build_amber_system unknown ion_lj_model")
         return blocked
-    from mdclaw.structure.crystal_waters import dry_topology_refusal
+    from mdclaw.structure.crystal_waters import dry_topology_refusal, membrane_topology_refusal
 
     neutralization_expected = False
     inputs, record, _ff_water = resolve_topology_water_input(
@@ -548,7 +548,9 @@ def build_amber_system(
                     logger.warning(f"Found {gly_link_json} but could not read: {e}")
                 break
 
-    if refusal := record.get("refusal"):
+    if refusal := membrane_topology_refusal(
+        record, job_dir=job_dir, node_id=node_id, is_membrane=is_membrane,
+    ):
         from mdclaw._node import fail_node_from_result
 
         return fail_node_from_result(job_dir, node_id, refusal)

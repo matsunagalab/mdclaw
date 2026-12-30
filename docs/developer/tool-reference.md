@@ -66,6 +66,11 @@ signature, update the relevant section here and the matching skill examples.
   a null `resnum` and a zero-based `source_water_index`. When sites share
   an author identifier, prep preserves PDB TER boundaries and mmCIF
   `label_asym_id` and also records the index to distinguish the sites.
+  Inspection and splitting resolve these partitions before grouping by
+  author chain. Separate metal sites with the same author ID receive
+  distinct ion files and an `@<chain_id>` suffix on the inspection ID.
+  For alternate positions of a single metal, splitting and water clash
+  checks use the same ordering by occupancy, B factor and altloc label.
   A recognized four-column PDB water name such as TIP3 keeps its fourth
   character in the residue name and the following column as the chain ID.
   Prep preserves the formal charge of each retained ion through splitting
@@ -79,7 +84,10 @@ signature, update the relevant section here and the matching skill examples.
   Use mmCIF output for four-column water names on two-character chains.
   Before water selection, the ion name, element and any declared charge must
   agree. Direct solvation and topology calls also recognize a single digit
-  in the PDB charge field, including an explicit zero. A conflict leaves
+  in the PDB charge field, including an explicit zero. A malformed field
+  on a selected ion survives model and assembly conversion as an invalid
+  declaration. Duplicate ion records without distinct altloc labels and
+  charged aliases with an unresolved element also fail validation. A conflict leaves
   the node pending with
   `unsupported_ion_for_water_model`. Check the source oxidation state
   before choosing a matching template name.
@@ -106,14 +114,15 @@ signature, update the relevant section here and the matching skill examples.
   inherits an implicit or vacuum study regime and otherwise defaults to
   explicit. For example, the correction in an implicit study is
   `--solvent-type implicit --keep-waters none`, which also excludes explicit
-  ions. The runtime and fixed conditions accept `metal_site` as an alias for
-  `metal-site`. A mistaken implicit request
+  ions. The runtime, fixed conditions and receipt all treat `metal_site`
+  as equivalent to `metal-site`. A mistaken implicit request
   can be retried with explicit solvent if the node requires retention and the
   study permits it. If the plan or a fixed solvent prevents retention on such
   a node, create a new prep with compatible conditions.
   After a study moves, its local plan under the study root takes precedence
   over a cached absolute path. An unreadable linked plan blocks prep with
-  `study_plan_invalid`. Both free-energy builders
+  `study_plan_invalid` even when the job already records a solvent regime.
+  Restore the plan and retry the pending node. Both free-energy builders
   refuse retained waters before starting. Branch a fresh prep with
   `--keep-waters none` from the original source, repeat any preparation
   steps that derived the intended system, and solvate that branch.
@@ -322,6 +331,10 @@ signature, update the relevant section here and the matching skill examples.
   coordinates and labels are unchanged. Solvation also checks water
   aliases recognized by the topology reader (including SOL with an extra
   point) to prevent unrecorded waters from entering the box as solute.
+  Both writers identify water by residue name and composition and normalize
+  retained waters to WAT. A non-water residue establishes the translation
+  used to verify the retained sites. The OpenMM fallback publishes the PDB
+  only after verifying the solute and writing the box and water records.
   The OpenMM fallback uses Amber water files for TIP3P, TIP4P-Ew and
   SPC/E. It matches each standard monatomic ion by template name before
   adding extra particles and again before solvation to preserve charge
@@ -352,6 +365,10 @@ signature, update the relevant section here and the matching skill examples.
   to false, create a sibling solv node that permits removal instead.
   The receipt and node report `crystal_waters.dropped`.
   Keep `membrane_metadata.json` beside the exported PDB for direct builds.
+  Both topology builders check the parent and the matching exported
+  record for membrane origin. Amber also checks `--is-membrane`.
+  A membrane box with retained waters requires a new solv branch from
+  prep using `embed_in_membrane --drop-crystal-waters`.
   The patch cache
   is probed before orientation: a patch-tile miss with
   `membrane_cache_mode="read-only"` is refused `membrane_patch_cache_miss`, and
@@ -1480,8 +1497,8 @@ optional DCD after connection. See [deployment](../agents/deployment.md#molstar-
   leaves the reservation (`slurm_status_unavailable`). A worker that starts
   before the submitter receives its job ID waits through the submitter's
   queue confirmation window and final query. The job ID must still match.
-  If a worker seals a node after a refusal, `next` and `trace_failure`
-  reconstruct the recorded branch from the current job directory. For
+  If a worker seals a node after a refusal, `next`, `trace_failure` and
+  subsequent CLI attempts reconstruct the recorded branch from the current job directory. For
   example, retained waters in an alchemical input require a new prep from
   the source. A terminal Slurm state
   never fails a `running` node whose owner record names another live job or
@@ -1604,7 +1621,10 @@ optional DCD after connection. See [deployment](../agents/deployment.md#molstar-
   recording their evidence. `--clear-slurm-metadata` frees a non-terminal node
   from a dead submission (drops `slurm_*` metadata, status -> `pending`, writes
   a `slurm_metadata_cleared` event; `slurm_job_still_active` while squeue lists
-  the job). `--abandon [--reason]` seals a never-run `pending` node without a
+  the job). The node retains all cleared and rolled-back execution IDs in
+  `cleared_slurm_job_ids`. A late worker remains blocked across further
+  releases unless a new submission explicitly registers its ID.
+  `--abandon [--reason]` seals a never-run `pending` node without a
   SLURM job or live children as `failed` / `node_abandoned`
   (`node_abandon_refused` otherwise).
 - `manage_node_need(...)`: manage a node's open needs behind an `--action`

@@ -1,6 +1,7 @@
 """Node status normalization and analyze-conditions validation."""
 
 import logging
+import shlex
 from typing import Any, Optional
 
 
@@ -169,6 +170,8 @@ def _node_is_terminal(data: dict) -> bool:
 def _terminal_node_sealed_response(node_id: str, status: Optional[str] = None,
                                    node: Optional[dict] = None,
                                    job_dir: Optional[str] = None) -> dict:
+    from mdclaw.node.failure import _create_node_command, refusal_recovery
+
     status = _normalize_node_status(status) if status is not None else None
     label = f"{status.capitalize()} node" if status else "Terminal node"
     message = (
@@ -177,17 +180,22 @@ def _terminal_node_sealed_response(node_id: str, status: Optional[str] = None,
     )
     node_type = (node or {}).get("node_type") or (node or {}).get("type")
     parents = list((node or {}).get("parent_node_ids") or [])
-    jd = job_dir or "<job_dir>"
-    branch = f"mdclaw create_node --job-dir {jd} --node-type {node_type or '<type>'}"
-    if parents:
-        branch += f" --parent-node-ids {' '.join(parents)}"
-    hints = [
-        "Changed scientific state goes on a new node (a branch with the same "
-        "parents); operational observations go to events.",
-        f"Branch: {branch}",
-    ]
-    if status == "failed":
-        hints.append(f"Why it failed: mdclaw trace_failure --job-dir {jd} --node-id {node_id}")
+    jd = str(job_dir or "<job_dir>")
+    # A sealed worker may have refused its inputs. The remedy can start
+    # upstream, or have no runnable branch if the original source is missing.
+    recovery = refusal_recovery(jd, node) if status == "failed" and node and job_dir else {}
+    trace = (shlex.join(["mdclaw", "trace_failure", "--job-dir", jd, "--node-id", node_id])
+             if status == "failed" else None)
+    if recovery.get("retry_same_node") is False:
+        action = recovery.get("next_action") or "The refusal requires a new branch."
+        hints = [action]
+    else:
+        branch = _create_node_command(jd, node_type or "<type>", parents)
+        hints = ["Changed scientific state goes on a new node. Operational observations go to events.",
+                 f"Branch: {branch}"]
+        action = f"{trace}, then branch: {branch}" if trace else f"Branch a new node: {branch}"
+    if trace:
+        hints.append(f"Why it failed: {trace}")
     return {
         "success": False,
         "code": "node_terminal",
@@ -198,9 +206,6 @@ def _terminal_node_sealed_response(node_id: str, status: Optional[str] = None,
         "errors": [message],
         "warnings": [],
         "hints": hints,
-        "next_action": (
-            f"mdclaw trace_failure --job-dir {jd} --node-id {node_id}, then branch: {branch}"
-            if status == "failed" else f"Branch a new node: {branch}"
-        ),
+        "next_action": action,
         "recoverable": True,
     }

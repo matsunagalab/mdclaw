@@ -14,6 +14,62 @@ add the correction and say what it overturns.
 ---
 
 
+## 2026-12-30 — Resolve the eight findings from the ninth crystal-water review
+
+The same 75 cases ran against `3d9c1713` and the revised tree. The earlier
+version failed 67 cases spanning all eight findings and passed eight controls.
+The revised tree passed all 75. The original ten local reproductions also ran.
+
+- Inspection and prep construct residues within label and TER partitions
+  before grouping by author chain. With two Mg sites sharing a number the
+  CLI now retains both ions and both coordinating waters. Splitting and
+  water clash checks select the same metal position by occupancy, B factor
+  and altloc label.
+- Preserve invalid ion charge declarations through candidate conversion.
+  Reject ambiguous duplicate positions and unresolved charged aliases
+  before the reader can choose a different oxidation state.
+- Both solvation writers use the same composition check for water aliases.
+  Verify positions against a non-water reference and publish the OpenMM
+  fallback PDB after the box and identity checks succeed.
+- Both builders reject retained waters on membrane inputs. The 8FNS
+  membrane input check refused a wet prep and the retry dropped eight
+  waters from a working copy. This check stopped before orientation.
+- Terminal retries preserve the stage result and use the original recovery
+  branch. Slurm clear and rollback retain earlier revoked execution IDs,
+  including a surviving legacy marker. Scheduler tests used local doubles.
+- Validate linked study plans before selecting any solvent route. Compare
+  receipt values using the same water mode as the CLI and fixed conditions.
+
+8FNS PDB and mmCIF prep agreed on IDs and oxygen coordinates for eight
+waters in the default mode and all 167 with `--keep-waters all`. Local
+OpenCL runs used OPC, 10,000 NVT steps and 10,000 NPT steps at 4 fs per step.
+The first run preserved all four shells through topo and min with both
+ion models. After 12-6 eq, water 322 moved from 2.425 to 5.700 Å from Nd 202
+and the second Asp61 oxygen entered the shell. The result and node correctly
+reported 8+1 and warned about the change. The 12-6-4 run retained all four
+shells through eq. The source, merged PDB, water record, solvated PDB, box
+dimensions and both system XML files matched the previous run byte for byte.
+Coordinates first differed after the short topology minimization.
+
+Both versions preserved the four sites when repeating 12-6 eq from the
+same saved min state with seed 1. A second complete run with the revised
+tree also preserved all sites. Its 12-6-4 process exited with SIGSEGV
+during OpenCL context creation after the last NPT step. The NPT state and
+PDB still retained the sites. A new eq node from the same min completed
+successfully. The cause of the first water exchange remains unresolved.
+These results qualify the earlier 8FNS observation in this memo. Retention
+at prep and through the initial minimization does not guarantee an
+unchanged shell after equilibration.
+
+The non-slow suite across 201 modules passed 3,785 tests with 18 skips and
+153 deselections. The macOS Slurm path assertion failed and the Molstar
+MCP module could not be collected because `mcp` was absent. Both reproduced
+on local main. Five additional slow OPC and alchemical cases passed.
+Ruff, CLI discovery and regeneration of the 541 guardrail codes passed.
+
+---
+
+
 ## 2026-12-30 — Resolve the twelve findings from the eighth crystal-water review
 
 The same 76 cases ran against `bcc7e2c2` and the revised implementation.

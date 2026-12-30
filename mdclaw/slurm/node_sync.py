@@ -30,7 +30,9 @@ from mdclaw._node import (
     read_node,
     record_node_failure,
 )
-from mdclaw.node.lifecycle import _apply_status, _node_reservation, slurm_submission_matches
+from mdclaw.node.lifecycle import (
+    _apply_status, _node_reservation, cleared_slurm_job_ids, slurm_submission_matches,
+)
 from mdclaw.node.owner import owner_liveness
 from mdclaw.node.validation import _node_is_terminal, _terminal_node_sealed_response
 
@@ -119,7 +121,7 @@ def _validate_node_ready_for_slurm_submit(job_dir: str, node_id: str) -> Optiona
         )
     existing = (node.get("metadata") or {}).get("slurm_job_id")
     if _node_is_terminal(node):
-        return _terminal_node_sealed_response(node_id, node.get("status"))
+        return _terminal_node_sealed_response(node_id, node.get("status"), node=node, job_dir=job_dir)
     if existing:
         error = create_validation_error(
             "node_id",
@@ -210,7 +212,7 @@ def _reserve_slurm_submission_on_node(
             data = json.loads(node_json.read_text())
             if _node_is_terminal(data):
                 return _terminal_node_sealed_response(
-                    node_id, data.get("status")
+                    node_id, data.get("status"), node=data, job_dir=job_dir
                 ), None
             prior_status = str(data.get("status") or "pending")
             metadata = data.setdefault("metadata", {})
@@ -378,7 +380,6 @@ def _stamp_slurm_on_node(
                 or "pending"
             )
             metadata.update(meta)
-            metadata.pop("last_cleared_slurm_job_id", None)
             for key in _SLURM_SUBMISSION_INTENT_KEYS:
                 metadata.pop(key, None)
             # Publish status and ID together. Once a worker sees its job ID
@@ -410,10 +411,20 @@ def _try_scancel_submitted_job(job_id: str, timeout: int) -> Optional[str]:
         return f"could not scancel submitted SLURM job {job_id}: {exc}"
 
 
+def _retire_slurm_job(metadata: dict, job_id: str) -> None:
+    """Retire a worker under node.lock even if the scheduler is unreachable.
+
+    A new stamp authorizes only its exact execution ID. It must not erase
+    earlier revocations when that stamp in turn is cleared or rolled back.
+    """
+    metadata["cleared_slurm_job_ids"] = sorted(cleared_slurm_job_ids(metadata) | {str(job_id)})
+    metadata.pop("last_cleared_slurm_job_id", None)
+
+
 def _undo_stamp(data: dict, prior_status: str) -> None:
     """Disconnect old tracker records even when a new submission rolls back."""
     metadata = data["metadata"]
-    metadata["last_cleared_slurm_job_id"] = metadata["slurm_job_id"]
+    _retire_slurm_job(metadata, metadata["slurm_job_id"])
     for key in (*_SLURM_SUBMISSION_METADATA_KEYS, *_SLURM_SUBMISSION_INTENT_KEYS):
         metadata.pop(key, None)
     if data.get("status") == "queued":
@@ -724,7 +735,7 @@ def clear_slurm_submission_on_node(job_dir: str, node_id: str) -> dict:
             expected="existing node.json", actual=str(node_json), code="slurm_node_unavailable")}
     node = read_node(jd, node_id)
     if _node_is_terminal(node):
-        return _terminal_node_sealed_response(node_id, node.get("status"))
+        return _terminal_node_sealed_response(node_id, node.get("status"), node=node, job_dir=jd)
     checked = node.get("metadata") or {}
     slurm_job_id = checked.get("slurm_job_id")
     if slurm_job_id:
@@ -744,7 +755,7 @@ def clear_slurm_submission_on_node(job_dir: str, node_id: str) -> dict:
     with file_lock(node_dir / "node.lock"):
         data = json.loads(node_json.read_text())
         if _node_is_terminal(data):
-            return _terminal_node_sealed_response(node_id, data.get("status"))
+            return _terminal_node_sealed_response(node_id, data.get("status"), node=data, job_dir=jd)
         metadata = data.setdefault("metadata", {})
         # The queue query above is deliberately outside the lock. It grants
         # no permission to clear a reservation created while it was in flight.
@@ -765,7 +776,7 @@ def clear_slurm_submission_on_node(job_dir: str, node_id: str) -> dict:
         }
         prior_status = data.get("status")
         if slurm_job_id:
-            metadata["last_cleared_slurm_job_id"] = slurm_job_id
+            _retire_slurm_job(metadata, slurm_job_id)
         data["status"] = "pending"
         data["updated_at"] = datetime.now(timezone.utc).isoformat()
         _atomic_write_json(node_json, data)

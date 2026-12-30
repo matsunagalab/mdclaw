@@ -1,10 +1,12 @@
 """Water/ion solvation tool (``solvate_structure``) and its OpenMM fallback."""
 
+import io
 import json
 import re
 import shutil
 import subprocess
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any, Optional
 
 from mdclaw._common import (
@@ -51,6 +53,7 @@ from mdclaw.solvation.pdb_identity import (
     _auto_metal_ion_packmol_charge_pdb_delta,
     _auto_nucleic_packmol_charge_pdb_delta,
     _ligand_chemistry_packmol_charge_pdb_delta,
+    _normalize_solute_waters,
     _restore_packmol_solute_identity,
     _write_packmol_safe_solute,
 )
@@ -176,8 +179,12 @@ def _solvate_with_openmm(
     output_file = out_dir / f"{output_name}.pdb"
 
     try:
-        # Load structure
-        pdb = PDBFile(str(pdb_path))
+        if kept_waters:
+            lines = pdb_path.read_text().splitlines(keepends=True)
+            _normalize_solute_waters(lines)
+            pdb = PDBFile(io.StringIO("".join(lines)))
+        else:
+            pdb = PDBFile(str(pdb_path))
         modeller = Modeller(pdb.topology, pdb.positions)
 
         # Select force field and water model
@@ -218,8 +225,8 @@ def _solvate_with_openmm(
         # solute already uses; letting the writer assign chains and residue
         # numbers by index costs the solute its own numbering, which the restore
         # below puts back.
-        with open(output_file, "w") as f:
-            PDBFile.writeFile(modeller.topology, modeller.positions, f)
+        buffer = io.StringIO()
+        PDBFile.writeFile(modeller.topology, modeller.positions, buffer)
 
         # addSolvent appends: the solute comes back as the leading records of the
         # new topology, in the input's order, with water and ions after it. So
@@ -230,47 +237,51 @@ def _solvate_with_openmm(
         # collision: measured on this fallback's own output it rewrote 3002 of
         # 4428 solute atoms, PHE to VAL 80 times.
         from mdclaw.structure.pdb_utils import restore_solute_identity_by_prefix
-        _restored = restore_solute_identity_by_prefix(
-            output_file.read_text(), str(pdb_path), kept_waters=kept_waters
+        written = buffer.getvalue()
+        restored = restore_solute_identity_by_prefix(
+            written, str(pdb_path), kept_waters=kept_waters
         )
-        if _restored is not None:
-            output_file.write_text(_restored)
-        elif kept_waters:
+        if restored is None and kept_waters:
             result["code"] = "solute_identity_not_preserved"
             result["errors"].append(
                 "OpenMM fallback: the solvated file does not hold the prepared solute and its "
                 "crystal waters as its leading records")
             return result
 
-        # Extract box size from PDB
-        box_dims = extract_box_size_from_cryst1(str(output_file))
-
-        # Persist box_dimensions.json next to the PDB so downstream tools
-        # (build_amber_system) can resolve it as a node artifact uniformly
-        # across packmol-memgen and OpenMM-fallback paths.
-        if box_dims:
-            box_json_path = _write_box_dimensions_json(out_dir, box_dims)
-            if box_json_path is None:
-                result["errors"].append(
-                    "OpenMM fallback: failed to persist box_dimensions.json"
-                )
+        # Direct topology calls can read a PDB even without a completed DAG
+        # node. Publish it last, after verifying the prefix and writing the
+        # matching box and water record, never as an unaudited intermediate.
+        with TemporaryDirectory(dir=out_dir) as staging:
+            stage = Path(staging)
+            candidate = stage / "candidate"
+            candidate.write_text(restored if restored is not None else written)
+            box_dims = extract_box_size_from_cryst1(str(candidate))
+            if not box_dims:
+                result["errors"].append("OpenMM fallback solvation did not produce box_dimensions")
                 return result
-            result["box_dimensions_file"] = str(box_json_path)
-
-        # Count atoms
-        atom_count = count_atoms_in_pdb(str(output_file))
-
-        result["success"] = True
-        result["output_file"] = str(output_file)
-        result["box_dimensions"] = box_dims or {}
-        result["statistics"] = {
-            "total_atoms": atom_count,
-            "method": "openmm_fallback",
-        }
-        _record_waters(result, pdb_path, output_file, kept_waters or set())
-        result["ion_counts"] = _count_requested_ions(output_file, salt_c, salt_a)
-        result["warnings"].append("Used OpenMM fallback (packmol-memgen not available)")
-        _write_solvation_metadata(out_dir, result)
+            box = _write_box_dimensions_json(stage, box_dims)
+            if box is None:
+                result["errors"].append("OpenMM fallback: failed to persist box_dimensions.json")
+                return result
+            completed = {
+                **result,
+                "success": True,
+                "output_file": str(output_file),
+                "box_dimensions": box_dims,
+                "box_dimensions_file": str(out_dir / box.name),
+                "statistics": {
+                    "total_atoms": count_atoms_in_pdb(str(candidate)),
+                    "method": "openmm_fallback",
+                },
+                "ion_counts": _count_requested_ions(candidate, salt_c, salt_a),
+                "warnings": [*result["warnings"], "Used OpenMM fallback (packmol-memgen not available)"],
+            }
+            _record_waters(completed, pdb_path, candidate, kept_waters or set())
+            _write_solvation_metadata(stage, completed)
+            for sidecar in (box, stage / "solvation_metadata.json"):
+                sidecar.replace(out_dir / sidecar.name)
+            candidate.replace(output_file)
+            result.update(completed)
         logger.info(f"OpenMM solvation complete: {output_file}")
 
     except Exception as e:

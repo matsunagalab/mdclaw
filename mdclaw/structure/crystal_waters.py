@@ -27,6 +27,8 @@ from mdclaw.chemistry_constants import (
     water_resnames,
 )
 
+from mdclaw.structure.source_io import solute_altlocs
+
 KEEP_WATERS_MODES = ("none", "metal-site", "all")
 DEFAULT_KEEP_WATERS = "metal-site"
 CRYSTAL_WATERS_FILE = "crystal_waters.json"
@@ -103,8 +105,7 @@ def planned_route_without_waters(job_dir: Optional[str]) -> Optional[str]:
     except (OSError, ValueError):
         return None
     regime = str(params.get("solvent_regime") or "")
-    if regime in ("membrane", "implicit", "vacuum"):
-        return regime
+    route = regime if regime in ("membrane", "implicit", "vacuum") else None
     # A copied study must use its own plan, even if the old absolute
     # path still exists. Standalone legacy jobs may have no linked plan.
     job = Path(job_dir).resolve()
@@ -112,18 +113,21 @@ def planned_route_without_waters(job_dir: Optional[str]) -> Optional[str]:
     if job.parent.name == "jobs" and (job.parent.parent / "study.json").is_file():
         study = job.parent.parent
     if not study:
-        return None
+        return route
     from mdclaw.study._base import _study_plan_path
     from mdclaw.study.plans import get_study_plan
 
     plan_id = params.get("study_plan_id")
     path = _study_plan_path(study, plan_id)
     if not path.is_file() and not plan_id:
-        return None
+        return route
     stored = get_study_plan(str(study), plan_id=plan_id)
     data = stored.get("plan")
     if not isinstance(data, dict) or not isinstance(data.get("plan"), dict):
         raise ValueError(f"Cannot determine the solvent route from the study plan at {path}.")
+    # A cached regime determines precedence, but cannot validate its linked plan.
+    if route:
+        return route
     plan = data["plan"]
     # Custom plans may give a step count. Only a list of job steps can
     # identify a free-energy route.
@@ -355,8 +359,9 @@ def _read_deposit(structure_file: str | Path) -> tuple[list[dict], list[tuple[fl
             if not is_water_residue(name, (a.element.name for a, _ in atoms)):
                 # Match split_molecules. An unused B conformer on a retained
                 # chain is not an omitted component (8FNS waters 301 and 305).
+                selected_altlocs = solute_altlocs(residue)
                 deposited.extend(xyz for a, xyz in atoms
-                                 if not a.element.is_hydrogen and a.altloc in ("\0", " ", "", "A"))
+                                 if not a.element.is_hydrogen and a.altloc in selected_altlocs)
                 continue
             # A single residue can still contain several water sites. Each
             # blank oxygen or repeated altloc starts a new set of alternatives.
@@ -938,6 +943,8 @@ def _solvation_bundle(pdb: Path) -> Optional[dict]:
             raise ValueError(f"{filename} reports {reason}. Repeat solvation before building a topology")
         if matched is not None:
             raise ValueError("multiple matching solvation records")
+        if filename == "membrane_metadata.json":
+            info["is_membrane"] = True
         matched = info
     return matched
 
@@ -947,7 +954,12 @@ def _checked_solvation(pdb: Path, bundle, job_dir, node_id, solv) -> dict:
     from mdclaw._node import _find_ancestor_node_id, _read_artifact_from_node, _read_metadata_field
 
     records = []
+    is_membrane = bool(solv and _read_metadata_field(job_dir, solv, "is_membrane"))
     if bundle is not None:
+        parameters = bundle.get("parameters") or {}
+        if not isinstance(parameters, dict):
+            raise ValueError("invalid solvation parameters")
+        is_membrane = is_membrane or bool(bundle.get("is_membrane") or parameters.get("is_membrane"))
         records.append((bundle.get("crystal_waters", {"count": 0}), bundle.get("statistics")))
     if solv:
         block = _read_metadata_field(job_dir, solv, "crystal_waters")
@@ -969,7 +981,7 @@ def _checked_solvation(pdb: Path, bundle, job_dir, node_id, solv) -> dict:
                 return record
             expected = len(record.get("kept", []))
             if dropped:
-                if not _read_metadata_field(job_dir, solv, "is_membrane") or dropped != {expected}:
+                if not is_membrane or dropped != {expected}:
                     raise ValueError("inconsistent membrane crystal water removal")
                 expected = 0
             counts.add(expected)
@@ -978,12 +990,11 @@ def _checked_solvation(pdb: Path, bundle, job_dir, node_id, solv) -> dict:
     if len(counts) > 1 or len(indices) > 1:
         raise ValueError("conflicting crystal water records for this solvated box")
     result = {"solvated": True, "count": next(iter(counts), 0)}
+    if is_membrane:
+        result["is_membrane"] = True
     if bundle:
         if "box_dimensions" in bundle:
             result["box_dimensions"] = bundle["box_dimensions"]
-        parameters = bundle.get("parameters") or {}
-        if not isinstance(parameters, dict):
-            raise ValueError("invalid solvation parameters")
         from mdclaw.forcefield_catalog import normalize_water
 
         models = set()
@@ -1027,6 +1038,28 @@ def retained_water_count(record: dict) -> int:
     if "refusal" in record:
         raise ValueError(record["refusal"]["message"])
     return record["count"] if record.get("solvated") else len(record.get("kept", []))
+
+
+def membrane_topology_refusal(record: dict, *, job_dir, node_id, is_membrane=False) -> Optional[dict]:
+    """A builder can select a membrane, but cannot undo the box's membrane origin."""
+    if "refusal" in record:
+        return record["refusal"]
+    if not (is_membrane or record.get("is_membrane")) or not retained_water_count(record):
+        return None
+
+    message = "A membrane topology cannot contain retained crystal waters."
+    action = ("Rebuild the membrane from the prepared structure with embed_in_membrane "
+              "--drop-crystal-waters, then build the topology from the new box.")
+    recovery = {"next_action": action}
+    if job_dir and node_id:
+        from mdclaw._node import _find_ancestor_node_id
+        from mdclaw.node.failure import _branch_recovery
+
+        prep = _find_ancestor_node_id(job_dir, node_id, "prep")
+        if prep:
+            recovery = _branch_recovery(job_dir, "solv", [prep], action)
+    return {"success": False, "code": "crystal_waters_route_unsupported",
+            "error_type": "ValidationError", "message": message, "errors": [message], **recovery}
 
 
 def dry_topology_refusal(record: dict, *, job_dir: Optional[str] = None,

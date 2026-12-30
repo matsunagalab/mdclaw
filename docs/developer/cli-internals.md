@@ -159,6 +159,8 @@ Every exit path of the CLI (success, refusal, crash) goes through
   residue pair).
 - Node tools also write the complete, ordered result to
   `<job_dir>/nodes/<node_id>/result.json` and report it as `result_file`.
+  A late or competing invocation leaves the original result and failure
+  evidence intact when the node has already run or another worker owns it.
 - stderr carries WARNING and above by default (`MDCLAW_LOG_LEVEL` raises or
   lowers it; `--log-file` / `MDCLAW_LOG_FILE` writes INFO to a file). A
   heartbeat line `[mdclaw] <tool> still running after Ns` is written every
@@ -321,8 +323,10 @@ job's node index (`_preflight_fix`), plus `dag` and `next`:
 - `node_type_mismatch`: the selected node's type does not match the tool's
   declared `node_type`; the fix names the open node of the right type or the
   create command.
-- `node_terminal`: the node is completed or failed; the fix is the branch
-  command with the same parents (and `trace_failure` for a failed node).
+- `node_terminal` reports a completed or failed node. A failed worker's
+  recorded recovery takes precedence over creating a sibling. The hints,
+  `next_action`, `next` and `trace_failure` use that same recovery even when
+  it requires a new upstream stage.
 - `parent_not_completed`: a parent or dependency is not completed. Refused
   before the tool starts so the node stays pending (stage tools that resolve
   their own inputs would otherwise seal it as failed); the fix names the

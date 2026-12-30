@@ -18,7 +18,7 @@ import shutil
 from pathlib import Path
 from typing import Any
 from mdclaw.chemistry_constants import pdb_formal_charge
-from mdclaw.structure.source_io import read_source_structure, source_format
+from mdclaw.structure.source_io import is_ion_site, read_source_structure, source_format
 from mdclaw.structure.pdb_utils import overlay_source_resnames  # noqa: E402
 
 SOURCE_BUNDLE_SCHEMA_VERSION = 1
@@ -77,20 +77,13 @@ def _read_structure(path: Path, model_index: int = 0):
     except ImportError as exc:
         raise ValueError("gemmi library not installed; cannot split source models") from exc
 
-    from mdclaw.structure.crystal_waters import read_source_cif
-
     structure, block = read_source_structure(path, preserve_partitions=True)
     if not structure:
         raise ValueError(f"source structure has no models: {path}")
     if not 0 <= model_index < len(structure):
         raise ValueError(f"model_index {model_index} outside 0..{len(structure) - 1}")
 
-    # Gemmi copies an atom's user flag through model cloning and symmetry
-    # operations. A source serial, chain or coordinate cannot identify the
-    # resulting copies. Keep an explicit zero distinct from an unset charge.
-    for atom in declared_zero_atoms(path, structure[model_index], block=block,
-                                    model_index=model_index, cif_reader=read_source_cif):
-        atom.flag = "0"
+    mark_charge_declarations(path, structure[model_index], block=block, model_index=model_index)
     if block is not None:
         # Assembly operations act on complete author chains. Join the parts
         # only after Gemmi has built distinct residues for each label ID.
@@ -211,16 +204,23 @@ def _write_structure(structure, out_file: Path, *, source_block=None) -> None:
 
     out_file.parent.mkdir(parents=True, exist_ok=True)
     model = structure[0]
-    neutral = [site.atom.flag == "0" for site in model.all()]
+    flags = [site.atom.flag for site in model.all()]
     if source_format(out_file) == "cif":
         _distinguish_cif_partitions(structure)
         document = structure.make_mmcif_document()
         block = document.sole_block()
-        if any(neutral):
-            charges = block.find_values("_atom_site.pdbx_formal_charge")
-            for i, declared in zip(range(len(charges)), neutral, strict=True):
-                if declared:
-                    charges[i] = "0"
+        charges = block.find_values("_atom_site.pdbx_formal_charge")
+        for i, flag in enumerate(flags):
+            if flag == "0":
+                charges[i] = "0"
+        if "!" in flags:
+            # mmCIF formal charges must be integers. Record malformed PDB
+            # declarations separately so a converted candidate remains readable
+            # and validation can still apply to just the selected components.
+            ids = block.find_values("_atom_site.id")
+            block.set_mmcif_category("_mdclaw_invalid_charge.", {
+                "atom_site_id": [ids[i] for i, flag in enumerate(flags) if flag == "!"],
+            })
         if source_block is not None:
             scheme = source_block.get_mmcif_category("_pdbx_poly_seq_scheme.")
             if scheme:
@@ -252,8 +252,8 @@ def _write_structure(structure, out_file: Path, *, source_block=None) -> None:
     # Repeated chain identifiers require TER boundaries even after waters.
     names = [chain.name for chain in model]
     structure.write_pdb(str(out_file), ter_ignores_type=len(set(names)) < len(names))
-    if any(neutral) or extended or boundaries:
-        restore_pdb_fields(out_file, neutral, extended_names=extended, boundaries=boundaries)
+    if any(flag in {"0", "!"} for flag in flags) or extended or boundaries:
+        restore_pdb_fields(out_file, flags, extended_names=extended, boundaries=boundaries)
 
 
 def generate_biological_assembly_candidates(
@@ -402,35 +402,41 @@ def generate_biological_assembly_candidates(
     }
 
 
-def declared_zero_atoms(path: Path, model, *, block=None, model_index: int = 0, cif_reader=None):
-    """Identify atoms in one source model with an explicitly declared zero charge.
+def mark_charge_declarations(path: Path, model, *, block=None, model_index: int = 0) -> None:
+    """Preserve declarations Gemmi would conflate with an unspecified charge.
 
-    Gemmi's Atom.charge is zero for both a neutral atom and a missing value.
-    Only the former contradicts a charged ion template. Track the original
-    atoms so that chain selection and alternate-position filtering apply
-    equally to their coordinates and declarations.
+    Gemmi copies the atom flag through chain merging, model selection and
+    symmetry transforms, where serials and coordinates can change. Only
+    retained ions are validated, after component selection.
     """
     import gemmi
 
+    from mdclaw.structure.crystal_waters import read_source_cif
+
     if block is not None:
         charges = block.find_values("_atom_site.pdbx_formal_charge")
-        neutral = {i for i, field in enumerate(charges, 1)
-                   if gemmi.cif.as_number(gemmi.cif.as_string(field)) == 0}
-        if not neutral:
-            return set()
+        flags = {i: "0" for i, field in enumerate(charges, 1)
+                 if gemmi.cif.as_number(gemmi.cif.as_string(field)) == 0}
+        invalid = set(block.find_values("_mdclaw_invalid_charge.atom_site_id"))
+        ids = block.find_values("_atom_site.id")
+        if invalid:
+            flags.update({i: "!" for i, atom_id in enumerate(ids, 1) if atom_id in invalid})
+        if not flags:
+            return
         # Read a parallel model with source row numbers as its atom serials.
         # This works even if the original atom IDs are not unique integers.
-        ids = block.find_values("_atom_site.id")
         original = list(ids)
         for i in range(len(ids)):
             ids[i] = str(i + 1)
         try:
-            structure = (cif_reader or gemmi.make_structure_from_block)(block)
+            structure = read_source_cif(block)
         finally:
             for i, value in enumerate(original):
                 ids[i] = value
-        return {site.atom for site, row in zip(model.all(), structure[model_index].all(), strict=True)
-                if row.atom.serial in neutral}
+        for site, row in zip(model.all(), structure[model_index].all(), strict=True):
+            if row.atom.serial in flags:
+                site.atom.flag = flags[row.atom.serial]
+        return
 
     def key(cra):
         atom = cra.atom
@@ -441,8 +447,8 @@ def declared_zero_atoms(path: Path, model, *, block=None, model_index: int = 0, 
                 atom.name, atom.altloc, atom.serial, tuple(atom.pos))
 
     # A PDB atom serial may be reused. Let Gemmi read the complete site
-    # identity of a zero declaration, including hybrid-36 residue numbers.
-    neutral = set()
+    # identity of a declaration, including hybrid-36 residue numbers.
+    flags = {}
     current = 0
     with path.open(errors="replace") as source:
         for line in source:
@@ -452,32 +458,38 @@ def declared_zero_atoms(path: Path, model, *, block=None, model_index: int = 0, 
                     break
             if current != model_index or not line.startswith(("ATOM  ", "HETATM")):
                 continue
-            # This pass only locates explicit zeros. Charge validation belongs
-            # to the ion reader, not to every protein atom in a loose PDB.
             try:
                 charge = pdb_formal_charge(line[78:80])
             except ValueError:
-                continue
-            if charge == 0:
-                record = gemmi.read_pdb_string(line)
-                neutral.update(key(cra) for cra in record[0].all())
-    if not neutral:
-        return set()
-    return {cra.atom for cra in model.all() if key(cra) in neutral}
+                flag = "!"
+            else:
+                if charge != 0:
+                    continue
+                flag = "0"
+            record = gemmi.read_pdb_string(line)
+            for cra in record[0].all():
+                flags[key(cra)] = flag
+    if flags:
+        for cra in model.all():
+            flag = flags.get(key(cra))
+            # A loose protein record can put its element in column 79.
+            # Preserve invalid declarations only on monatomic ion sites.
+            if flag == "0" or (flag == "!" and is_ion_site(cra.residue)):
+                cra.atom.flag = flag
 
 
 def restore_pdb_fields(
-    path: Path, neutral_atoms: list[bool], *, extended_names: dict[int, str] | None = None,
+    path: Path, flags: list[str], *, extended_names: dict[int, str] | None = None,
     boundaries: set[int] | None = None,
 ) -> None:
-    """Restore explicit zeros, four-column water names and site boundaries in atom order."""
+    """Restore charge declarations, four-column names and boundaries in atom order."""
     lines = path.read_text().splitlines()
     records = (i for i, line in enumerate(lines) if line.startswith(("ATOM  ", "HETATM")))
-    for index, (i, declared) in enumerate(zip(records, neutral_atoms, strict=True)):
+    for index, (i, flag) in enumerate(zip(records, flags, strict=True)):
         if extended_names and index in extended_names:
             lines[i] = lines[i][:17] + extended_names[index] + lines[i][21:]
-        if declared:
-            lines[i] = lines[i][:78].ljust(78) + "0+"
+        if flag in {"0", "!"}:
+            lines[i] = lines[i][:78].ljust(78) + ("0+" if flag == "0" else "??")
         if boundaries and index in boundaries and not lines[i - 1].startswith("TER"):
             lines[i] = "TER\n" + lines[i]
     path.write_text("\n".join(lines) + "\n")

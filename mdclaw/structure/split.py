@@ -42,7 +42,6 @@ from mdclaw.chemistry_constants import (  # noqa: E402
     protein_sequence_symbol,
     is_water_residue,
     water_resnames,
-    is_standard_bare_ion_resname,
 )
 from mdclaw.selection_utils import (  # noqa: E402
     associated_ligand_candidates,
@@ -50,7 +49,9 @@ from mdclaw.selection_utils import (  # noqa: E402
     selected_associated_ligand_candidates,
 )
 from mdclaw.structure.residue_range import residue_numbering_summary  # noqa: E402
-from mdclaw.structure.source_io import read_source_structure, source_format  # noqa: E402
+from mdclaw.structure.source_io import (  # noqa: E402
+    distinguish_ion_sites, is_ion_site, read_source_structure, solute_altlocs, source_format,
+)
 
 # Default working directory for prepare_complex when output_dir is not specified
 WORKING_DIR = Path(".")
@@ -528,7 +529,7 @@ def _inspect_molecules_impl(structure_file: str) -> dict:
                     sequence_parts.append(protein_sequence_symbol(res_name))
                 elif is_water_residue(res_name, (a.element.name for a in res_atoms)):
                     has_water = True
-                elif len(res_atoms) == 1 and is_standard_bare_ion_resname(res_name):
+                elif is_ion_site(res):
                     has_ion = True
             
             # Get the author chain name (auth_asym_id) from the parent chain
@@ -675,6 +676,7 @@ def _inspect_molecules_impl(structure_file: str) -> dict:
             chains_info.append(chain_info)
 
         chains_info = _group_covalent_ligand_units(structure, model, chains_info)
+        distinguish_ion_sites(chains_info)
         result["chains"] = chains_info
         # Summary exposes BOTH ID systems so the caller can pick the right
         # one for `select_chains`. The contract is:
@@ -1820,14 +1822,15 @@ def split_molecules(
     try:
         # Read structure with gemmi
         logger.info(f"Reading structure with gemmi ({suffix})...")
-        from mdclaw.source_bundle import declared_zero_atoms, restore_pdb_fields
+        from mdclaw.source_bundle import mark_charge_declarations, restore_pdb_fields
 
-        structure, block = read_source_structure(structure_path)
+        structure, block = read_source_structure(structure_path, preserve_partitions=True)
+        mark_charge_declarations(structure_path, structure[0], block=block)
+        structure.merge_chain_parts()
         structure.setup_entities()
         
         structure.assign_label_seq_id()
         model = structure[0]  # Use first model
-        neutral_atoms = declared_zero_atoms(structure_path, model, block=block)
 
         # Build chain info lookup from analysis results
         chain_info = {c["chain_id"]: c for c in analysis["chains"]}
@@ -2255,6 +2258,7 @@ def split_molecules(
         glycan_files = []
         ligand_files = []
         ion_files = []
+        ion_filenames = set()
         water_files = []
         protein_idx = 1
         nucleic_idx = 1
@@ -2388,7 +2392,7 @@ def split_molecules(
                 key: gemmi.Chain(pdb_chain_name) for key in component_keys
             }
             component_residue_counts = dict.fromkeys(component_keys, 0)
-            neutral_ions = {key: [] for key in component_keys}
+            ion_flags = {key: [] for key in component_keys}
             kept_residues_by_component: dict = {key: [] for key in component_keys}
             unit_residues = list(subchain)
             for member_id in info.get("covalent_members") or []:
@@ -2444,10 +2448,12 @@ def split_molecules(
                 new_residue.subchain = residue.subchain
                 component_key = component_key_by_range[held.spelled()] if held is not None else None
                 seen_atom_names = set()
+                selected_altlocs = solute_altlocs(residue)
                 for atom in residue:
-                    altloc_char = atom.altloc
-                    if altloc_char in ('\x00', '', 'A', ' '):
-                        if atom.name not in seen_atom_names:
+                    if atom.altloc in selected_altlocs:
+                        # A repeated ion must reach the ion validator. Silently
+                        # deduplicating it could also discard its formal charge.
+                        if chain_type == "ion" or atom.name not in seen_atom_names:
                             new_atom = gemmi.Atom()
                             new_atom.name = atom.name
                             new_atom.pos = atom.pos
@@ -2456,8 +2462,8 @@ def split_molecules(
                             new_atom.element = atom.element
                             new_atom.charge = atom.charge
                             new_residue.add_atom(new_atom)
-                            if chain_type == "ion" and neutral_atoms:
-                                neutral_ions[component_key].append(atom in neutral_atoms)
+                            if chain_type == "ion":
+                                ion_flags[component_key].append(atom.flag)
                             seen_atom_names.add(atom.name)
                 if len(list(new_residue)) > 0:
                     component_chains[component_key].add_residue(new_residue)
@@ -2557,6 +2563,10 @@ def split_molecules(
                         out_file = out_dir / f"ion_{res_name}_{author_chain_id}{resnum}.pdb"
                     else:
                         out_file = out_dir / f"ion_{res_name}_{ion_idx}.pdb"
+                    if out_file.name.casefold() in ion_filenames:
+                        # Author numbering is not unique across label or TER partitions.
+                        out_file = out_file.with_stem(f"{out_file.stem}_site{ion_idx}")
+                    ion_filenames.add(out_file.name.casefold())
                     ion_files.append(str(out_file))
                     ion_idx += 1
                 elif chain_type == "water":
@@ -2575,8 +2585,8 @@ def split_molecules(
                     )
 
                 new_structure.write_pdb(str(out_file))
-                if any(neutral_ions[component_key]):
-                    restore_pdb_fields(out_file, neutral_ions[component_key])
+                if any(flag in {"0", "!"} for flag in ion_flags[component_key]):
+                    restore_pdb_fields(out_file, ion_flags[component_key])
                 logger.info(f"Wrote {chain_type}: {out_file}")
                 file_info = {
                     "chain_id": chain_id,

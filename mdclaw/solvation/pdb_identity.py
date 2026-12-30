@@ -10,7 +10,6 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from mdclaw.chemistry_constants import WATER_NAMES
 from mdclaw.forcefield_catalog import (
     DNA_XML,
     LIPID_XML,
@@ -93,6 +92,25 @@ def _iter_pdb_residues(path: Path) -> list[dict]:
     return residues
 
 
+def _normalize_solute_waters(lines: list[str]) -> set[int]:
+    """Give both writers prep's water spelling and return the affected lines.
+
+    PDBFile does not create O-H bonds for every solvent alias (e.g. OPC).
+    Match the entire residue just as prep does, since short model names can
+    also be legitimate ligand names.
+    """
+    from mdclaw.structure.crystal_waters import KEPT_WATER_RESNAME, is_water_block
+    from mdclaw.structure.pdb_utils import _pdb_residue_blocks
+
+    indices = set()
+    for block in _pdb_residue_blocks(lines):
+        if is_water_block(lines, block):
+            for i in block:
+                lines[i] = lines[i][:17] + f"{KEPT_WATER_RESNAME:<4}" + lines[i][21:]
+            indices.update(block)
+    return indices
+
+
 def _write_packmol_safe_solute(source_pdb: Path, output_pdb: Path) -> int:
     """Write a Packmol-facing copy with one global sequential residue index.
 
@@ -104,12 +122,14 @@ def _write_packmol_safe_solute(source_pdb: Path, output_pdb: Path) -> int:
     output_lines: list[str] = []
     current_key: tuple[str, str, str, str] | None = None
     residue_count = 0
-    for line in source_text.splitlines():
+    lines = source_text.splitlines()
+    water_lines = _normalize_solute_waters(lines)
+    for index, line in enumerate(lines):
         if line.startswith("TER"):
             current_key = None
         if line.startswith(("ATOM", "HETATM")):
             key = _pdb_residue_key(line)
-            is_water = key[3].upper() in WATER_NAMES
+            is_water = index in water_lines
             if key != current_key:
                 residue_count += 1
                 if residue_count > 9999 and not is_water:

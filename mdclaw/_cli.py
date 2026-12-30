@@ -64,6 +64,7 @@ from mdclaw._cli_names import (
     tools_taking,
 )
 from mdclaw.node.snapshot import describe_nodes, node_missing_error, nodes_of_type
+from mdclaw.node.validation import _terminal_node_sealed_response
 from mdclaw.node.constants import CANONICAL_FORWARD_NODE_TYPE, DAG_GUIDANCE, NODE_TYPE_ORDER, STAGE_CHAIN_TEXT
 from mdclaw._tool_meta import (
     tool_job_dir_is_data,
@@ -310,6 +311,14 @@ class _Heartbeat:
         self._thread.join(timeout=1.0)
 
 
+def _observes_existing_run(result: dict) -> bool:
+    """A competing or late invocation never owns the stage's durable result."""
+    context = result.get("context")
+    return result.get("code") in {"node_terminal", "node_already_running"} or (
+        isinstance(context, dict) and context.get("actual_status") in ("completed", "failed")
+    )
+
+
 def _result_file_path(job_dir: str | None, node_id: str | None) -> str | None:
     if not job_dir or not node_id:
         return None
@@ -342,7 +351,8 @@ def _emit_result(
         context = dag_context(job_dir, node_id, _TOOLS) if job_dir else {}
         for key, value in context.items():
             payload.setdefault(key, value)
-        result_file = _result_file_path(job_dir, node_id) if requires_node else None
+        result_file = (_result_file_path(job_dir, node_id)
+                       if requires_node and not _observes_existing_run(payload) else None)
         payload = order_envelope(
             payload,
             node_id=node_id,
@@ -1038,7 +1048,7 @@ def _record_cli_node_failure(
     traceback_text: str | None = None,
 ) -> None:
     """Best-effort CLI-level failure evidence persistence for DAG nodes."""
-    if not job_dir or not node_id:
+    if not job_dir or not node_id or _observes_existing_run(result):
         return
     try:
         from mdclaw._node import cli_argv, read_node, record_node_failure
@@ -1294,21 +1304,13 @@ def _preflight_fix(code, *, tool_name, job_dir, node_id, expected_node_type,
         return hints, (f"mdclaw create_node --job-dir {job_dir} --node-type {expected_node_type} "
                        f"(parent auto-resolved), then run {tool_name} on the returned node_id")
     if code == "node_terminal":
-        parents = list((node or {}).get("parent_node_ids") or [])
-        branch = f"mdclaw create_node --job-dir {job_dir} --node-type {expected_node_type}"
-        if parents:
-            branch += f" --parent-node-ids {' '.join(parents)}"
-        hints = ["Nodes run once; a completed or failed node is sealed. Put corrected "
-                 "arguments on a new node with the same parents (a branch)."]
-        if actual_status == "failed":
-            trace = f"mdclaw trace_failure --job-dir {job_dir} --node-id {node_id}"
-            hints.append(f"Why it failed: {trace}")
-            return hints, f"{trace}, then branch: {branch}"
+        sealed = _terminal_node_sealed_response(node_id, actual_status, node=node, job_dir=job_dir)
         forward = CANONICAL_FORWARD_NODE_TYPE.get(expected_node_type)
-        if forward:
-            return hints, (f"This stage is done; continue: mdclaw create_node --job-dir {job_dir} "
-                           f"--node-type {forward} --parent-node-ids {node_id}")
-        return hints, f"Branch a variant: {branch}"
+        if actual_status == "completed" and forward:
+            return sealed["hints"], (
+                f"This stage is done. Continue with mdclaw create_node --job-dir {shlex.quote(job_dir)} "
+                f"--node-type {forward} --parent-node-ids {shlex.quote(node_id)}")
+        return sealed["hints"], sealed["next_action"]
     return [], None
 
 
@@ -2475,19 +2477,14 @@ def main(argv: list[str] | None = None) -> None:
         from mdclaw.node.lifecycle import NodeAlreadyRunningError, NodeSealedError
 
         if isinstance(e, NodeSealedError):
-            # Not an internal error: the caller re-ran a stage on a node that
-            # already finished. Say so with the code that names the fix.
-            error_payload = {
-                "message": f"{tool_name}: {e}",
-                "error_type": type(e).__name__,
-                "code": "node_terminal",
-                "errors": [str(e)],
-                "hints": [
-                    "Nodes run once. Create a new node with the same parents "
-                    "(mdclaw create_node --parent-node-ids <parent>) and run the "
-                    "stage there; a sealed node is never rewritten.",
-                ],
-            }
+            # A competing worker can finish between preflight and begin_node.
+            from mdclaw._envelope import _read_node
+
+            current = (_read_node(effective_job_dir, effective_node_id)
+                       if effective_job_dir and effective_node_id else None)
+            error_payload = _terminal_node_sealed_response(
+                effective_node_id, (current or {}).get("status"), node=current, job_dir=effective_job_dir)
+            error_payload["error_type"] = type(e).__name__
         elif isinstance(e, NodeAlreadyRunningError):
             # Another live process owns the node (a duplicate Slurm job):
             # this run did nothing and must not fail the node under it.

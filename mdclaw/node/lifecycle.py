@@ -1500,6 +1500,14 @@ def _release_owner(job_dir: str, node_id: str) -> None:
     clear_owner(job_dir, node_id)
 
 
+def cleared_slurm_job_ids(metadata: dict) -> set[str]:
+    """All retired execution IDs, including the single marker in older jobs."""
+    ids = set(metadata.get("cleared_slurm_job_ids") or ())
+    if previous := metadata.get("last_cleared_slurm_job_id"):
+        ids.add(str(previous))
+    return ids
+
+
 def slurm_submission_matches(metadata: dict, job_id: str) -> bool:
     """A child stamped as parent_task can also be monitored by its array parent."""
     if metadata.get("slurm_submission_intent_id"):
@@ -1507,7 +1515,7 @@ def slurm_submission_matches(metadata: dict, job_id: str) -> bool:
     recorded = metadata.get("slurm_job_id")
     # Keep legacy tracker-only jobs working, but a deliberate clear
     # disconnects all previous tracker entries until the next stamp.
-    if not recorded and metadata.get("last_cleared_slurm_job_id"):
+    if not recorded and cleared_slurm_job_ids(metadata):
         return False
     if not recorded or not job_id:
         return True
@@ -1560,7 +1568,7 @@ def _claim_node(job_dir: str, node_id: str, *, observe_terminal: bool = False,
                 raise NodeAlreadyRunningError(f"Node '{node_id}' belongs to another Slurm submission.")
         elif metadata.get("slurm_submission_intent_id") or (waiting and not submitted):
             raise NodeAlreadyRunningError(f"Node '{node_id}' has a Slurm submission in progress.")
-        elif worker and not submitted and worker == metadata.get("last_cleared_slurm_job_id"):
+        elif worker and not submitted and worker in cleared_slurm_job_ids(metadata):
             raise NodeAlreadyRunningError(f"Slurm job {worker} no longer owns node '{node_id}'.")
         elif submitted and not (ours and record.get("pid") == os.getpid() and record.get("role") == "slurm_observer"):
             # An array parent can monitor every child. Only the exact task

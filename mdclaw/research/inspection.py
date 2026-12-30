@@ -21,7 +21,6 @@ from mdclaw.chemistry_constants import (  # noqa: E402
     INSPECTED_PROTEIN_RESNAMES,
     protein_sequence_symbol,
     is_water_residue,
-    is_standard_bare_ion_resname,
 )
 from mdclaw import forcefield_catalog as _ff_catalog  # noqa: E402
 from mdclaw.selection_utils import (  # noqa: E402
@@ -29,7 +28,9 @@ from mdclaw.selection_utils import (  # noqa: E402
     associated_ligands_by_author_chain,
     likely_additive_ligands,
 )
-from mdclaw.structure.source_io import read_source_structure, source_format  # noqa: E402
+from mdclaw.structure.source_io import (  # noqa: E402
+    distinguish_ion_sites, is_ion_site, read_source_structure, source_format,
+)
 from mdclaw.structure.residue_range import compact_numbering, residue_numbering_summary  # noqa: E402
 
 logger = setup_logger(__name__)
@@ -476,7 +477,7 @@ def inspect_molecules(
                     sequence_parts.append(protein_sequence_symbol(res_name))
                 elif is_water_residue(res_name, (a.element.name for a in res_atoms)):
                     has_water = True
-                elif len(res_atoms) == 1 and is_standard_bare_ion_resname(res_name):
+                elif is_ion_site(res):
                     has_ion = True
                     if res_name in MULTIVALENT_METAL_IONS:
                         multivalent_metal_residues.append({
@@ -607,6 +608,7 @@ def inspect_molecules(
                 )
             chains_info.append(chain_info)
 
+        distinguish_ion_sites(chains_info)
         result["chains"] = chains_info
         # The short per-chain numbering that survives --output brief (chains
         # itself is cut from a multi-chain entry's default output).

@@ -401,7 +401,9 @@ def build_openmm_system(
     }
 
     from mdclaw.node.failure import condition_recovery
-    from mdclaw.structure.crystal_waters import dry_topology_refusal, topology_water_record
+    from mdclaw.structure.crystal_waters import (
+        dry_topology_refusal, membrane_topology_refusal, topology_water_record,
+    )
 
     _node_mode = bool(job_dir and node_id)
     dry_options = tuple(key for key, active in (
@@ -497,9 +499,11 @@ def build_openmm_system(
         from mdclaw.amber.content_detection import validate_pdb_ion_identities
 
         water_record = topology_water_record(pdb_file, job_dir, node_id)
-        refusal = dry_topology_refusal(
-            water_record, job_dir=job_dir, node_id=node_id, dry_options=dry_options,
-        ) if dry else water_record.get("refusal")
+        refusal = membrane_topology_refusal(water_record, job_dir=job_dir, node_id=node_id)
+        if not refusal and dry:
+            refusal = dry_topology_refusal(
+                water_record, job_dir=job_dir, node_id=node_id, dry_options=dry_options,
+            )
         if refusal:
             return _emit_failure(refusal)
         refusal = validate_pdb_ion_identities(Path(pdb_file), xml_requests=declared_ions)

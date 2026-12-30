@@ -17,7 +17,6 @@ import sys
 
 sys.path.append(os.path.dirname(os.path.dirname(__file__)))
 from mdclaw._common import setup_logger  # noqa: E402
-from mdclaw.chemistry_constants import WATER_NAMES  # noqa: E402
 
 logger = setup_logger(__name__)
 
@@ -678,7 +677,8 @@ def restore_solute_identity_by_prefix(
     crystal waters prep recorded. A water anywhere else in the source is still
     refused. Because a bulk water looks just like a kept one, each kept water
     must also sit where the rest of the solute says it should: the writer moves
-    the solute as one rigid translation.
+    the solute as one rigid translation. Use prep's canonical WAT spelling for
+    those residues so both topology readers reconstruct the O-H bonds.
 
     Returns the rewritten text, or ``None`` when the source cannot be read, the
     target holds fewer residues than the source, or a residue disagrees.
@@ -701,6 +701,10 @@ def restore_solute_identity_by_prefix(
         line = lines[block[0]]
         return tuple(float(line[a:a + 8]) for a in (30, 38, 46))
 
+    from mdclaw.structure.crystal_waters import KEPT_WATER_RESNAME, _water_key, is_water_block
+
+    pending = set(kept_waters or ())
+    water_shifts = {}
     shift: Optional[tuple[float, ...]] = None
     for ordinal, (src_block, tgt_block) in enumerate(zip(src_blocks, tgt_blocks), 1):
         src_names = _heavy_atom_names(src_lines, src_block)
@@ -717,27 +721,26 @@ def restore_solute_identity_by_prefix(
                 "atom(s) in the source and %d in the written file.",
                 source_pdb, ordinal, len(src_block), len(tgt_block))
             return None
-        kept_water = False
-        if kept_waters:
-            head = src_lines[src_block[0]].ljust(27)
-            kept_water = (head[17:20].strip().upper() in WATER_NAMES
-                          and (head[21], head[22:26].strip(), head[26].strip()) in kept_waters)
+        kept_water = is_water_block(src_lines, src_block)
+        if kept_water != is_water_block(out_lines, tgt_block):
+            logger.warning("Water identity changed in the solute prefix at residue %d", ordinal)
+            return None
+        if kept_water:
+            head = src_lines[src_block[0]]
+            key = _water_key(head)
+            if key not in pending:
+                logger.warning("Unrecorded or repeated water in the solute prefix at %s", key)
+                return None
+            pending.remove(key)
+        # A direct prepared PDB may put the waters first. Only a non-water
+        # residue can establish the translation against which to check them.
+        if kept_waters and (kept_water or shift is None):
             moved = tuple(t - s for s, t in zip(_first_xyz(src_lines, src_block),
                                                 _first_xyz(out_lines, tgt_block)))
-            shift = shift or moved
-            if kept_water and max(abs(a - b) for a, b in zip(moved, shift)) > 0.1:
-                logger.warning(
-                    "Not restoring solute identity from %s: crystal water %s is not at its "
-                    "prepared position in the written file.", source_pdb, head[17:27])
-                return None
-        if (out_lines[tgt_block[0]].ljust(21)[17:20].strip().upper() in WATER_NAMES) != kept_water:
-            logger.warning(
-                "Not restoring solute identity from %s: residue %d of the "
-                "written file is %s, so the solute prefix has run into the "
-                "appended solvent.",
-                source_pdb, ordinal,
-                out_lines[tgt_block[0]].ljust(21)[17:20].strip())
-            return None
+            if kept_water:
+                water_shifts[src_block[0]] = moved
+            else:
+                shift = moved
         if src_names != tgt_names:
             logger.warning(
                 "Not restoring solute identity from %s: residue %d has heavy "
@@ -745,9 +748,20 @@ def restore_solute_identity_by_prefix(
                 "are out of step and the overlay would rename by drift.",
                 source_pdb, ordinal, src_names, tgt_names)
             return None
+    if pending:
+        logger.warning("Prepared waters missing from the solute prefix: %s", pending)
+        return None
+    for start, moved in water_shifts.items():
+        if shift is None or max(abs(a - b) for a, b in zip(moved, shift)) > 0.1:
+            logger.warning(
+                "Cannot confirm the prepared position of crystal water %s from %s.",
+                src_lines[start][17:27], source_pdb)
+            return None
     repaired_elements: list[str] = []
     for src_block, tgt_block in zip(src_blocks, tgt_blocks):
         identity = src_lines[src_block[0]].ljust(27)[17:27]
+        if src_block[0] in water_shifts:
+            identity = f"{KEPT_WATER_RESNAME:<4}" + identity[4:]
         for src_index, index in zip(src_block, tgt_block):
             padded = out_lines[index].ljust(80)
             src_padded = src_lines[src_index].ljust(80)
