@@ -5,6 +5,7 @@ import json
 import re
 import shutil
 import subprocess
+from contextlib import contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any, Optional
@@ -136,6 +137,66 @@ def _write_solvation_metadata(out_dir: Path, result: dict) -> None:
     (out_dir / "solvation_metadata.json").write_text(json.dumps(metadata, indent=2, default=str))
 
 
+@contextmanager
+def _solvation_output(out_dir: Path, output_name: str, result: dict):
+    """Publish one checked water box. A direct topology call can bypass the DAG."""
+    output = out_dir / f"{output_name}.pdb"
+    with TemporaryDirectory(dir=out_dir) as staging:
+        stage = Path(staging)
+        candidate = stage / "candidate.pdb"
+        yield candidate
+        # A FORCED pack is diagnostic only, and must still be readable
+        # after the candidate and staging directory have gone away.
+        if forced := result.pop("forced_output_file", None):
+            diagnostic = output.with_suffix(".pdb_FORCED")
+            result["forced_output_file"] = str(Path(forced).replace(diagnostic))
+        if not result.get("success"):
+            return
+        if not result.get("box_dimensions"):
+            raise ValueError("Explicit solvation did not produce box dimensions")
+        box = _write_box_dimensions_json(stage, result["box_dimensions"])
+        if box is None:
+            raise OSError("Could not save box_dimensions.json")
+        result.update(output_file=str(output), box_dimensions_file=str(out_dir / box.name))
+        _write_solvation_metadata(stage, result)
+
+        # The public PDB is the commit point. No previous run's artifacts
+        # should exist in a fresh direct-call directory or a new solv node.
+        sidecars = (box, stage / "solvation_metadata.json")
+        for path in (output, *(out_dir / src.name for src in sidecars)):
+            if path.exists() or path.is_symlink():
+                raise FileExistsError(f"Refusing to replace an existing solvation artifact: {path}")
+        published = []
+        try:
+            for src in sidecars:
+                published.append(src.replace(out_dir / src.name))
+            candidate.replace(output)
+        except OSError:
+            for path in published:
+                path.unlink(missing_ok=True)
+            raise
+
+
+@contextmanager
+def _solvation_errors(result: dict):
+    """A failed pack or failed publication cannot supply a topology input."""
+    try:
+        yield
+    except Exception as exc:
+        result["success"] = False
+        message = f"Error during solvation: {type(exc).__name__}: {exc}"
+        result["errors"].append(message)
+        logger.error(message)
+        if "timeout" in str(exc).lower():
+            result["errors"].append("Hint: Solvation timed out. Try reducing box size or simplifying the structure.")
+    finally:
+        if not result.get("success"):
+            result["output_file"] = None
+            result.pop("box_dimensions_file", None)
+            result.pop("output_pdb_sha256", None)
+            result.pop("packmol_primary_output_file", None)
+
+
 def _solvate_with_openmm(
     pdb_path: Path,
     result: dict,
@@ -178,7 +239,7 @@ def _solvate_with_openmm(
     result["output_dir"] = str(out_dir)
     output_file = out_dir / f"{output_name}.pdb"
 
-    try:
+    with _solvation_errors(result):
         if kept_waters:
             lines = pdb_path.read_text().splitlines(keepends=True)
             _normalize_solute_waters(lines)
@@ -248,46 +309,21 @@ def _solvate_with_openmm(
                 "crystal waters as its leading records")
             return result
 
-        # Direct topology calls can read a PDB even without a completed DAG
-        # node. Publish it last, after verifying the prefix and writing the
-        # matching box and water record, never as an unaudited intermediate.
-        with TemporaryDirectory(dir=out_dir) as staging:
-            stage = Path(staging)
-            candidate = stage / "candidate"
+        with _solvation_output(out_dir, output_name, result) as candidate:
             candidate.write_text(restored if restored is not None else written)
-            box_dims = extract_box_size_from_cryst1(str(candidate))
-            if not box_dims:
-                result["errors"].append("OpenMM fallback solvation did not produce box_dimensions")
-                return result
-            box = _write_box_dimensions_json(stage, box_dims)
-            if box is None:
-                result["errors"].append("OpenMM fallback: failed to persist box_dimensions.json")
-                return result
-            completed = {
-                **result,
+            result.update({
                 "success": True,
-                "output_file": str(output_file),
-                "box_dimensions": box_dims,
-                "box_dimensions_file": str(out_dir / box.name),
+                "box_dimensions": extract_box_size_from_cryst1(str(candidate)),
                 "statistics": {
                     "total_atoms": count_atoms_in_pdb(str(candidate)),
                     "method": "openmm_fallback",
                 },
                 "ion_counts": _count_requested_ions(candidate, salt_c, salt_a),
                 "warnings": [*result["warnings"], "Used OpenMM fallback (packmol-memgen not available)"],
-            }
-            _record_waters(completed, pdb_path, candidate, kept_waters or set())
-            _write_solvation_metadata(stage, completed)
-            for sidecar in (box, stage / "solvation_metadata.json"):
-                sidecar.replace(out_dir / sidecar.name)
-            candidate.replace(output_file)
-            result.update(completed)
-        logger.info(f"OpenMM solvation complete: {output_file}")
-
-    except Exception as e:
-        result["success"] = False
-        result["errors"].append(f"OpenMM solvation failed: {type(e).__name__}: {e}")
-        logger.error(f"OpenMM solvation error: {e}")
+            })
+            _record_waters(result, pdb_path, candidate, kept_waters or set())
+        if result["success"]:
+            logger.info(f"OpenMM solvation complete: {output_file}")
 
     return result
 
@@ -357,7 +393,7 @@ def solvate_structure(
                        first tries ``saltcon`` and automatically retries once
                        with the override only when neutralization needs a
                        higher ion concentration than requested.
-        overwrite: Overwrite existing output files (default: True)
+        overwrite: Let packmol-memgen overwrite its working files (default: True)
         notprotonate: Do not re-run Reduce protonation (default: True). The
                       prepared input is already protonated, and its Amber
                       residue names are still used to determine charge.
@@ -497,6 +533,17 @@ def solvate_structure(
                 blocked,
                 default_error="solvate_structure node execution context invalid",
             )
+
+    if not output_name or Path(output_name).name != output_name:
+        from mdclaw._node import fail_node_from_result
+
+        blocked = create_validation_error(
+            "output_name", "The solvated PDB and its water record must share a directory.",
+            expected="A base name without a directory", actual=str(output_name),
+            code="invalid_parameter_value",
+        )
+        blocked["next_action"] = "Use a base name such as --output-name solvated."
+        return fail_node_from_result(job_dir, node_id, blocked)
 
     if water_model is None:
         blocked = water_model_required_result(
@@ -710,10 +757,12 @@ def solvate_structure(
         out_dir = create_unique_subdir(base_dir, "solvate")
     result["output_dir"] = str(out_dir)
 
-    # Copy input file to output directory
-    input_copy = out_dir / pdb_path.name
+    # Keep input copies separate even when the input PDB has the output name.
+    inputs = out_dir / "inputs"
+    inputs.mkdir(exist_ok=True)
+    input_copy = inputs / pdb_path.name
     shutil.copy(pdb_path, input_copy)
-    packmol_input = out_dir / f"{pdb_path.stem}.packmol.pdb"
+    packmol_input = inputs / f"{pdb_path.stem}.packmol.pdb"
     _write_packmol_safe_solute(input_copy, packmol_input)
 
     auto_charge_delta_report = {
@@ -854,11 +903,8 @@ def solvate_structure(
         "lipid": lipid_charge_delta_report.get("forcefield_xml"),
     }
 
-    # Output file
-    output_file = out_dir / f"{output_name}.pdb"
     packlog = out_dir / f"{output_name}_packmol"
-
-    try:
+    with _solvation_errors(result), _solvation_output(out_dir, output_name, result) as output_file:
         # Build packmol-memgen command
         args = [
             '--solvate',
@@ -975,7 +1021,8 @@ def solvate_structure(
             output_name=output_name,
             proc_result=proc_result,
             result=result,
-            success_message="Successfully solvated structure",
+            success_message="Packed solvation candidate",
+            persist_box=False,
         )
         if result.get("success") and output_file.exists():
             diagnostics = _packmol_memgen_diagnostics(
@@ -1011,34 +1058,11 @@ def solvate_structure(
                 if large:
                     result["warnings"].append(large)
 
-    except Exception as e:
-        result["success"] = False
-        error_msg = f"Error during solvation: {type(e).__name__}: {str(e)}"
-        result["errors"].append(error_msg)
-        logger.error(error_msg)
-        
-        if "timeout" in str(e).lower():
-            result["errors"].append("Hint: Solvation timed out. Try reducing box size or simplifying the structure.")
-    
-    # Save metadata
-    try:
-        _write_solvation_metadata(out_dir, result)
-    except OSError as exc:
-        result["success"] = False
-        result["errors"].append(f"Could not save solvation metadata: {exc}")
-
     # Node state update
     if _node_mode:
         from mdclaw._node import complete_node, fail_node, update_job_summaries
         if result.get("success"):
             _box = result.get("box_dimensions", {})
-            if not _box:
-                result["success"] = False
-                result["errors"].append(
-                    "Explicit solvation completed but box_dimensions could not be extracted"
-                )
-                fail_node(job_dir, node_id, errors=result.get("errors", []), code=result.get("code"))
-                return result
             complete_node(job_dir, node_id,
                 artifacts={
                     "solvated_pdb": f"artifacts/{output_name}.pdb",

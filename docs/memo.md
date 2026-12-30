@@ -14,6 +14,55 @@ add the correction and say what it overturns.
 ---
 
 
+## 2026-12-30 — Resolve the nine findings from the tenth crystal-water review
+
+The same 82 new cases ran against `19e48aad` and the revised tree. The
+earlier version failed 68 cases across all nine findings and passed 14
+controls. The revised tree passed all 82. Two independent reviewers also
+replayed the reported failure scenarios.
+
+- Metal-site protonation now follows the selected metal and donor positions,
+  component labels, insertion codes and retained ranges. In the Zn test,
+  the higher-occupancy distant site alone, both alternate positions, and
+  exclusion of the near site across a TER boundary all gave three CYS
+  residues and an estimated solute charge of +2 e. Keeping the near site
+  alone gave three CYM residues and −1 e. Water records identify the metal
+  by its unique source ID even when author numbers repeat.
+- Assembly copies receive distinct ligand IDs and files, including when the
+  author chain name is reused. Validate mmCIF charges before conversion
+  so that 258 and −254 cannot wrap to +2 and 256 cannot appear missing.
+- Both solvation backends publish the PDB after writing the box and water
+  records. Injecting a metadata write error during a real TIP3P Packmol
+  run left no public PDB. The successful control passed TIP3P to Amber.
+- Only the CLI invocation that sealed a node can publish its terminal
+  result or enrich the failure evidence. A simulated Slurm registration
+  failure and cancellation timeout left all three array tasks revoked,
+  including the last task whose registration never began.
+- Study plan reads and writes share validation. An empty plan blocks prep.
+  A valid custom plan may omit `workflow_steps`. Restore the plan before
+  retrying a pending prep or branching from the parent of a failed worker.
+
+Fresh 8FNS prep from PDB and mmCIF agreed on all retained IDs and oxygen
+coordinates, eight by default and 167 with `--keep-waters all`. The OPC
+run used the default 12-6 and explicit 12-6-4 models. Both ran through
+min and short OpenCL eq with 10,000 NVT and 10,000 NPT steps at 4 fs
+and seed 1. At all 36 site observations from source through eq, the four
+Nd shells within 3.2 Å retained 7+2, 7+2, 7+2 and 8+2 protein and water
+oxygens. All eight waters kept their original sites. The restraints covered
+778 protein atoms and four ions. The earlier exchange at Nd 202 did not
+recur in this run. Its cause remains unresolved.
+
+The non-slow suite across 206 modules passed 3,867 tests with 18 skips
+and 153 deselections. The macOS Slurm path assertion failed and the
+Molstar MCP module lacked `mcp` at collection. Both reproduced on local
+main. A separate local runtime with MCP 1.25.0 instead of the pinned
+1.30.0 failed both resource reads and lacked the Pixi environment for
+the wrapper on both revisions. Five additional slow OPC and alchemical
+tests passed. Ruff, CLI discovery and all 541 guardrail codes checked out.
+
+---
+
+
 ## 2026-12-30 — Resolve the eight findings from the ninth crystal-water review
 
 The same 75 cases ran against `3d9c1713` and the revised tree. The earlier

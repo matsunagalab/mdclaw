@@ -32,7 +32,7 @@ from pathlib import Path
 
 sys.path.append(os.path.dirname(os.path.dirname(__file__)))
 from mdclaw._common import setup_logger  # noqa: E402
-from mdclaw.structure.source_io import read_source_structure  # noqa: E402
+from mdclaw.structure.source_io import read_source_structure, solute_altlocs  # noqa: E402
 
 logger = setup_logger(__name__)
 
@@ -73,7 +73,7 @@ THIOLATE_STATE = "CYM"
 
 def detect_metal_sites(structure_path: Path,
                        cutoff: float = METAL_LIGAND_ANGSTROM,
-                       select_chains=None) -> list[dict]:
+                       select_chains=None, *, donor_labels: set[str] | None = None) -> list[dict]:
     """Every metal ion and the side chains that ligate it.
 
     Read-only.  Each site carries its ligands, the protonation states this
@@ -84,11 +84,17 @@ def detect_metal_sites(structure_path: Path,
     deposit's other copies are not in the system being built: 6W9C carries three
     of them plus a second zinc shared between all three at Cys270, and without
     the filter every copy's cysteines would be assigned.
+
+    During prep, ``donor_labels`` restricts donors to the split protein
+    components. Use the same label assignment and alternate positions as
+    split_molecules so reusing an author chain or number does not join sites.
+    The caller still needs sites on omitted metals for selection warnings.
     """
     selected = set(select_chains) if select_chains is not None else None
     sites: list[dict] = []
     try:
         structure, _ = read_source_structure(Path(structure_path))
+        structure.setup_entities()
         model = structure[0]
 
         donors = []
@@ -96,11 +102,22 @@ def detect_metal_sites(structure_path: Path,
             for residue in chain:
                 if selected is not None and chain.name not in selected:
                     continue
-                for name in SIDECHAIN_DONORS.get(residue.name.strip().upper(), ()):
-                    atom = residue.find_atom(name, "*")
-                    if atom is not None:
-                        donors.append((chain.name, residue.seqid.num,
-                                       residue.name.strip().upper(), name, atom.pos))
+                if donor_labels is not None and residue.subchain not in donor_labels:
+                    continue
+                resname = residue.name.strip().upper()
+                names = SIDECHAIN_DONORS.get(resname)
+                if not names:
+                    continue
+                positions = solute_altlocs(residue)
+                seen = set()
+                for atom in residue:
+                    if atom.name in names and atom.altloc in positions and atom.name not in seen:
+                        seen.add(atom.name)
+                        donors.append((atom.pos, {
+                            "chain": chain.name, "source_label_asym_id": residue.subchain,
+                            "resnum": residue.seqid.num, "icode": residue.seqid.icode.strip(),
+                            "resname": resname, "atom": atom.name,
+                        }))
 
         for chain in model:
             for residue in chain:
@@ -108,31 +125,33 @@ def detect_metal_sites(structure_path: Path,
                     continue
                 for atom in residue:
                     element = (atom.element.name or "").strip().upper()
-                    if element not in METAL_ELEMENTS:
+                    if element not in METAL_ELEMENTS or atom.altloc not in solute_altlocs(residue):
                         continue
                     ligands = []
-                    for donor_chain, resnum, resname, name, pos in donors:
+                    for pos, donor in donors:
                         distance = atom.pos.dist(pos)
                         if distance <= cutoff:
-                            ligands.append({
-                                "chain": donor_chain, "resnum": resnum,
-                                "resname": resname, "atom": name,
-                                "distance_angstrom": round(distance, 2),
-                            })
+                            ligands.append({**donor, "distance_angstrom": round(distance, 2)})
                     if not ligands:
                         continue
                     ligands.sort(key=lambda item: item["distance_angstrom"])
-                    sites.append(_classify(
+                    site = _classify(
                         element, chain.name, residue.seqid.num, ligands,
                         resname=residue.name.strip().upper(),
                         icode=str(residue.seqid.icode or "").strip(),
-                    ))
+                    )
+                    site["source_label_asym_id"] = residue.subchain
+                    sites.append(site)
     except Exception as exc:                                        # noqa: BLE001
         logger.warning(
             f"Metal site detection failed on {structure_path}: {type(exc).__name__}: "
             f"{exc}; metal-bound cysteines will keep whatever state pdb2pqr assigns")
         return []
     return sites
+
+
+def _donor_key(record):
+    return (record.get("source_label_asym_id"), record["chain"], record["resnum"], record.get("icode", ""))
 
 
 def _classify(element: str, chain: str, resnum: int, ligands: list[dict],
@@ -142,7 +161,7 @@ def _classify(element: str, chain: str, resnum: int, ligands: list[dict],
                    and ligands[0]["distance_angstrom"] <= METAL_CORE_ANGSTROM)
     assigned, deferred, seen = [], [], set()
     for ligand in ligands:
-        key = (ligand["chain"], ligand["resnum"])
+        key = _donor_key(ligand)
         if key in seen:                      # His offers two nitrogens; one site
             continue
         seen.add(key)
@@ -151,7 +170,8 @@ def _classify(element: str, chain: str, resnum: int, ligands: list[dict],
         if established and ligand["resname"] in ("CYS", "CYM"):
             assigned.append({
                 "chain": ligand["chain"], "resnum": str(ligand["resnum"]),
-                "state": THIOLATE_STATE,
+                "source_label_asym_id": ligand["source_label_asym_id"],
+                "icode": ligand["icode"], "state": THIOLATE_STATE,
                 "reason": (f"ligates {element}{resnum} at "
                            f"{ligand['distance_angstrom']} A"),
             })
@@ -189,7 +209,7 @@ def protonation_states_for_metal_sites(sites: list[dict]) -> list[dict]:
     out, seen = [], set()
     for site in sites:
         for state in site["protonation_states"]:
-            key = (state["chain"], state["resnum"])
+            key = _donor_key(state)
             if key in seen:
                 continue
             seen.add(key)

@@ -67,10 +67,14 @@ signature, update the relevant section here and the matching skill examples.
   an author identifier, prep preserves PDB TER boundaries and mmCIF
   `label_asym_id` and also records the index to distinguish the sites.
   Inspection and splitting resolve these partitions before grouping by
-  author chain. Separate metal sites with the same author ID receive
-  distinct ion files and an `@<chain_id>` suffix on the inspection ID.
-  For alternate positions of a single metal, splitting and water clash
-  checks use the same ordering by occupancy, B factor and altloc label.
+  author chain. When separate ions or ligands share an author ID, each
+  copy gets a distinct file and an `@<chain_id>` suffix on its inspection
+  ID. Use the full ID to select or exclude that copy. Ligand member IDs
+  retain this distinction when covalently bonded residues are grouped.
+  Splitting, metal-site protonation and water clash checks choose the
+  same metal position by occupancy, B factor and altloc label. Only
+  selected metal sites can drive a thiolate assignment. The assignment
+  follows the protein label and residue number including insertion code.
   A recognized four-column PDB water name such as TIP3 keeps its fourth
   character in the residue name and the following column as the chain ID.
   Prep preserves the formal charge of each retained ion through splitting
@@ -86,7 +90,10 @@ signature, update the relevant section here and the matching skill examples.
   agree. Direct solvation and topology calls also recognize a single digit
   in the PDB charge field, including an explicit zero. A malformed field
   on a selected ion survives model and assembly conversion as an invalid
-  declaration. Duplicate ion records without distinct altloc labels and
+  declaration. Prep checks the original mmCIF integer before conversion
+  to Gemmi's signed byte and the single-digit PDB charge field. This
+  prevents an out-of-range value such as 258 from becoming +2.
+  Duplicate ion records without distinct altloc labels and
   charged aliases with an unresolved element also fail validation. A conflict leaves
   the node pending with
   `unsupported_ion_for_water_model`. Check the source oxidation state
@@ -94,7 +101,9 @@ signature, update the relevant section here and the matching skill examples.
   Prep excludes waters with no occupied position (`zero_occupancy`), adds
   two H atoms per retained O and appends WAT residues to the prepared PDB.
   `crystal_waters.json` records author and merged IDs, oxygen positions,
-  altloc, occupancy, B factor, exclusions and reasons. Results and metadata
+  altloc, occupancy, B factor, exclusions and reasons. For a metal contact,
+  `metal.source_unique_id` identifies the ion in `chain_identity_map.json`
+  even when multiple sites share an author number. Results and metadata
   show up to 50 per list. Keep the PDB and its record together. Direct
   `prepare_complex` calls write the record beside each `merge[_N]/merged.pdb`.
   Direct mutations and phosphorylation use a fresh PDB name (`_2`,
@@ -120,9 +129,11 @@ signature, update the relevant section here and the matching skill examples.
   study permits it. If the plan or a fixed solvent prevents retention on such
   a node, create a new prep with compatible conditions.
   After a study moves, its local plan under the study root takes precedence
-  over a cached absolute path. An unreadable linked plan blocks prep with
-  `study_plan_invalid` even when the job already records a solvent regime.
-  Restore the plan and retry the pending node. Both free-energy builders
+  over a cached absolute path. An unreadable or invalid linked plan blocks
+  prep with `study_plan_invalid` even when the job already records a solvent
+  regime. Restore the plan. Retry a pending prep in place. If a submitted
+  worker has already failed, use the returned `create_node` command to make
+  a new prep from the same parent. Both free-energy builders
   refuse retained waters before starting. Branch a fresh prep with
   `--keep-waters none` from the original source, repeat any preparation
   steps that derived the intended system, and solvate that branch.
@@ -333,8 +344,10 @@ signature, update the relevant section here and the matching skill examples.
   point) to prevent unrecorded waters from entering the box as solute.
   Both writers identify water by residue name and composition and normalize
   retained waters to WAT. A non-water residue establishes the translation
-  used to verify the retained sites. The OpenMM fallback publishes the PDB
-  only after verifying the solute and writing the box and water records.
+  used to verify the retained sites. Both Packmol and the OpenMM fallback
+  publish the PDB only after verifying the solute and writing the box and
+  water records. Use a base name for `--output-name` so all three files
+  share a directory. A failed publication returns no `output_file`.
   The OpenMM fallback uses Amber water files for TIP3P, TIP4P-Ew and
   SPC/E. It matches each standard monatomic ion by template name before
   adding extra particles and again before solvation to preserve charge
@@ -1622,8 +1635,11 @@ optional DCD after connection. See [deployment](../agents/deployment.md#molstar-
   from a dead submission (drops `slurm_*` metadata, status -> `pending`, writes
   a `slurm_metadata_cleared` event; `slurm_job_still_active` while squeue lists
   the job). The node retains all cleared and rolled-back execution IDs in
-  `cleared_slurm_job_ids`. A late worker remains blocked across further
-  releases unless a new submission explicitly registers its ID.
+  `cleared_slurm_job_ids`. If Slurm issued an ID but registration failed
+  partway through, releasing each reservation also revokes the issued
+  worker ID. This includes unstamped array tasks (`parent_task`) and the
+  shared job ID of an MPS group. A late worker remains blocked across
+  further releases unless a new submission explicitly registers its ID.
   `--abandon [--reason]` seals a never-run `pending` node without a
   SLURM job or live children as `failed` / `node_abandoned`
   (`node_abandon_refused` otherwise).
@@ -1656,8 +1672,9 @@ optional DCD after connection. See [deployment](../agents/deployment.md#molstar-
   persist and inspect a lightweight scientific-question-to-MD-plan record
   (`plan` is the stored record, so the plan body is `plan.plan`; `job_ids` is
   the flat list of declared jobs; an existing plan id without `overwrite`
-  is `study_plan_exists`). The
-  plan is study-level intent only; job DAGs remain the execution source of truth.
+  is `study_plan_exists`). Reading and writing use the same validator.
+  A plan requires `question`, `md_goal`, `jobs`, `analysis` and `decision`.
+  Custom plans can omit `workflow_steps`. Job DAGs own execution state.
 - `record_study_log(...)`: append study-level JSONL logs behind a
   `--record-type` selector (`decision` / `question` / `token_usage`). Merges the
   former `record_study_decision` / `record_study_question` / `record_token_usage`

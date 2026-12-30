@@ -96,7 +96,7 @@ def record_study_plan(
 
 
 def get_study_plan(study_dir: str, plan_id: Optional[str] = None) -> dict:
-    """Read a persisted study plan without inspecting job DAG state."""
+    """Read a study plan using the same validation as record_study_plan."""
     result: dict[str, Any] = {
         "success": False,
         "study_dir": None,
@@ -113,12 +113,21 @@ def get_study_plan(study_dir: str, plan_id: Optional[str] = None) -> dict:
             result["errors"].append(f"study plan not found at {plan_file}")
             return result
         data = json.loads(plan_file.read_text())
+        plan = data.get("plan") if isinstance(data, dict) else None
+        errors = _validate_study_plan(plan)
+        if errors:
+            result.update({
+                "code": "study_plan_invalid",
+                "errors": errors,
+                "next_action": "Restore the plan or correct the reported fields with record_study_plan.",
+            })
+            return result
         result.update({
             "success": True,
             "study_dir": str(sd),
             "plan_file": str(plan_file),
             "plan": data,
-            "job_ids": _plan_job_ids(data.get("plan") if isinstance(data, dict) else {}),
+            "job_ids": _plan_job_ids(plan),
         })
         return result
     except Exception as exc:  # noqa: BLE001

@@ -314,6 +314,23 @@ def _branch_recovery(job_dir, node_type, parents, action) -> dict:
     }
 
 
+def preflight_recovery(job_dir, node_id, action: str) -> dict:
+    """Match a correctable refusal to record_node_failure(keep_pending=True).
+
+    The stage holds its validation reservation here. Only an unstarted,
+    pending node survives the refusal. A submitted worker needs a sibling
+    even if the tool has not yet called begin_node.
+    """
+    from mdclaw.node.io import _read_node_json
+
+    node = _read_node_json(job_dir, node_id) if job_dir and node_id else None
+    if not node:
+        return {"next_action": action}
+    if node["status"] == "pending":
+        return {"next_action": f"{action} Retry this pending node."}
+    return _branch_recovery(job_dir, node["node_type"], node["parent_node_ids"], action)
+
+
 def refusal_recovery(job_dir, node, *, bundle=None) -> dict:
     """Rebuild a refusal's remedy in the current job, including sealed workers."""
     if node.get("status") == "pending":

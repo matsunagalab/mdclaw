@@ -83,8 +83,9 @@ def _read_structure(path: Path, model_index: int = 0):
     if not 0 <= model_index < len(structure):
         raise ValueError(f"model_index {model_index} outside 0..{len(structure) - 1}")
 
-    mark_charge_declarations(path, structure[model_index], block=block, model_index=model_index)
-    if block is not None:
+    if block is None:
+        mark_pdb_charge_declarations(path, structure[model_index], model_index=model_index)
+    else:
         # Assembly operations act on complete author chains. Join the parts
         # only after Gemmi has built distinct residues for each label ID.
         structure.merge_chain_parts()
@@ -214,7 +215,7 @@ def _write_structure(structure, out_file: Path, *, source_block=None) -> None:
             if flag == "0":
                 charges[i] = "0"
         if "!" in flags:
-            # mmCIF formal charges must be integers. Record malformed PDB
+            # mmCIF formal charges must be integers. Record invalid source
             # declarations separately so a converted candidate remains readable
             # and validation can still apply to just the selected components.
             ids = block.find_values("_atom_site.id")
@@ -402,7 +403,7 @@ def generate_biological_assembly_candidates(
     }
 
 
-def mark_charge_declarations(path: Path, model, *, block=None, model_index: int = 0) -> None:
+def mark_pdb_charge_declarations(path: Path, model, *, model_index: int = 0) -> None:
     """Preserve declarations Gemmi would conflate with an unspecified charge.
 
     Gemmi copies the atom flag through chain merging, model selection and
@@ -410,33 +411,6 @@ def mark_charge_declarations(path: Path, model, *, block=None, model_index: int 
     retained ions are validated, after component selection.
     """
     import gemmi
-
-    from mdclaw.structure.crystal_waters import read_source_cif
-
-    if block is not None:
-        charges = block.find_values("_atom_site.pdbx_formal_charge")
-        flags = {i: "0" for i, field in enumerate(charges, 1)
-                 if gemmi.cif.as_number(gemmi.cif.as_string(field)) == 0}
-        invalid = set(block.find_values("_mdclaw_invalid_charge.atom_site_id"))
-        ids = block.find_values("_atom_site.id")
-        if invalid:
-            flags.update({i: "!" for i, atom_id in enumerate(ids, 1) if atom_id in invalid})
-        if not flags:
-            return
-        # Read a parallel model with source row numbers as its atom serials.
-        # This works even if the original atom IDs are not unique integers.
-        original = list(ids)
-        for i in range(len(ids)):
-            ids[i] = str(i + 1)
-        try:
-            structure = read_source_cif(block)
-        finally:
-            for i, value in enumerate(original):
-                ids[i] = value
-        for site, row in zip(model.all(), structure[model_index].all(), strict=True):
-            if row.atom.serial in flags:
-                site.atom.flag = flags[row.atom.serial]
-        return
 
     def key(cra):
         atom = cra.atom

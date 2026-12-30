@@ -27,7 +27,7 @@ from mdclaw.chemistry_constants import (
     water_resnames,
 )
 
-from mdclaw.structure.source_io import solute_altlocs
+from mdclaw.structure.source_io import read_source_cif, solute_altlocs
 
 KEEP_WATERS_MODES = ("none", "metal-site", "all")
 DEFAULT_KEEP_WATERS = "metal-site"
@@ -122,13 +122,13 @@ def planned_route_without_waters(job_dir: Optional[str]) -> Optional[str]:
     if not path.is_file() and not plan_id:
         return route
     stored = get_study_plan(str(study), plan_id=plan_id)
-    data = stored.get("plan")
-    if not isinstance(data, dict) or not isinstance(data.get("plan"), dict):
-        raise ValueError(f"Cannot determine the solvent route from the study plan at {path}.")
+    if not stored["success"]:
+        errors = " ".join(stored["errors"])
+        raise ValueError(f"Cannot determine the solvent route from the study plan at {path}. {errors}")
     # A cached regime determines precedence, but cannot validate its linked plan.
     if route:
         return route
-    plan = data["plan"]
+    plan = stored["plan"]["plan"]
     # Custom plans may give a step count. Only a list of job steps can
     # identify a free-energy route.
     steps = plan.get("workflow_steps")
@@ -162,18 +162,22 @@ def resolve_keep_waters(requested: Optional[str], *, solvent_type: Optional[str]
     steps aside for a route that cannot carry the waters, with a note. A
     request for waters on such a route is refused instead.
     """
+    from mdclaw.node.failure import preflight_recovery
+
     mode = normalize_keep_waters(requested)
     if mode is not None and mode not in KEEP_WATERS_MODES:
         from mdclaw._common import create_choice_error
 
         error = create_choice_error("keep_waters", requested, KEEP_WATERS_MODES)
-        error["next_action"] = "Retry the pending node with --keep-waters none, metal-site or all."
+        error.update(preflight_recovery(job_dir, node_id, "Use --keep-waters none, metal-site or all."))
         return {"refusal": error}
     try:
         planned = planned_route_without_waters(job_dir)
     except ValueError as exc:
-        return {"refusal": {"code": "study_plan_invalid", "message": str(exc), "errors": [str(exc)],
-                            "next_action": "Restore the study plan JSON object and retry this pending prep."}}
+        return {"refusal": {
+            "code": "study_plan_invalid", "message": str(exc), "errors": [str(exc)],
+            **preflight_recovery(job_dir, node_id, "Restore the study plan before running prepare_complex."),
+        }}
     dry = ("implicit", "vacuum")
     fixed_solvent = fixed_mode = None
     declared = {}
@@ -299,33 +303,6 @@ def _deposit_structure(path: Path):
         return read_source_pdb(path, split_chain_on_ter=True)
 
     return read_source_cif(gemmi.cif.read(str(path))[0])
-
-
-def read_source_cif(block):
-    """Partition by both chain IDs so Gemmi cannot pool distinct label sites."""
-    import gemmi
-
-    # Keep the original block available for sequence tables and charge lookup.
-    authors = block.find_values("_atom_site.auth_asym_id")
-    labels = block.find_values("_atom_site.label_asym_id")
-    original = list(authors)
-    chains = {}
-    for row, (author, label) in enumerate(zip(authors, labels)):
-        key = (gemmi.cif.as_string(author), gemmi.cif.as_string(label))
-        if key not in chains:
-            chains[key] = str(len(chains))
-        authors[row] = chains[key]
-    try:
-        structure = gemmi.make_structure_from_block(block)
-    finally:
-        for row, author in enumerate(original):
-            authors[row] = author
-    if chains:
-        names = {name: author or label for (author, label), name in chains.items()}
-        for model in structure:
-            for chain in model:
-                chain.name = names[chain.name]
-    return structure
 
 
 def _read_deposit(structure_file: str | Path) -> tuple[list[dict], list[tuple[float, float, float]]]:

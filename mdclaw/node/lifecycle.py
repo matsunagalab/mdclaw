@@ -6,6 +6,7 @@ import logging
 import os
 import shlex
 from contextlib import contextmanager
+from contextvars import ContextVar
 from functools import partial, wraps
 from datetime import datetime, timezone
 from pathlib import Path
@@ -35,6 +36,27 @@ class NodeAlreadyRunningError(RuntimeError):
 # This process's owner heartbeats, by (job_dir, node_id); stopped when the
 # node reaches a terminal status.
 _HEARTBEATS: dict = {}
+
+
+# A process can run multiple CLI commands and a worker can finish after a
+# competing command's preflight. Capture the actual seals at the locked write,
+# independent of error codes, process IDs and the lifetime of owner.json.
+_INVOCATION_SEALS: ContextVar[Optional[set[Path]]] = ContextVar("invocation_seals", default=None)
+
+
+@contextmanager
+def track_node_seals():
+    """Track terminal transitions only for the duration of one invocation."""
+    token = _INVOCATION_SEALS.set(set())
+    try:
+        yield
+    finally:
+        _INVOCATION_SEALS.reset(token)
+
+
+def sealed_by_this_invocation(job_dir: str, node_id: str) -> bool:
+    seals = _INVOCATION_SEALS.get()
+    return seals is not None and (Path(job_dir) / "nodes" / node_id).resolve() in seals
 
 
 def _sealed_node_error(data: dict) -> "NodeSealedError":
@@ -1247,6 +1269,9 @@ def _apply_status(
             else:
                 data[key] = value
         _atomic_write_json(node_json, data)
+        seals = _INVOCATION_SEALS.get()
+        if seals is not None and canonical_status in TERMINAL_NODE_STATUSES:
+            seals.add(node_dir.resolve())
 
         jd = Path(job_dir)
         with file_lock(jd / "progress.lock"):

@@ -105,6 +105,7 @@ def _record_packmol_memgen_output(
     success_message: str,
     allow_forced_output: bool = False,
     allow_imperfect_primary_output: bool = False,
+    persist_box: bool = True,
 ) -> None:
     """Record output artifacts and diagnostics for packmol-memgen based tools."""
     diagnostics = _packmol_memgen_diagnostics(
@@ -160,12 +161,13 @@ def _record_packmol_memgen_output(
     if box_info:
         result["box_dimensions"] = box_info
         logger.info(f"Box dimensions: {box_info['box_a']:.2f} x {box_info['box_b']:.2f} x {box_info['box_c']:.2f} Å")
-        box_json_path = _write_box_dimensions_json(out_dir, box_info)
-        if box_json_path is None:
-            result["warnings"].append("Could not save box_dimensions.json")
-        else:
-            result["box_dimensions_file"] = str(box_json_path)
-            logger.info(f"Saved box dimensions to {box_json_path}")
+        if persist_box:
+            box_json_path = _write_box_dimensions_json(out_dir, box_info)
+            if box_json_path is None:
+                result["warnings"].append("Could not save box_dimensions.json")
+            else:
+                result["box_dimensions_file"] = str(box_json_path)
+                logger.info(f"Saved box dimensions to {box_json_path}")
     else:
         result["warnings"].append("Could not extract box dimensions from output PDB or packmol input")
 

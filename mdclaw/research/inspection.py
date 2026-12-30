@@ -29,7 +29,7 @@ from mdclaw.selection_utils import (  # noqa: E402
     likely_additive_ligands,
 )
 from mdclaw.structure.source_io import (  # noqa: E402
-    distinguish_ion_sites, is_ion_site, read_source_structure, source_format,
+    distinguish_component_sites, is_ion_site, read_source_structure, source_format,
 )
 from mdclaw.structure.residue_range import compact_numbering, residue_numbering_summary  # noqa: E402
 
@@ -608,7 +608,7 @@ def inspect_molecules(
                 )
             chains_info.append(chain_info)
 
-        distinguish_ion_sites(chains_info)
+        distinguish_component_sites(chains_info)
         result["chains"] = chains_info
         # The short per-chain numbering that survives --output brief (chains
         # itself is cut from a multi-chain entry's default output).

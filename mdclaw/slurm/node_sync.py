@@ -274,8 +274,15 @@ def _clear_slurm_submission_intent(
     job_dir: str,
     node_id: str,
     submission_intent_id: str,
+    *,
+    submitted_job_id: Optional[str] = None,
 ) -> None:
-    """Remove a pending submission reservation if it still belongs to us."""
+    """Release our reservation, revoking any issued worker in the same write.
+
+    Once sbatch returns a job ID, all reserved slots can start even if the
+    submitter never reached their stamp or scancel lost its answer. Array
+    slots have distinct execution IDs, while MPS slots share one.
+    """
     node_dir = Path(job_dir).resolve() / "nodes" / node_id
     node_json = node_dir / "node.json"
     if not node_json.exists():
@@ -287,6 +294,10 @@ def _clear_slurm_submission_intent(
         metadata = data.setdefault("metadata", {})
         if metadata.get("slurm_submission_intent_id") != submission_intent_id:
             return
+        if submitted_job_id:
+            task = metadata.get("slurm_array_task_id")
+            worker_id = f"{submitted_job_id}_{task}" if task is not None else submitted_job_id
+            _retire_slurm_job(metadata, worker_id)
         for key in _SLURM_SUBMISSION_INTENT_KEYS:
             metadata.pop(key, None)
         # Array and MPS submissions store the slot during reservation so a

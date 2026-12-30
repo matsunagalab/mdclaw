@@ -1,5 +1,6 @@
 """Shared format detection and coordinate input for source consumers."""
 
+import re
 from pathlib import Path
 
 from mdclaw.chemistry_constants import is_standard_bare_ion_resname
@@ -23,7 +24,7 @@ def read_source_structure(path: Path, *, preserve_partitions: bool = False):
     """
     import gemmi
 
-    from mdclaw.structure.crystal_waters import read_source_cif, read_source_pdb
+    from mdclaw.structure.crystal_waters import read_source_pdb
 
     if source_format(path) == "cif":
         block = gemmi.cif.read(str(path))[0]
@@ -36,13 +37,110 @@ def read_source_structure(path: Path, *, preserve_partitions: bool = False):
     return structure, block
 
 
-def distinguish_ion_sites(chains: list[dict]) -> None:
+def _cif_charge_fields(block) -> tuple[dict[int, str], dict[int, str]]:
+    """Return charge edits and validation flags by one-based source row.
+
+    Gemmi stores charge in a signed byte. A declared +258 can therefore
+    become +2, and +256 looks unspecified. The PDB intermediate accepts
+    only one digit and a sign. Check that domain before either conversion.
+    """
+    import gemmi
+
+    charges = block.find_values("_atom_site.pdbx_formal_charge")
+    edits, flags = {}, {}
+    for row, field in enumerate(charges, 1):
+        if field in {"?", "."}:
+            continue
+        # Parse the mmCIF integer syntax, including quotes and leading zeros,
+        # without first narrowing large integers to the library's byte field.
+        match = re.fullmatch(r"([+-]?)0*([0-9])", gemmi.cif.as_string(field))
+        if not match:
+            flags[row] = "!"
+            edits[row] = "?"
+            continue
+        charge = str(int(match[1] + match[2]))
+        if field != charge:
+            edits[row] = charge
+        if charge == "0":
+            flags[row] = "0"
+    # Candidates converted from PDB can carry malformed declarations.
+    invalid = set(block.find_values("_mdclaw_invalid_charge.atom_site_id"))
+    if invalid:
+        ids = block.find_values("_atom_site.id")
+        flags.update({i: "!" for i, atom_id in enumerate(ids, 1) if atom_id in invalid})
+    return edits, flags
+
+
+def _make_cif_structure(block):
+    """Preserve charge flags on individual atoms, including across model selection."""
+    import gemmi
+
+    edits, flags = _cif_charge_fields(block)
+    # Hide unrepresentable charges even for a coordinate-only projection.
+    # Reject them later, only if the corresponding ions are retained.
+    charges = block.find_values("_atom_site.pdbx_formal_charge")
+    original_charges = {i: charges[i - 1] for i in edits}
+    try:
+        for i, value in edits.items():
+            charges[i - 1] = value
+        structure = gemmi.make_structure_from_block(block)
+        if not flags:
+            return structure
+        # The input can reuse atom IDs, and Gemmi may reorder sites. A
+        # parallel read with row numbers gives an unambiguous assignment.
+        ids = block.find_values("_atom_site.id")
+        original_ids = list(ids)
+        try:
+            for i in range(len(ids)):
+                ids[i] = str(i + 1)
+            rows = gemmi.make_structure_from_block(block)
+        finally:
+            for i, value in enumerate(original_ids):
+                ids[i] = value
+    finally:
+        for i, value in original_charges.items():
+            charges[i - 1] = value
+    for model, row_model in zip(structure, rows, strict=True):
+        for site, row in zip(model.all(), row_model.all(), strict=True):
+            if row.atom.serial in flags:
+                site.atom.flag = flags[row.atom.serial]
+    return structure
+
+
+def read_source_cif(block):
+    """Partition by both chain IDs so Gemmi cannot pool distinct label sites."""
+    import gemmi
+
+    # Keep the original block available for sequence tables and charge lookup.
+    authors = block.find_values("_atom_site.auth_asym_id")
+    labels = block.find_values("_atom_site.label_asym_id")
+    original = list(authors)
+    chains = {}
+    for row, (author, label) in enumerate(zip(authors, labels)):
+        key = (gemmi.cif.as_string(author), gemmi.cif.as_string(label))
+        if key not in chains:
+            chains[key] = str(len(chains))
+        authors[row] = chains[key]
+    try:
+        structure = _make_cif_structure(block)
+    finally:
+        for row, author in enumerate(original):
+            authors[row] = author
+    if chains:
+        names = {name: author or label for (author, label), name in chains.items()}
+        for model in structure:
+            for chain in model:
+                chain.name = names[chain.name]
+    return structure
+
+
+def distinguish_component_sites(chains: list[dict]) -> None:
     """Disambiguate only colliding author IDs with the inspected site label."""
     from collections import Counter
 
-    ions = [chain for chain in chains if chain["chain_type"] == "ion"]
-    counts = Counter(chain["unique_id"] for chain in ions)
-    for chain in ions:
+    sites = [chain for chain in chains if chain.get("unique_id")]
+    counts = Counter(chain["unique_id"] for chain in sites)
+    for chain in sites:
         if counts[chain["unique_id"]] > 1:
             chain["unique_id"] += f"@{chain['chain_id']}"
 

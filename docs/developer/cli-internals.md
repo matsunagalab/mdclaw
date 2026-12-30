@@ -159,8 +159,11 @@ Every exit path of the CLI (success, refusal, crash) goes through
   residue pair).
 - Node tools also write the complete, ordered result to
   `<job_dir>/nodes/<node_id>/result.json` and report it as `result_file`.
-  A late or competing invocation leaves the original result and failure
-  evidence intact when the node has already run or another worker owns it.
+  The CLI tracks which nodes it sealed at the locked status update. Only
+  that invocation can enrich a terminal failure with its argv and exit code
+  or publish the terminal result. Publication rechecks ownership under
+  `node.lock` because the state may have changed since preflight. A local
+  refusal can still publish on an unclaimed pending node.
 - stderr carries WARNING and above by default (`MDCLAW_LOG_LEVEL` raises or
   lowers it; `--log-file` / `MDCLAW_LOG_FILE` writes INFO to a file). A
   heartbeat line `[mdclaw] <tool> still running after Ns` is written every

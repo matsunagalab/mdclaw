@@ -50,7 +50,7 @@ from mdclaw.selection_utils import (  # noqa: E402
 )
 from mdclaw.structure.residue_range import residue_numbering_summary  # noqa: E402
 from mdclaw.structure.source_io import (  # noqa: E402
-    distinguish_ion_sites, is_ion_site, read_source_structure, solute_altlocs, source_format,
+    distinguish_component_sites, is_ion_site, read_source_structure, solute_altlocs, source_format,
 )
 
 # Default working directory for prepare_complex when output_dir is not specified
@@ -675,8 +675,10 @@ def _inspect_molecules_impl(structure_file: str) -> dict:
                 )
             chains_info.append(chain_info)
 
+        # Assign the same IDs as inspect_molecules before folding bonded
+        # residues, so aliases still identify the correct assembly copy.
+        distinguish_component_sites(chains_info)
         chains_info = _group_covalent_ligand_units(structure, model, chains_info)
-        distinguish_ion_sites(chains_info)
         result["chains"] = chains_info
         # Summary exposes BOTH ID systems so the caller can pick the right
         # one for `select_chains`. The contract is:
@@ -1822,10 +1824,11 @@ def split_molecules(
     try:
         # Read structure with gemmi
         logger.info(f"Reading structure with gemmi ({suffix})...")
-        from mdclaw.source_bundle import mark_charge_declarations, restore_pdb_fields
+        from mdclaw.source_bundle import mark_pdb_charge_declarations, restore_pdb_fields
 
         structure, block = read_source_structure(structure_path, preserve_partitions=True)
-        mark_charge_declarations(structure_path, structure[0], block=block)
+        if block is None:
+            mark_pdb_charge_declarations(structure_path, structure[0])
         structure.merge_chain_parts()
         structure.setup_entities()
         
@@ -2258,14 +2261,12 @@ def split_molecules(
         glycan_files = []
         ligand_files = []
         ion_files = []
-        ion_filenames = set()
         water_files = []
-        protein_idx = 1
-        nucleic_idx = 1
-        glycan_idx = 1
-        ligand_idx = 1
-        ion_idx = 1
-        water_idx = 1
+        files_by_type = {
+            "protein": protein_files, "nucleic": nucleic_files, "glycan": glycan_files,
+            "ligand": ligand_files, "ion": ion_files, "water": water_files,
+        }
+        used_filenames = set()
         chain_file_info = []
         
         folded_units = {
@@ -2529,56 +2530,27 @@ def split_molecules(
                 else:
                     res_name = "UNK"
 
-                if chain_type == "protein":
-                    out_file = out_dir / f"protein_{protein_idx}.pdb"
-                    protein_files.append(str(out_file))
-                    protein_idx += 1
-                elif chain_type == "nucleic":
-                    out_file = out_dir / f"nucleic_{nucleic_idx}.pdb"
-                    nucleic_files.append(str(out_file))
-                    nucleic_idx += 1
-                elif chain_type == "glycan":
-                    if resnum is not None:
-                        out_file = out_dir / f"glycan_{res_name}_{author_chain_id}{resnum}.pdb"
-                        if multiple_range_components:
-                            out_file = out_dir / (
-                                f"glycan_{res_name}_{author_chain_id}{resnum}_"
-                                f"piece{component_index}.pdb"
-                            )
-                    else:
-                        out_file = out_dir / f"glycan_{glycan_idx}.pdb"
-                    glycan_files.append(str(out_file))
-                    glycan_idx += 1
-                elif chain_type == "ligand":
-                    # Use descriptive naming: ligand_{resname}_{chain}{resnum}.pdb
-                    if resnum is not None:
-                        out_file = out_dir / f"ligand_{res_name}_{author_chain_id}{resnum}.pdb"
-                    else:
-                        out_file = out_dir / f"ligand_{res_name}_{ligand_idx}.pdb"
-                    ligand_files.append(str(out_file))
-                    ligand_idx += 1
-                elif chain_type == "ion":
-                    # Use descriptive naming: ion_{resname}_{chain}{resnum}.pdb
-                    if resnum is not None:
-                        out_file = out_dir / f"ion_{res_name}_{author_chain_id}{resnum}.pdb"
-                    else:
-                        out_file = out_dir / f"ion_{res_name}_{ion_idx}.pdb"
-                    if out_file.name.casefold() in ion_filenames:
-                        # Author numbering is not unique across label or TER partitions.
-                        out_file = out_file.with_stem(f"{out_file.stem}_site{ion_idx}")
-                    ion_filenames.add(out_file.name.casefold())
-                    ion_files.append(str(out_file))
-                    ion_idx += 1
-                elif chain_type == "water":
-                    out_file = out_dir / f"water_{water_idx}.pdb"
-                    water_files.append(str(out_file))
-                    water_idx += 1
+                files = files_by_type.get(chain_type, ligand_files)
+                index = len(files) + 1
+                if chain_type in {"glycan", "ion", "ligand"} and resnum is not None:
+                    stem = f"{chain_type}_{res_name}_{author_chain_id}{resnum}"
+                    if chain_type == "glycan" and multiple_range_components:
+                        stem += f"_piece{component_index}"
+                elif chain_type in {"ligand", "ion"}:
+                    stem = f"{chain_type}_{res_name}_{index}"
                 else:
-                    # Fallback for unknown types
-                    out_file = out_dir / f"ligand_{ligand_idx}.pdb"
-                    ligand_files.append(str(out_file))
-                    ligand_idx += 1
-                
+                    prefix = chain_type if chain_type in files_by_type else "ligand"
+                    stem = f"{prefix}_{index}"
+
+                # Author numbering can repeat across TER partitions or assembly
+                # copies. Reserve paths independently of case and selection IDs.
+                out_file = out_dir / f"{stem}.pdb"
+                while out_file.name.casefold() in used_filenames:
+                    out_file = out_dir / f"{stem}_site{index}.pdb"
+                    index += 1
+                used_filenames.add(out_file.name.casefold())
+                files.append(str(out_file))
+
                 if chain_type in {"protein", "nucleic"}:
                     _carry_reference_sequence(
                         structure, chain_id, new_structure, out_file,

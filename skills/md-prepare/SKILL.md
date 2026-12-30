@@ -160,9 +160,10 @@ use the HPacker-based `create_mutated_structure` branch in
    when retrying. To reuse a wet prep for a membrane, run a new solv
    with `embed_in_membrane --drop-crystal-waters`.
    Export the PDB, water record and box dimensions together
-   from a successful solvation. Follow `next.action=branch`
-   when a refusal requires a new parent or conditions. Verify any ion charge
-   conflict against the source.
+   from a successful solvation. On `study_plan_invalid`, restore the plan.
+   Follow `next.action=branch` for failed workers or incompatible parents
+   or conditions. Retry in place only when the node is pending and the
+   correction fits its conditions. Verify any ion charge conflict against the source.
    Check `metal_coordination` for changes in donor atoms, residues and crystal waters.
    If a peptide must become one ligand residue, read `peptide-ligands.md`;
    use the explicit component declaration rather than manually rewriting PDB atoms.

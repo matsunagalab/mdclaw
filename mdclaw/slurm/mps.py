@@ -567,6 +567,8 @@ def submit_mps_job(
     finally:
         if not result["success"]:
             for jd, nid, intent_id, _prior_status in submission_intents:
-                _clear_slurm_submission_intent(jd, nid, intent_id)
+                _clear_slurm_submission_intent(
+                    jd, nid, intent_id, submitted_job_id=result.get("slurm_job_id"),
+                )
 
     return result

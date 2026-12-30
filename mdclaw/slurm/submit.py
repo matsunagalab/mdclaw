@@ -626,6 +626,7 @@ def submit_job(
                         str(Path(job_dir).resolve()),
                         node_id,
                         submission_intent_id,
+                        submitted_job_id=slurm_job_id,
                     )
                 return result
 
@@ -1119,7 +1120,9 @@ def submit_array_job(
     finally:
         if not result["success"]:
             for jd, nid, intent_id, _prior_status in submission_intents:
-                _clear_slurm_submission_intent(jd, nid, intent_id)
+                _clear_slurm_submission_intent(
+                    jd, nid, intent_id, submitted_job_id=result.get("parent_job_id"),
+                )
 
     return result
 

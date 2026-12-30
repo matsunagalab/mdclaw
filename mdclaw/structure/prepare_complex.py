@@ -848,11 +848,26 @@ def _prepare_complex_initial_result(job_id: str, structure_file: Optional[str]) 
     }
 
 
+def _metal_donor_in_component(donor, component):
+    """Match an observed donor to its split label and exact selected residue.
+
+    Split records the selected polymer rows for cropped components, so this
+    also handles insertion codes and residues out of author-number order.
+    """
+    if donor["source_label_asym_id"] != component["chain_id"]:
+        return False
+    identity = component.get("residue_identity")
+    if identity is None:
+        return True
+    return any(row["number"] == int(donor["resnum"]) and row["icode"] == donor["icode"]
+               for row in identity["residues"])
+
+
 def _drop_detections_outside_ranges(result, split_result, disulfide_bonds, metal_sites):
     """Detection runs on the whole structure; the range decides what survives.
 
-    Disulfides and metal sites are found before the split, so they know nothing
-    about a residue range applied during it.  Left alone, a bond or a site whose
+    Disulfides and metal sites are found on the source coordinates, before
+    applying residue ranges.  Left alone, a bond or a site whose
     residues were cropped is still requested of a structure that no longer holds
     them: measured on 4OW0 with ``A:4-226``, the zinc keeps all four of its
     cysteines assigned and cleaning fails with "Protonation target not found:
@@ -898,9 +913,10 @@ def _drop_detections_outside_ranges(result, split_result, disulfide_bonds, metal
                 "the cysteine that remains is left free rather than renamed CYX")
 
     kept_sites = []
+    components = split_result.get("chain_file_info") or []
     for site in metal_sites:
         outside = [item for item in site["ligands"]
-                   if not inside(item["chain"], item["resnum"])]
+                   if not any(_metal_donor_in_component(item, info) for info in components)]
         if not outside:
             kept_sites.append(site)
         else:
@@ -1591,11 +1607,14 @@ def _add_crystal_waters(result: dict, water_plan: dict, *, structure_path: Path,
     left_out = mode == "none" and note and water_plan.get("route") in ("membrane", "fep")
     selected = cw.select_crystal_waters(
         structure_path, solute_files, mode=cw.DEFAULT_KEEP_WATERS if left_out else mode)
-    author_by_file = {str(info.get("file")): info.get("author_chain") for info in chain_file_info or []}
+    components = {str(info["file"]): info for info in chain_file_info or []}
     for water in (*selected["kept"], *selected["dropped"]):
         metal = water.get("metal")
         if metal:
-            metal["chain"] = author_by_file.get(metal.pop("file")) or metal["chain"]
+            component = components.get(metal.pop("file"))
+            if component:
+                metal["chain"] = component.get("author_chain", metal["chain"])
+                metal["source_unique_id"] = component["unique_id"]
     if left_out:
         if selected["kept"]:
             note += (f" {len(selected['kept'])} water(s) bound to a retained metal were left out, so the "
@@ -2006,7 +2025,7 @@ def prepare_complex(
                 - success: bool
             - merged_pdb: str - Path to merged PDB file (protein + ligands combined)
             - crystal_waters: dict - ``mode``, ``kept`` and ``dropped`` crystal waters
-              (author chain, number, distance to the metal, reason) and their counts
+              (author chain, number, metal source ID and distance, reason) and their counts
             - merge_result: dict - Results from merge_structures
             - errors: list[str] - Error messages (empty if success=True)
             - warnings: list[str] - Non-critical issues encountered
@@ -2476,30 +2495,6 @@ def prepare_complex(
         result["disulfide_bonds"] = disulfide_bonds
         result["disulfide_source"] = disulfide_source
 
-        # Metal sites, from the same structure and the same selection as the
-        # disulfides. A cysteine ligating a metal is a thiolate, and nothing
-        # told the protonation step so: the split hands pdb2pqr the protein
-        # alone and the ion leaves in its own file, so propka never sees the
-        # metal. Measured on 6W9C/6WRH/4OW0, it deprotonates one cysteine of a
-        # four-cysteine zinc; the other three stay neutral and leave the metal
-        # during MD.
-        #
-        # Whether a site survives is decided after the split, not here: chain
-        # selection works in label_asym_id space while these records are in
-        # author space, and 4OW0's zinc is author chain A and label chain C, so
-        # "--select-chains A" drops it while an author-space filter still sees
-        # it. Assigning thiolates to a metal that was dropped would leave a
-        # -4 pocket with nothing in it.
-        from mdclaw.structure.metal_site import (
-            detect_metal_sites,
-            describe_sites,
-            protonation_states_for_metal_sites,
-        )
-        detected_metal_sites = detect_metal_sites(structure_path,
-                                                  select_chains=ss_select_chains)
-        metal_sites: list = []
-        metal_protonation_states: list = []
-
         try:
             resolved_n_terminal_cap, resolved_c_terminal_cap = _resolve_terminal_cap_settings(
                 cap_termini=cap_termini,
@@ -2838,49 +2833,25 @@ def prepare_complex(
 
             begin_node(job_dir, node_id)
 
-        # Which metals survived the split, identified by residue name, chain and
-        # number rather than by element: 6W9C chain C carries two zincs, one on
-        # the Cys4 site and one shared between three copies at Cys270, and
-        # selecting only the first still leaves "a ZN survived" true. Matching on
-        # element alone deprotonated Cys270 for a metal that had been dropped.
-        # Sites whose metal is gone contribute no protonation; sites whose metal
-        # is gone but whose ligands stayed are a silent structural change and are
-        # warned about -- the guardrail table had a "metals" heading and nothing
-        # under it.
-        surviving_metals = set()
-        for ion_file in result.get("retained_ion_files") or []:
-            try:
-                for line in Path(ion_file).read_text().splitlines():
-                    if line.startswith(("ATOM", "HETATM")):
-                        surviving_metals.add((line[17:20].strip().upper(),
-                                              line[21].strip(),
-                                              line[22:26].strip(),
-                                              line[26].strip()))
-            except OSError as exc:
-                result.setdefault("warnings", []).append(
-                    f"Could not read {ion_file} to confirm which metals survived "
-                    f"the selection ({exc}); metal-bound cysteines keep whatever "
-                    "state pdb2pqr assigns them")
+        # Metal ions are absent from the protein files seen by pdb2pqr.
+        # Infer thiolates from the same site and alternate position as the
+        # split. Author residue numbers and even whole chain IDs can repeat.
+        from mdclaw.structure.metal_site import (
+            describe_sites,
+            detect_metal_sites,
+            protonation_states_for_metal_sites,
+        )
 
-        def _survived(site: dict) -> bool:
-            """Match on residue name, number and insertion code; chain loosely.
-
-            The split writes PDB, whose chain column is one character wide, so a
-            multi-character auth chain (7QVK's "BBB") arrives truncated and an
-            exact comparison never matches.
-            """
-            chain = str(site["chain"]).strip()
-            for resname, pdb_chain, resnum, icode in surviving_metals:
-                if resname != site["resname"]:
-                    continue
-                if resnum != str(site["resnum"]) or icode != site.get("icode", ""):
-                    continue
-                if pdb_chain in (chain, chain[:1]):
-                    return True
-            return False
-
-        for site in detected_metal_sites:
-            if _survived(site):
+        components = split_result.get("chain_file_info") or []
+        retained = set(result["retained_ion_files"])
+        ions = {c["chain_id"]: c for c in components if c["file"] in retained}
+        protein_files = set(split_result.get("protein_files") or [])
+        protein_labels = {c["chain_id"] for c in components if c["file"] in protein_files}
+        metal_sites = []
+        for site in detect_metal_sites(structure_path, select_chains=ss_select_chains, donor_labels=protein_labels):
+            component = ions.get(site["source_label_asym_id"])
+            if component is not None:
+                site["source_unique_id"] = component["unique_id"]
                 metal_sites.append(site)
             elif len(site["ligands"]) >= 2:
                 ligands = ", ".join(f"{item['chain']}:{item['resname']}{item['resnum']}"
@@ -3083,45 +3054,9 @@ def prepare_complex(
                                 sa_histidine_states[f"{chain}:{resnum}"] = state
                         logger.info(f"Using {len(sa_histidine_states)} pre-defined histidine state(s)")
 
-            # Metal-bound cysteines are thiolates. Added last and never over an
-            # explicit choice: a caller who names a residue has decided it, and
-            # the deprotonation here is only for residues nobody spoke for.
-            if metal_protonation_states:
-                def _site_key(chain, resnum, icode=""):
-                    return (str(chain).strip(), str(resnum).strip(),
-                            str(icode or "").strip())
-
-                spoken_for = {
-                    _site_key(state.get("chain"), state.get("resnum"),
-                              state.get("icode"))
-                    for state in (sa_protonation_states or [])
-                }
-                for key in (sa_histidine_states or {}):
-                    spoken_for.add(_site_key(*key.split(":")))
-                pending = [state for state in metal_protonation_states
-                           if _site_key(state["chain"], state["resnum"],
-                                        state.get("icode")) not in spoken_for]
-                if pending:
-                    try:
-                        sa_protonation_states = _normalize_protonation_state_overrides(
-                            protonation_states=list(sa_protonation_states or []) + pending,
-                            histidine_states=sa_histidine_states,
-                        )
-                    except ValueError as exc:
-                        result["errors"].append(str(exc))
-                        result["code"] = "invalid_protonation_state"
-                        result["overall_status"] = "failed"
-                        return result
-                    sa_histidine_states = None
-                    logger.info(
-                        f"Metal coordination: {len(pending)} cysteine(s) assigned "
-                        f"{', '.join(sorted({s['state'] for s in pending}))} "
-                        f"({', '.join(s['chain'] + ':' + s['resnum'] for s in pending)})"
-                    )
-                    result.setdefault("metal_protonation_applied", []).extend(pending)
-
-            # Route both override spellings once, before any component is cleaned.
-            # A target outside every retained component must not silently vanish.
+            # Normalize caller choices first. Metal-derived states carry a
+            # source label that the author-keyed override parser would erase.
+            # Route them to the specific split component before combining.
             try:
                 requested_states = _normalize_protonation_state_overrides(
                     protonation_states=sa_protonation_states,
@@ -3130,9 +3065,17 @@ def prepare_complex(
                 states_by_file = {}
                 for protein_file in split_result["protein_files"]:
                     info = chain_info_by_file.get(protein_file, {})
-                    states_by_file[protein_file] = _states_for_chain(
+                    explicit = _states_for_chain(
                         requested_states, info.get("author_chain"),
-                        info.get("chain_id"), _window_for_component(split_result, info))
+                        info.get("chain_id"), _window_for_component(split_result, info)) or []
+                    spoken_for = {(state["resnum"], state["icode"]) for state in explicit}
+                    pending = [state for state in metal_protonation_states
+                               if _metal_donor_in_component(state, info)
+                               and (state["resnum"], state["icode"]) not in spoken_for]
+                    if pending:
+                        logger.info(f"Metal coordination: {len(pending)} cysteine(s) assigned CYM in {info['chain_id']}")
+                        result.setdefault("metal_protonation_applied", []).extend(pending)
+                    states_by_file[protein_file] = explicit + pending or None
                 for state in requested_states:
                     if not any(state in (states or []) for states in states_by_file.values()):
                         raise ValueError(

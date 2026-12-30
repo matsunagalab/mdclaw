@@ -64,6 +64,7 @@ from mdclaw._cli_names import (
     tools_taking,
 )
 from mdclaw.node.snapshot import describe_nodes, node_missing_error, nodes_of_type
+from mdclaw.node.lifecycle import sealed_by_this_invocation, track_node_seals
 from mdclaw.node.validation import _terminal_node_sealed_response
 from mdclaw.node.constants import CANONICAL_FORWARD_NODE_TYPE, DAG_GUIDANCE, NODE_TYPE_ORDER, STAGE_CHAIN_TEXT
 from mdclaw._tool_meta import (
@@ -326,6 +327,29 @@ def _result_file_path(job_dir: str | None, node_id: str | None) -> str | None:
     return str(node_dir / "result.json") if node_dir.is_dir() else None
 
 
+def _publish_stage_result(payload: dict, job_dir: str, node_id: str) -> str | None:
+    """A DAG snapshot can be stale. Check ownership and publish under node.lock."""
+    from mdclaw._lock import file_lock
+    from mdclaw.node.io import _read_node_json
+    from mdclaw.node.owner import read_owner
+
+    try:
+        with file_lock(Path(job_dir) / "nodes" / node_id / "node.lock"):
+            node = _read_node_json(job_dir, node_id)
+            if not node:
+                return None
+            if not sealed_by_this_invocation(job_dir, node_id):
+                # A local preflight refusal may publish on a free pending
+                # node. A queued or running stage has a different owner.
+                meta = node.get("metadata") or {}
+                if (node.get("status") != "pending" or meta.get("slurm_submission_intent_id")
+                        or meta.get("slurm_job_id") or read_owner(job_dir, node_id)):
+                    return None
+            return write_result_file(payload, job_dir, node_id)
+    except OSError:
+        return None
+
+
 def _emit_result(
     result,
     *,
@@ -361,7 +385,9 @@ def _emit_result(
             include_node_keys=requires_node,
         )
         if result_file:
-            write_result_file(payload, job_dir, node_id)
+            result_file = _publish_stage_result(payload, job_dir, node_id)
+            if not result_file:
+                payload.pop("result_file", None)
         if _OUTPUT_MODE == "brief":
             payload = brief_result(payload, result_file=result_file)
         payload = with_status_line(payload)
@@ -1063,6 +1089,9 @@ def _record_cli_node_failure(
         # untouched (an MD stage refused on the login node while its Slurm job
         # holds it): sealing it here would fail that job's node.
         status = read_node(job_dir, node_id).get("status")
+        sealed_here = sealed_by_this_invocation(job_dir, node_id)
+        if status in ("completed", "failed") and not sealed_here:
+            return
         if status == "pending" and (
             result.get("node_status") == "pending"
             or (
@@ -1084,10 +1113,9 @@ def _record_cli_node_failure(
             stdout_tail=stdout_tail,
             stderr_tail=stderr_tail,
             traceback_text=traceback_text,
-            # This is the run that just failed the node, not a later observer:
-            # the tool sealed the node without the tool name, argv or exit code,
-            # so this record has to own `latest` for trace_failure to see them.
-            same_invocation=True,
+            # A worker may seal the node after our read. Only a seal we
+            # made ourselves authorizes enriching its failure bundle.
+            same_invocation=sealed_here,
         )
     except Exception:
         # Failure recording must never mask the tool failure that is already
@@ -2056,6 +2084,7 @@ def _workflow_text(tools: dict[str, dict]) -> str:
 
 
 
+@track_node_seals()
 def main(argv: list[str] | None = None) -> None:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     # A persistent protocol transport, not a scientific tool invocation.
