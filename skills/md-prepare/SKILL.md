@@ -156,8 +156,9 @@ use the HPacker-based `create_mutated_structure` branch in
    `prepare-complex.md` when molecule selection is not trivial.
    `--keep-waters metal-site` (default) keeps waters within 3.2 Å of retained
    multivalent metals. Use `all` for other structural waters or `none` for
-   implicit, vacuum, membrane and FEP/ABFE. When exporting a PDB, include
-   its water record. Check `metal_coordination` for changes in donor residues
+   implicit, vacuum, membrane and FEP/ABFE. Export the unchanged PDB with
+   its water record. Follow `next.action=branch` when a refusal requires
+   a new parent or conditions. Check `metal_coordination` for changes in donor residues
    and crystal waters at each metal.
    If a peptide must become one ligand residue, read `peptide-ligands.md`;
    use the explicit component declaration rather than manually rewriting PDB atoms.

@@ -4,6 +4,7 @@ from __future__ import annotations
 import io
 import json
 import math
+import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 from mdclaw._common import (  # noqa: E402
@@ -120,11 +121,18 @@ def _detect_implicit_solvent_xml(
     return None, matched
 
 
+def _xml_water_model(name: str) -> Optional[str]:
+    """Identify XML models independently of the models supported for solvation."""
+    from mdclaw.forcefield_catalog import normalize_water
+
+    # OpenMM also distributes TIP models outside the Amber catalog (e.g. TIP5P).
+    name = name.lower()
+    return normalize_water(name) or (name if re.fullmatch(r"tip\d+p", name) else None)
+
+
 def _water_models_named_by_xml(forcefield_xml: List[str]) -> List[str]:
     """Canonical water models whose XML (``tip3p.xml``, ``amber/spce_standard.xml``,
     ``amber14/opc.xml`` ...) appears in ``forcefield_xml``, in bundle order."""
-    from mdclaw import forcefield_catalog as _fc
-
     found: List[str] = []
     for entry in forcefield_xml:
         name = Path(str(entry)).name.lower()
@@ -133,8 +141,8 @@ def _water_models_named_by_xml(forcefield_xml: List[str]) -> List[str]:
         stem = name[: -len(".xml")]
         if stem.endswith("_standard"):
             stem = stem[: -len("_standard")]
-        canonical = _fc.normalize_water(stem)
-        if canonical and canonical in _fc.WATER_MODELS and canonical not in found:
+        canonical = _xml_water_model(stem)
+        if canonical and canonical not in found:
             found.append(canonical)
     return found
 
@@ -145,12 +153,10 @@ def _loaded_water_model(forcefield) -> Optional[str]:
     The shipped HOH types share a model prefix (e.g. opc-O, opc-H, opc-M).
     Leave unrelated custom type names to the user-supplied force field.
     """
-    from mdclaw.forcefield_catalog import normalize_water
-
     water = forcefield._templates.get("HOH")
     if water is None:
         return None
-    names = {normalize_water(atom.type.rpartition("-")[0]) for atom in water.atoms}
+    names = {_xml_water_model(atom.type.rpartition("-")[0]) for atom in water.atoms}
     return names.pop() if len(names) == 1 else None
 
 
@@ -290,12 +296,18 @@ def build_openmm_system(
         },
     }
 
+    from mdclaw.node.failure import condition_recovery
     from mdclaw.structure.crystal_waters import dry_topology_refusal, topology_water_record
 
     _node_mode = bool(job_dir and node_id)
-    dry = (nonbonded_method in ("NoCutoff", "CutoffNonPeriodic")
-           or implicit_solvent or _detect_implicit_solvent_xml(forcefield_xml or [])[0])
+    dry_options = tuple(key for key, active in (
+        ("nonbonded_method", nonbonded_method in ("NoCutoff", "CutoffNonPeriodic")),
+        ("implicit_solvent", implicit_solvent),
+        ("forcefield_xml", _detect_implicit_solvent_xml(forcefield_xml or [])[0]),
+    ) if active)
+    dry = bool(dry_options)
     water_record = {}
+    declared_ions = {}
     # A third-party XML may add GB through a script at createSystem time.
     # Wet, periodic inputs need this in-memory check before beginning a node.
     defer_begin = False
@@ -377,8 +389,15 @@ def build_openmm_system(
         box_dimensions = _inputs.get("box_dimensions")
 
     if pdb_file and Path(pdb_file).is_file():
+        from mdclaw.amber.content_detection import validate_pdb_ion_identities
+
         water_record = topology_water_record(pdb_file, job_dir, node_id)
-        refusal = dry_topology_refusal(water_record) if dry else water_record.get("refusal")
+        refusal = dry_topology_refusal(
+            water_record, job_dir=job_dir, node_id=node_id, dry_options=dry_options,
+        ) if dry else water_record.get("refusal")
+        if refusal:
+            return _emit_failure(refusal)
+        refusal = validate_pdb_ion_identities(Path(pdb_file), xml_requests=declared_ions)
         if refusal:
             return _emit_failure(refusal)
         defer_begin = bool(_node_mode and not dry and (water_record.get("solvated") or water_record.get("kept")))
@@ -400,7 +419,8 @@ def build_openmm_system(
             **result, "code": "solvation_topology_water_model_mismatch",
             "errors": [f"The XML specifies {names} water, but "
                        f"{solvation_node_id or 'the input box'} used {solvation_water_model}."],
-            "next_action": (
+            **condition_recovery(
+                job_dir, node_id, "forcefield_xml",
                 f"Replace {names} with the {solvation_water_model} water XML in --forcefield-xml "
                 "and retry. For another water model, solvate a new node first."),
         })
@@ -621,6 +641,15 @@ def build_openmm_system(
     loaded_model = _loaded_water_model(ff)
     if loaded_model and solvation_water_model and loaded_model != solvation_water_model:
         return water_model_mismatch([loaded_model])
+    # Even an opaque type prefix cannot turn a three-site box into a four-
+    # or five-site model without changing the simulation it represents.
+    water_template = ff._templates.get("HOH")
+    expected_water = _fc.WATER_MODELS.get(solvation_water_model)
+    expected_sites = None
+    if expected_water is not None:
+        expected_sites = 4 if expected_water.requires_extra_particles else 3
+    if water_template is not None and expected_sites and len(water_template.atoms) != expected_sites:
+        return water_model_mismatch([f"{len(water_template.atoms)}-site"])
 
     # Stamp the file's residue names back onto the loaded topology before any
     # extra particles exist, while its atoms still correspond one to one with
@@ -663,7 +692,7 @@ def build_openmm_system(
 
     # The modeller rebuilds the topology when adding virtual sites. Match
     # each set of residues against the templates actually loaded by this XML.
-    bindings, ions = _fc.xml_ion_templates(ff, omm_topology)
+    bindings, ions = _fc.xml_ion_templates(ff, omm_topology, declared_ions=declared_ions)
     refusal = _fc.check_ion_coverage(ions, solvation_water_model or "custom", templates=bindings)
     if refusal:
         return _emit_failure({**result, **refusal})
@@ -683,6 +712,13 @@ def build_openmm_system(
             f"addExtraParticles failed (continuing without virtual sites): "
             f"{type(exc).__name__}: {exc}"
         )
+
+    # XML water templates can have arbitrary names (e.g. CHARMM TP5E).
+    # Check what Modeller actually placed, even when there is no HOH template.
+    if expected_sites:
+        sites = {sum(1 for _ in r.atoms()) for r in modeller.topology.residues() if r.name == "HOH"}
+        if sites and sites != {expected_sites}:
+            return water_model_mismatch([f"{n}-site" for n in sorted(sites)])
 
     create_system_kwargs: Dict[str, Any] = {
         "nonbondedMethod": nb_method_map[nonbonded_method],
@@ -734,7 +770,8 @@ def build_openmm_system(
                 "code": "implicit_solvent_force_missing",
             })
     elif has_gb_force:
-        refusal = dry_topology_refusal(water_record)
+        refusal = dry_topology_refusal(
+            water_record, job_dir=job_dir, node_id=node_id, dry_options=("forcefield_xml",))
         if refusal:
             return _emit_failure(refusal)
         if water_record.get("kept") and not dry:

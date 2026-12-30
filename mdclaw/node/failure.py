@@ -13,7 +13,7 @@ from typing import Any, Optional
 
 from mdclaw._event import read_events, write_event
 from mdclaw.node.io import _atomic_write_json
-from mdclaw.node.lifecycle import _finalize_failed_node, read_node
+from mdclaw.node.lifecycle import _finalize_failed_node, read_node, reserve_during_validation
 from mdclaw.node.progress import _load_progress_v3
 
 
@@ -59,6 +59,7 @@ def _failure_bundle_dir(node_dir: Path, *, observation: bool) -> Path:
     return root / "observations" / stamp
 
 
+@reserve_during_validation(observe_terminal=True)
 def record_node_failure(
     job_dir: str,
     node_id: str,
@@ -77,6 +78,9 @@ def record_node_failure(
 
     With ``keep_pending`` a node that is still ``pending`` is not sealed: the
     caller is a tool that refused before ``begin_node`` and nothing ran.
+    Reserve mutable nodes before writing even the first evidence file.
+    The claim covers the status update as well, so a stage cannot begin
+    between a check for another live owner and sealing the node.
 
     The durable node state stays small: ``metadata.errors``,
     ``metadata.failure_code`` and ``artifacts.failure``. Full CLI/tool evidence
@@ -206,8 +210,13 @@ def record_node_failure(
             # re-entry without reading the whole failure bundle.
             recovery = {}
             if result.get("retry_same_node") is False:
-                recovery = {key: result[key] for key in ("retry_same_node", "next_command", "next_action")
-                            if key in result}
+                # Store the branch recipe. The original CLI command belongs
+                # only in the historical evidence, as a job can move.
+                recovery = {"retry_same_node": False}
+                if result.get("recovery_branch"):
+                    recovery["recovery_branch"] = result["recovery_branch"]
+                else:
+                    recovery["next_action"] = result.get("next_action")
             _apply_status(
                 str(jd),
                 node_id,
@@ -294,18 +303,68 @@ def _create_node_command(job_dir: str, node_type: str, parents: list[str]) -> st
     return shlex.join(cmd)
 
 
-def condition_recovery(job_dir, node_id, field: str, action: str) -> dict:
-    """Recommend a new sibling if a correction changes a fixed condition."""
+def _branch_recovery(job_dir, node_type, parents, action) -> dict:
+    """Render a create command in the current job from portable branch data."""
+    command = _create_node_command(str(Path(job_dir).resolve()), node_type, parents)
+    return {
+        "retry_same_node": False,
+        "recovery_branch": {"node_type": node_type, "parents": parents, "action": action},
+        "next_command": command,
+        "next_action": f"Branch with {command}. {action}",
+    }
+
+
+def pending_recovery(job_dir, node) -> dict:
+    """Rebuild actionable refusal advice each time a pending node is read."""
+    refusal = (node.get("metadata") or {}).get("last_refusal") or {}
+    if refusal.get("retry_same_node") is not False:
+        return refusal
+    branch = refusal.get("recovery_branch")
+    if branch:
+        return _branch_recovery(job_dir, **branch)
+    # Older fixed-condition refusals recorded a sibling command twice.
+    # Rebuild it from this node and replace it in the human advice too.
+    old = refusal.get("next_command")
+    if old:
+        command = _create_node_command(str(Path(job_dir).resolve()), node["node_type"], node["parent_node_ids"])
+        return {**refusal, "next_command": command,
+                "next_action": (refusal.get("next_action") or "").replace(old, command)}
+    return refusal
+
+
+def condition_recovery(job_dir, node_id, field: str | tuple[str, ...], action: str,
+                       *, corrected: Optional[dict] = None) -> dict:
+    """Branch if any option that must change is fixed by the current node."""
     if not job_dir or not node_id:
         return {"next_action": action}
     node = read_node(job_dir, node_id)
-    if (node.get("conditions") or {}).get(field) is None:
+    fields = (field,) if isinstance(field, str) else field
+    declared = node.get("conditions") or {}
+    fixed = [f for f in fields if declared.get(f) is not None]
+    if fixed and corrected:
+        from mdclaw.node.lifecycle import validate_declared_conditions
+
+        if validate_declared_conditions({f: declared[f] for f in fixed}, corrected)["success"]:
+            return {"next_action": action}
+    if not fixed:
         return {"next_action": action}
-    command = _create_node_command(str(Path(job_dir).resolve()), node["node_type"], node["parent_node_ids"])
-    return {
-        "retry_same_node": False, "next_command": command,
-        "next_action": f"The node conditions fix {field}. Branch with {command}. {action}",
-    }
+    return _branch_recovery(job_dir, node["node_type"], node["parent_node_ids"],
+                            f"The node conditions fix {', '.join(fixed)}. {action}")
+
+
+def prep_branch_recovery(job_dir, node_id, action: str) -> dict:
+    """Change a preparation decision at its source, before derived preps."""
+    from mdclaw.node.graph import _iter_ancestor_ids
+
+    if job_dir and node_id:
+        nodes = (_load_progress_v3(Path(job_dir) / "progress.json") or {}).get("nodes", {})
+        for ancestor in _iter_ancestor_ids(nodes, node_id):
+            entry = nodes.get(ancestor, {})
+            parents = entry.get("parents") or []
+            if (entry.get("type") == "prep" and len(parents) == 1
+                    and nodes.get(parents[0], {}).get("type") == "source"):
+                return _branch_recovery(job_dir, "prep", parents, action)
+    return {"retry_same_node": False, "next_action": action}
 
 
 def _recovery_from_input_resolution(job_dir: str, node_id: str) -> dict[str, Any] | None:
@@ -403,7 +462,7 @@ def trace_failure(job_dir: str, node_id: str) -> dict[str, Any]:
 
     node_type = str(node.get("node_type") or "")
     non_branch_codes = {"tool_not_available", "missing_required_arguments", "node_context_required"}
-    refusal = metadata.get("last_refusal") or {}
+    refusal = pending_recovery(jd, node)
     refused = node.get("status") == "pending" and bool(refusal or manifest)
     can_retry = refused and refusal.get("retry_same_node") is not False
     retry_message = refusal.get("next_action")
@@ -413,10 +472,19 @@ def trace_failure(job_dir: str, node_id: str) -> dict[str, Any]:
             "or the values its --conditions declare. No new node is needed."
         )
     if refused and not can_retry:
+        # Only rebase the actionable fields in the returned view. The evidence
+        # under artifacts/failure still describes the invocation as it ran.
+        if tool_result and refusal.get("next_command"):
+            original = tool_result.get("next_action")
+            tool_result = {**tool_result, "next_command": refusal["next_command"],
+                           "next_action": retry_message}
+            if original and tool_result.get("hints"):
+                tool_result["hints"] = [retry_message if hint == original else hint
+                                        for hint in tool_result["hints"]]
         recovery_options.append({
             "action": "create_node",
             "reason": "retry_as_new_branch",
-            "node_type": node_type,
+            "node_type": (refusal.get("recovery_branch") or {}).get("node_type", node_type),
             "next_command": refusal.get("next_command"),
             "message": refusal.get("next_action"),
             "source": "trace_failure",

@@ -30,6 +30,7 @@ from mdclaw._node import (
     record_node_failure,
     update_node_status,
 )
+from mdclaw.node.lifecycle import _node_reservation, slurm_submission_matches
 from mdclaw.node.validation import _node_is_terminal, _terminal_node_sealed_response
 
 from mdclaw.slurm import _base
@@ -615,13 +616,7 @@ def _superseded_job(job_dir: str, node_id: str, slurm_job_id: Optional[str]) -> 
     except Exception:  # noqa: BLE001 - a lookup never breaks a sync
         return None
     recorded = meta.get("slurm_job_id")
-    if not recorded:
-        return None
-    # An array child is stamped as ``<parent>_<task>`` while check_job may be
-    # asked about the parent: the same submission, not a superseded one.
-    base = lambda job: str(job).split("_", 1)[0]  # noqa: E731
-    known = {base(recorded), base(meta.get("slurm_parent_job_id") or recorded)}
-    if base(slurm_job_id) in known:
+    if slurm_submission_matches(meta, slurm_job_id):
         return None
     return (f"Slurm job {slurm_job_id} is not node {node_id}'s current submission "
             f"(job {recorded}); its end is recorded as an event only")
@@ -709,6 +704,12 @@ def clear_slurm_submission_on_node(job_dir: str, node_id: str) -> dict:
     return result
 
 
+def _record_ended_job(job_dir, node_id, slurm_job_id, result, **evidence):
+    """A terminal observation can take over the exact job's final heartbeat."""
+    with _node_reservation(job_dir, node_id, observe_terminal=True, ended_slurm_job_id=slurm_job_id):
+        record_node_failure(job_dir, node_id, result, **evidence)
+
+
 def _sync_slurm_state_to_node(
     job_dir: str,
     node_id: str,
@@ -792,9 +793,10 @@ def _sync_slurm_state_to_node(
                 errors.append(f"exit_code={exit_code}")
             if elapsed:
                 errors.append(f"elapsed={elapsed}")
-            record_node_failure(
+            _record_ended_job(
                 str(job_dir),
                 node_id,
+                slurm_job_id,
                 {
                     "success": False,
                     "error_type": "SlurmJobFailed",
@@ -847,9 +849,10 @@ def _sync_slurm_state_to_node(
                     f"job exited (node_status={current!r}); treating as a zombie."
                 ),
             ]
-            record_node_failure(
+            _record_ended_job(
                 str(job_dir),
                 node_id,
+                slurm_job_id,
                 {
                     "success": False,
                     "error_type": "SlurmZombieJob",

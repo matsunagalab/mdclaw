@@ -41,11 +41,13 @@ from mdclaw._common import (  # noqa: E402
     BaseToolWrapper, guess_pdb_element,
 )
 from mdclaw.chemistry_constants import (  # noqa: E402
+    BARE_ION_CHARGES,
     is_glycan_residue_name,
     PHOSPHO_RESNAMES,
     STANDARD_BARE_ION_RESNAMES,
     PDB_ION_ALIASES,
     bare_ion_template_request,
+    ion_element_symbol as _ion_element_symbol,
     standard_bare_ion_name,
 )
 from mdclaw.forcefield_catalog import DNA_XML, RNA_XML  # noqa: E402
@@ -125,13 +127,6 @@ def _standard_bare_ion_resname(resname: str) -> Optional[str]:
     return standard_bare_ion_name(resname)
 
 
-def _ion_element_symbol(canonical_resname: str) -> str:
-    letters = re.sub(r"[^A-Za-z]", "", canonical_resname)
-    if letters.upper() == "IOD":
-        letters = "I"
-    return letters[:1].upper() + letters[1:2].lower()
-
-
 def _rewrite_pablo_ion_pdb_line(line: str) -> tuple[str, bool]:
     if not line.startswith(("ATOM  ", "HETATM")):
         return line, False
@@ -164,18 +159,82 @@ def _rewrite_pablo_ion_pdb_line(line: str) -> tuple[str, bool]:
     return rewritten, rewritten != line
 
 
-def _scan_pdb_ion_residue_names(path: Path, *, heterogens_only: bool = True) -> list[str]:
-    """Collect canonical monoatomic ions, respecting TER and repeated residue ids."""
+def _monoatomic_records(path: Path):
     from mdclaw.structure.pdb_utils import _pdb_residue_blocks
 
     try:
         lines = path.read_text().splitlines()
     except OSError:
-        return []
+        return
+    for block in _pdb_residue_blocks(lines):
+        # Alternate positions of one ion are one atomic site. Inspect each
+        # declaration before a reader chooses its preferred coordinates.
+        if len(block) == 1 or (
+            len({lines[i][12:16].strip() for i in block}) == 1
+            and len({lines[i][16:17] for i in block}) == len(block)
+        ):
+            for i in block:
+                yield lines[i]
+
+
+def validate_pdb_ion_identities(path: Path, *, xml_requests: Optional[dict] = None) -> Optional[dict]:
+    """Validate individual ions before readers can discard PDB formal charges.
+
+    A name alone is not enough if the PDB also declares a different element
+    or oxidation state. Do this before reducing the input to a set of names:
+    a single atom may disagree with the others that share its residue name.
+    Custom XML builders can supply a request map to retain charged names
+    outside the Amber catalog for validation against their own templates.
+    """
+    from mdclaw._common import create_validation_error
+
+    for line in _monoatomic_records(path):
+        name = line[17:21].strip()
+        element = line[76:78].strip().capitalize()
+        charge_field = line[78:80].strip()
+        charge = None
+        if re.fullmatch(r"[0-9][+-]", charge_field):
+            charge = int(charge_field[1] + charge_field[0])
+        elif re.fullmatch(r"[+-][0-9]", charge_field):
+            charge = int(charge_field)
+        canonical = standard_bare_ion_name(name)
+        if canonical:
+            symbol = _ion_element_symbol(canonical)
+            if (not element or element == symbol) and (charge is None or charge == BARE_ION_CHARGES[canonical]):
+                continue
+        elif charge is None or element not in _ION_ELEMENTS or bare_ion_template_request(name):
+            continue
+        elif xml_requests is not None:
+            identity = (element, charge)
+            if xml_requests.setdefault(name, identity) == identity:
+                continue
+        candidates = sorted(k for k, q in BARE_ION_CHARGES.items()
+                            if _ion_element_symbol(k) == element and (charge is None or q == charge))
+        action = ("Verify the ion element and oxidation state, then prepare the source again "
+                  "with a matching bare-ion residue name.")
+        if candidates:
+            action += f" Matching template names: {candidates}."
+        return {
+            **create_validation_error(
+                "pdb_file", f"Cannot reconcile ion {name!r} with PDB element {element!r} "
+                f"and formal charge {charge_field!r}.",
+                expected="The ion template must agree with the PDB element and formal charge.",
+                actual=line, hints=[action], code="unsupported_ion_for_water_model",
+            ),
+            "next_action": action,
+        }
+    return None
+
+
+_ION_ELEMENTS = frozenset(_ion_element_symbol(name) for name in BARE_ION_CHARGES)
+
+
+def _scan_pdb_ion_residue_names(path: Path, *, heterogens_only: bool = True) -> list[str]:
+    """Collect canonical monoatomic ions, respecting TER and repeated residue ids."""
     return sorted({
-        name for block in _pdb_residue_blocks(lines)
-        if len(block) == 1 and (not heterogens_only or lines[block[0]].startswith("HETATM"))
-        and (name := bare_ion_template_request(lines[block[0]][17:21]))
+        name for line in _monoatomic_records(path)
+        if (not heterogens_only or line.startswith("HETATM"))
+        and (name := bare_ion_template_request(line[17:21]))
     })
 
 
@@ -439,25 +498,13 @@ def detect_water_type(pdb_path: Path) -> dict:
         "has_waters": False
     }
 
-    # Water residue names (different naming conventions)
-    water_names = {"WAT", "HOH", "SOL", "TP3", "OPC", "T4P", "T5P"}
-
-    water_atoms_count = 0
-    water_residues = set()  # Track unique water residue numbers
+    from mdclaw.structure.crystal_waters import is_water_block
+    from mdclaw.structure.pdb_utils import _pdb_residue_blocks
 
     try:
-        with open(pdb_path, 'r') as f:
-            for line in f:
-                if line.startswith(('ATOM', 'HETATM')):
-                    res_name = line[17:20].strip()
-                    if res_name in water_names:
-                        # Get residue number (columns 22-26)
-                        res_num = line[22:26].strip()
-                        # Get chain ID (column 21)
-                        chain = line[21:22]
-                        water_key = f"{chain}:{res_num}"
-                        water_residues.add(water_key)
-                        water_atoms_count += 1
+        lines = pdb_path.read_text().splitlines()
+        water_residues = [block for block in _pdb_residue_blocks(lines) if is_water_block(lines, block)]
+        water_atoms_count = sum(map(len, water_residues))
     except Exception as e:
         logger.warning(f"Could not detect water type: {e}")
         return result

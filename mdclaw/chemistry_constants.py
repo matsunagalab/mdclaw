@@ -7,6 +7,7 @@ from here keeps the values consistent. Consumers import directly from
 ``mdclaw.chemistry_constants``.
 """
 
+import re
 from functools import lru_cache
 from typing import Any
 
@@ -100,7 +101,9 @@ def water_resnames() -> frozenset[str]:
     """Residue names that name water: MDClaw's own list plus every name
     ``openmm.app.PDBFile`` rewrites to ``HOH`` (WAT, SOL, TIP3, T4P, ...), so
     the Pablo path canonicalises exactly what the PDBFile fallback does."""
-    names = {str(n).upper() for n in WATER_NAMES}
+    # Amber recognizes OPC and T5P even on OpenMM versions whose PDB
+    # replacement table omits them. Aliases require water-like composition.
+    names = {str(n).upper() for n in WATER_NAMES} | {"OPC", "T5P"}
     try:
         from openmm.app import PDBFile
 
@@ -156,8 +159,10 @@ TIP4PFB_STANDARD_ION_RESNAMES = TIP3P_LIKE_STANDARD_ION_RESNAMES
 OPC3_STANDARD_ION_RESNAMES = OPC_STANDARD_ION_RESNAMES
 
 STANDARD_BARE_ION_RESNAMES = OPC_STANDARD_ION_RESNAMES | TIP3P_LIKE_STANDARD_ION_RESNAMES
+# Also recognize the alternate spellings in OpenMM's amber14/opc{,3}.xml
+# during input classification. Only actual XML names are reserved globally.
 STANDARD_BARE_ION_RESNAME_KEYS = frozenset(
-    STANDARD_BARE_ION_RESNAMES | {name.upper() for name in STANDARD_BARE_ION_RESNAMES}
+    STANDARD_BARE_ION_RESNAMES | {name.upper() for name in STANDARD_BARE_ION_RESNAMES} | {"AG1", "TL1"}
 )
 
 # Exact formal charges for every bare-ion template shipped by the supported
@@ -293,12 +298,28 @@ _UNIQUE_ION_SPELLINGS = {
 }
 
 
+def ion_element_symbol(canonical_resname: str) -> str:
+    """Element of a canonical bare-ion template, independent of oxidation state."""
+    letters = re.sub(r"[^A-Za-z]", "", canonical_resname)
+    return "I" if letters.upper() == "IOD" else letters[:2].capitalize()
+
+
+# Different XML families spell some valences explicitly (e.g. AG1 vs AG).
+# Only use these spellings after checking the residue is a single atom. A
+# molecule named CO2 must never be rewritten as cobalt by a per-line filter.
+_VALENCE_ION_NAMES = {
+    f"{ion_element_symbol(name).upper()}{charge}": name
+    for name, charge in BARE_ION_CHARGES.items() if charge > 0
+}
+
+
 def standard_bare_ion_name(resname: str) -> str | None:
     """Canonical water-XML ion identity, after checking the residue is monoatomic."""
     name = str(resname or "").strip()
     if name in STANDARD_BARE_ION_RESNAMES:
         return name
-    return PDB_ION_ALIASES.get(name.upper()) or _UNIQUE_ION_SPELLINGS.get(name.upper())
+    key = name.upper()
+    return PDB_ION_ALIASES.get(key) or _UNIQUE_ION_SPELLINGS.get(key) or _VALENCE_ION_NAMES.get(key)
 
 
 def bare_ion_template_request(resname: str) -> str | None:
@@ -311,8 +332,7 @@ def bare_ion_template_request(resname: str) -> str | None:
 
 def is_standard_bare_ion_resname(resname: str) -> bool:
     """Return True for residue names covered by standard water-ion XMLs."""
-    value = str(resname or "").strip()
-    return value in STANDARD_BARE_ION_RESNAME_KEYS or value.upper() in STANDARD_BARE_ION_RESNAME_KEYS
+    return str(resname or "").strip().upper() in STANDARD_BARE_ION_RESNAME_KEYS
 
 # Multivalent metal ions worth surfacing in inspection summaries. This is
 # diagnostic metadata only: standard bare ions covered by the active water XML

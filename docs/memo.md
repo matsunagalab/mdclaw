@@ -14,6 +14,50 @@ add the correction and say what it overturns.
 ---
 
 
+## 2026-12-30 — Resolve the fifth crystal-water review
+
+The review of `ef668bcf` found two ways a run could silently do the wrong
+thing. A force field could assign the wrong charge to a monatomic ion, and
+a second process could seal the first process's running node. Validate each
+ion against its element, oxidation state and actual force-field template,
+including charges stored by atom type in older Amber XML files. Reserve
+nodes before writing validation evidence or source selections. A scheduler
+end notification may supersede the last heartbeat only after rechecking
+the submission under the same lock.
+
+- In TIP3P fallback solvation, AG1 and TL1 now stop before receiving the
+  wrong charge. With OPC, both builders produced +1 for each ion. A
+  solvated NaCl control built with amber99sb, amber10 and amber14-all.
+  Check the actual water site count against the box and use one water
+  classifier for input validation and removal from dry systems. Both
+  builders refused a reordered box with an invalid water record.
+- Preserve distinct water sites when author IDs repeat. Resolve cycles
+  among competing altlocs before reconsidering downstream positions.
+  Translating an O pair 2.200 Å apart kept both waters at all seven
+  origins tested. PDB and mmCIF agreed on IDs and oxygen coordinates
+  for 8FNS in default mode (8) and all mode (167). The 1UBQ and 3PTB
+  controls retained zero and two waters respectively. Their solute
+  coordinates matched both the parent commit and the dry prep controls.
+- Store the recovery branch and render its command against the current
+  job. A copied study created a sibling only in the copy. Fixed node
+  conditions and changes of parent now direct the caller to a new branch.
+- A separate OpenCL run completed all nine 8FNS nodes. With OPC and
+  either 12-6 or 12-6-4, the 3.2 Å counts of protein O plus original
+  water O stayed at 7+2, 7+2, 7+2 and 8+2 in all 36 site and stage
+  comparisons. No bulk water entered the shell at these endpoints.
+  After warmup and 40 ps each of NVT and NPT, the nearest bulk oxygen
+  was 4.178 Å (12-6) or 4.415 Å (12-6-4) from Nd. Restraints covered
+  778 protein atoms and four Nd ions. These short endpoint checks do
+  not establish continuous residence.
+- All 77 cases for the eleven findings failed on the parent commit and
+  passed after the fixes. Three more tests reproduced a scheduler
+  regression during development and passed after the ownership fix.
+  All 78 regression cases from the previous review also passed. The
+  non-slow suite reported 3,422 passes, 18 skips, 153 deselections,
+  one failure and one collection error. Both issues reproduced on the
+  parent commit. The macOS path guard test resolved `/home` through
+  the data volume, and the environment lacked `mcp`. Ruff passed.
+
 ## 2026-12-30 — Validate water identity and ion charge through system creation
 
 The fourth review exposed three cases in which a successful build could

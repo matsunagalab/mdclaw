@@ -412,17 +412,24 @@ def build_amber_system(
     water_model = _ff_water["water_model"]
     forcefield = _ff_water["forcefield"]
     if _ff_water["mismatch"]:
+        from mdclaw.node.failure import condition_recovery
+
         mismatch = _ff_water["mismatch"]
+        inherited = mismatch["solvation_water_model"]
+        recovery = condition_recovery(
+            job_dir, node_id, "water_model", f"Omit --water-model so the topology inherits {inherited!r}.",
+            corrected={"water_model": inherited})
         blocked = {
             **create_validation_error(
                 "water_model",
                 mismatch["message"],
                 expected=mismatch["solvation_water_model"],
                 actual=water_model,
-                hints=mismatch["hints"],
+                hints=(["For another water model, create a new solv node first."]
+                       if recovery.get("retry_same_node") is False else mismatch["hints"]),
                 code="solvation_topology_water_model_mismatch",
             ),
-            "next_action": mismatch["next_action"],
+            **recovery,
         }
         if job_dir and node_id:
             from mdclaw._node import fail_node_from_result
@@ -632,6 +639,8 @@ def build_amber_system(
     # Mutual exclusion with an explicit periodic box (these come from
     # different solvation paths and must not be combined).
     if implicit_solvent is not None and box_dimensions is not None:
+        from mdclaw.node.failure import condition_recovery
+
         blocked = {
             "success": False,
             "error_type": "ValidationError",
@@ -645,8 +654,10 @@ def build_amber_system(
             "errors": [
                 "implicit_solvent and box_dimensions are mutually exclusive."
             ],
-            "next_action": "Remove --implicit-solvent for this box, or build directly from a prep "
-                           "with --keep-waters none and skip solv.",
+            **condition_recovery(
+                job_dir, node_id, "implicit_solvent",
+                "Remove --implicit-solvent for this box, or build directly from a prep "
+                "with --keep-waters none and skip solv."),
             "warnings": [],
         }
         from mdclaw._node import fail_node_from_result
@@ -693,10 +704,14 @@ def build_amber_system(
         if box_dimensions is not None
         else ("implicit" if canonical_implicit_solvent else "vacuum")
     )
-    if solvent_type != "explicit":
+    # Coordination reports identify crystal waters by their position in the
+    # solvated PDB. Verify that exact input before any topology transform.
+    if pdb_path.is_file():
         from mdclaw.structure.crystal_waters import dry_topology_refusal, topology_water_record
 
-        refusal = dry_topology_refusal(topology_water_record(pdb_path, job_dir, node_id))
+        record = topology_water_record(pdb_path, job_dir, node_id)
+        refusal = record.get("refusal") if solvent_type == "explicit" else dry_topology_refusal(
+            record, job_dir=job_dir, node_id=node_id)
         if refusal:
             from mdclaw._node import fail_node_from_result
 
@@ -801,7 +816,14 @@ def build_amber_system(
     if solvent_type == "implicit":
         result["parameters"]["validated_water_model"] = water_model
 
-    retained_ion_residue_names = _scan_pdb_ion_residue_names(pdb_path)
+    from mdclaw.amber.content_detection import validate_pdb_ion_identities
+
+    if pdb_path.is_file() and (refusal := validate_pdb_ion_identities(pdb_path)):
+        from mdclaw._node import fail_node_from_result
+
+        return fail_node_from_result(job_dir, node_id, {**result, **refusal})
+
+    retained_ion_residue_names = _scan_pdb_ion_residue_names(pdb_path, heterogens_only=False)
     if retained_ion_residue_names:
         result["parameters"]["retained_ion_residue_names"] = retained_ion_residue_names
         if solvent_type == "vacuum":

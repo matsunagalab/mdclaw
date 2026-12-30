@@ -18,6 +18,7 @@ import sys
 sys.path.append(os.path.dirname(os.path.dirname(__file__)))
 from mdclaw._common import setup_logger  # noqa: E402
 from mdclaw._tool_meta import node_tool, tool_parameter_examples  # noqa: E402
+from mdclaw.node.lifecycle import reserve_during_validation  # noqa: E402
 
 logger = setup_logger(__name__)
 
@@ -1704,6 +1705,8 @@ def _range_delivery_warnings(split_result: dict) -> list[str]:
 
 
 @node_tool(node_type="prep")
+# Source selection materializes files in this node before begin_node.
+@reserve_during_validation
 @tool_parameter_examples(
     ligand_smiles=[{"LIG": "CCO"}],
     disulfide_pairs=[[

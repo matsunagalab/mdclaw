@@ -261,10 +261,20 @@ job's node index (`_preflight_fix`), plus `dag` and `next`:
   If the remedy requires a different parent or a change to a fixed condition,
   the refusal carries `retry_same_node=false`. The node stays pending,
   `next.action` becomes `branch`, and `trace_failure` recommends `create_node`.
-  The OpenMM XML builder reserves the node during in-memory validation so
-  another process cannot start or seal it while those checks are running.
-  This is the `fail_node_from_result` path every structured pre-start
-  refusal uses; a tool that calls `fail_node` outright still seals the node.
+  The node records the target type, parent IDs and corrective action for
+  a suggested branch. Both `next` and `trace_failure` rebuild its command
+  using the current job directory, including after a study is copied.
+  `prepare_complex` reserves the node before writing source selection
+  files. The OpenMM XML builder reserves it during in-memory validation.
+  Failure recording also checks ownership under the node lock before
+  writing evidence or changing status. A competing process receives
+  `node_already_running` and leaves the live owner's work untouched.
+  Slurm synchronization rechecks the current submission under the lock.
+  A terminal notification can supersede a fresh heartbeat only for the
+  matching owner job.
+  These reservations do not start execution. A refusal through
+  `fail_node_from_result` releases its reservation. An explicit
+  `fail_node` by the owner seals the node.
   `prepare_complex` begins its node only after `split_molecules` has
   delivered the selection: inspection, the disulfide/cap/range argument
   checks and the split itself only describe the source, so their refusals

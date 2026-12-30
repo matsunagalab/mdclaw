@@ -557,6 +557,14 @@ def solvate_structure(
         return fail_node_from_result(job_dir, node_id, record["refusal"])
     kept_waters = recorded_water_keys(record)
 
+    from mdclaw.amber.content_detection import validate_pdb_ion_identities
+
+    refusal = validate_pdb_ion_identities(pdb_path)
+    if refusal:
+        from mdclaw._node import fail_node_from_result
+
+        return fail_node_from_result(job_dir, node_id, {**result, **refusal})
+
     if not salt:
         # --no-salt places no ions at all, and the topology refuses a charged
         # cell (system_net_charge_without_ions) one node later.

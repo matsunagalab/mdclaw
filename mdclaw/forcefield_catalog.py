@@ -827,44 +827,55 @@ def check_ion_coverage(ions: list[str], water_model: str, *, templates=None) -> 
     }
 
 
-def xml_ion_templates(forcefield, topology) -> tuple[dict[str, str], list[str]]:
+def xml_ion_templates(forcefield, topology, *, declared_ions=None) -> tuple[dict[str, str], list[str]]:
     """Bind standard monoatomic ions to the supplied XML before matching by element.
 
-    Exact custom names remain authoritative. XML families sometimes spell the
-    same ion differently (e.g. I and IOD). Accept a different name only when
-    the loaded template establishes the same element and formal charge.
+    XML families sometimes spell the same ion differently (e.g. I and IOD).
+    Require agreement on element and charge even on an exact spelling. Only
+    accept an alias if there is a unique template with that identity.
     """
     from collections import defaultdict
+    from openmm.app.forcefield import NonbondedGenerator
 
-    names = set()
+    # Match OpenMM's parameter lookup order. Older Amber XMLs encode the
+    # charge on the NonbondedForce type. Newer ones use a residue attribute.
+    by_type = next((g.params.paramsForType for g in forcefield.getGenerators()
+                    if isinstance(g, NonbondedGenerator)), {})
+    identities = {}
     by_charge = defaultdict(list)
     for name, template in forcefield._templates.items():
         if len(template.atoms) != 1:
             continue
-        names.add(name)
         atom = template.atoms[0]
-        if atom.element is not None and "charge" in atom.parameters:
-            by_charge[atom.element, float(atom.parameters["charge"])].append(name)
+        charge = by_type.get(atom.type, {}).get("charge", atom.parameters.get("charge"))
+        if atom.element is not None and charge is not None:
+            identities[name] = (atom.element.symbol, float(charge))
+            by_charge[identities[name]].append(name)
 
     bindings = {}
     ions = set()
+    declared_ions = declared_ions or {}
     for residue in topology.residues():
         name = bare_ion_template_request(residue.name)
-        if name is None or residue.name in ions:
+        declaration = declared_ions.get(residue.name)
+        if (name is None and declaration is None) or residue.name in ions:
             continue
         atoms = list(residue.atoms())
         if len(atoms) != 1:
             continue
         ions.add(residue.name)
-        if residue.name in names:
-            bindings[residue.name] = residue.name
-        elif name in names:
-            bindings[residue.name] = name
-        elif name in BARE_ION_CHARGES:
-            matches = by_charge[atoms[0].element, BARE_ION_CHARGES[name]]
-            if len(matches) == 1:
-                bindings[residue.name] = matches[0]
-    return bindings, sorted(ions)
+        symbol = atoms[0].element.symbol if atoms[0].element is not None else None
+        identity = declaration or (symbol, BARE_ION_CHARGES.get(name))
+        if symbol != identity[0]:
+            continue
+        exact = next((key for key in (residue.name, name) if key in identities), None)
+        if exact is not None:
+            if identities[exact] == identity:
+                bindings[residue.name] = exact
+        elif len(by_charge[identity]) == 1:
+            bindings[residue.name] = by_charge[identity][0]
+    # A name lost during parsing must not silently drop its charge check.
+    return bindings, sorted(ions.union(declared_ions))
 
 
 def standard_ion_residue_templates(topology: Any, water_model: str | None, *, bindings=None) -> dict:

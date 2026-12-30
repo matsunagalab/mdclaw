@@ -4,7 +4,8 @@ import inspect
 import json
 import logging
 import shlex
-from functools import wraps
+from contextlib import contextmanager
+from functools import partial, wraps
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
@@ -1494,7 +1495,17 @@ def _release_owner(job_dir: str, node_id: str) -> None:
     clear_owner(job_dir, node_id)
 
 
-def _claim_node(job_dir: str, node_id: str) -> bool:
+def slurm_submission_matches(metadata: dict, job_id: str) -> bool:
+    """A child stamped as parent_task can also be monitored by its array parent."""
+    recorded = metadata.get("slurm_job_id")
+    if not recorded or not job_id:
+        return True
+    ids = {str(recorded), str(metadata.get("slurm_parent_job_id") or recorded)}
+    return str(job_id) in ids or any(job.split("_", 1)[0] == str(job_id) for job in ids)
+
+
+def _claim_node(job_dir: str, node_id: str, *, observe_terminal: bool = False,
+                ended_slurm_job_id: Optional[str] = None) -> bool:
     """Claim execution under node.lock. Return whether this call acquired the owner."""
     from mdclaw.node.owner import OwnerHeartbeat, owner_is_this_process, owner_liveness, read_owner, write_owner
 
@@ -1502,10 +1513,21 @@ def _claim_node(job_dir: str, node_id: str) -> bool:
     with file_lock(node_dir / "node.lock"):
         data = json.loads((node_dir / "node.json").read_text())
         if _node_is_terminal(data):
+            # A failure observer can add evidence beside a sealed node.
+            # It must neither claim execution nor change the node itself.
+            if observe_terminal:
+                return False
             raise _sealed_node_error(data)
         record = read_owner(job_dir, node_id)
         ours = owner_is_this_process(record)
-        if record is not None and not ours:
+        # The scheduler knows a job ended before its last heartbeat expires.
+        # Recheck both identities under the claim lock: a resubmission between
+        # the scheduler observation and this write must not be failed.
+        if ended_slurm_job_id and not slurm_submission_matches(data.get("metadata") or {}, ended_slurm_job_id):
+            raise NodeAlreadyRunningError(f"Node '{node_id}' belongs to another Slurm submission.")
+        owner_ended = bool(ended_slurm_job_id and record
+                           and str(record.get("slurm_job_id") or "") == str(ended_slurm_job_id))
+        if record is not None and not owner_ended and (not ours or ended_slurm_job_id):
             liveness = owner_liveness(job_dir, node_id)
             if liveness.get("alive"):
                 started = record.get("started_at")
@@ -1525,30 +1547,38 @@ def _claim_node(job_dir: str, node_id: str) -> bool:
     return not ours
 
 
-def reserve_during_validation(tool):
-    """Protect a tool's in-memory validation before it can call begin_node.
+@contextmanager
+def _node_reservation(job_dir, node_id, *, observe_terminal=False, ended_slurm_job_id=None):
+    """Reserve a node for a guarded write and release only this invocation's claim."""
+    from mdclaw.node.owner import owner_is_this_process, read_owner
+
+    acquired = _claim_node(job_dir, node_id, observe_terminal=observe_terminal,
+                           ended_slurm_job_id=ended_slurm_job_id)
+    try:
+        yield
+    finally:
+        if acquired and owner_is_this_process(read_owner(job_dir, node_id)):
+            _release_owner(job_dir, node_id)
+
+
+def reserve_during_validation(tool=None, *, observe_terminal: bool = False):
+    """Protect validation and failure recording before begin_node.
 
     A validation refusal must keep the status pending, but a second process
     must not record a failure against the first process's active node.
     """
+    if tool is None:
+        return partial(reserve_during_validation, observe_terminal=observe_terminal)
     signature = inspect.signature(tool)
 
     @wraps(tool)
     def reserved(*args, **kwargs):
-        from mdclaw.node.owner import owner_is_this_process, read_owner
-
         bound = signature.bind(*args, **kwargs).arguments
         job_dir, node_id = bound.get("job_dir"), bound.get("node_id")
         if not job_dir or not node_id or not (Path(job_dir) / "nodes" / node_id / "node.json").is_file():
             return tool(*args, **kwargs)
-        acquired = _claim_node(job_dir, node_id)
-        try:
+        with _node_reservation(job_dir, node_id, observe_terminal=observe_terminal):
             return tool(*args, **kwargs)
-        finally:
-            # Completion and failure release the owner themselves. An early
-            # refusal or exception must also release this invocation's claim.
-            if acquired and owner_is_this_process(read_owner(job_dir, node_id)):
-                _release_owner(job_dir, node_id)
 
     return reserved
 
@@ -1639,6 +1669,7 @@ def complete_node(
     write_event(job_dir, node_id, "tool_completed", success=True)
 
 
+@reserve_during_validation
 def _finalize_failed_node(
     job_dir: str,
     node_id: str,

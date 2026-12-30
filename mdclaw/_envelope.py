@@ -719,7 +719,9 @@ def next_step(job_dir: str, node_id: Optional[str], tools: dict,
                 step["reason"] = (f"{node_id} cannot run until parent {blocker_id} "
                                   f"({blocker_status}) is completed")
                 return step
-        refusal = (node.get("metadata") or {}).get("last_refusal") or {}
+        from mdclaw.node.failure import pending_recovery
+
+        refusal = pending_recovery(job_dir, node)
         if refusal.get("retry_same_node") is False:
             step = {"action": "branch", "node_id": node_id, "node_type": node_type,
                     "trace_command": (f"mdclaw trace_failure --job-dir {shlex.quote(job_dir)} "

@@ -52,10 +52,14 @@ signature, update the relevant section here and the matching skill examples.
   eligible positions it prefers higher occupancy, then lower isotropic B
   factor, then the first altloc label in lexical order. When waters overlap,
   a metal contact takes priority. Only accepted positions exclude other
-  waters. Each alternative competes at its own occupancy and B factor.
+  waters. If the preferences form a cycle, prep breaks the tie within
+  that group and rechecks the remaining candidates. Two water oxygens
+  exactly 2.200 Å apart pass the overlap check.
   Both partners use the same PDB coordinate conversion (0.001 Å), including
   ties at the 3.200 Å cutoff. Waters without an mmCIF author number retain
-  a null `resnum` and a zero-based `source_water_index`.
+  a null `resnum` and a zero-based `source_water_index`. When sites share
+  an author identifier, prep preserves PDB TER boundaries and mmCIF
+  `label_asym_id` and also records the index to distinguish the sites.
   Prep excludes waters with no occupied position (`zero_occupancy`), adds
   two H atoms per retained O and appends WAT residues to the prepared PDB.
   `crystal_waters.json` records author and merged IDs, oxygen positions,
@@ -80,7 +84,8 @@ signature, update the relevant section here and the matching skill examples.
   over a cached absolute path. An unreadable linked plan blocks prep with
   `study_plan_invalid`. Both free-energy builders
   refuse retained waters before starting. Branch a fresh prep with
-  `--keep-waters none` and solvate that branch.
+  `--keep-waters none` from the original source, repeat any preparation
+  steps that derived the intended system, and solvate that branch.
   Protein `residue_ranges` select deposited polymer positions, not every integer
   between author endpoints. The result's `kept_residue_ranges` (protected from
   `--output brief`; also `preparation_summary.kept_residue_ranges` and each
@@ -278,8 +283,10 @@ signature, update the relevant section here and the matching skill examples.
   a box. New records identify the output by SHA-256. Older records use
   its basename and the available counts and residue positions. A zero count
   must agree with the prep and portable records. The membrane path below
-  explicitly accounts for removal. Both free-energy builders reject
-  inconsistent records before construction. Solvation also checks water
+  explicitly accounts for removal. The Amber, OpenMM and free-energy
+  builders check these records before construction. Reordering waters in
+  a hashed box invalidates the record even if their coordinates and labels
+  are unchanged. Solvation also checks water
   aliases recognized by the topology reader (including SOL with an extra
   point) to prevent unrecorded waters from entering the box as solute.
   The OpenMM fallback uses Amber water files for TIP3P, TIP4P-Ew and
@@ -287,8 +294,12 @@ signature, update the relevant section here and the matching skill examples.
   adding extra particles and again before solvation to preserve charge
   states such as FE (3+) and FE2 (2+). Unambiguous case variants such as
   TM and Tm resolve to the same ion throughout prep, solvation and coordination
-  reporting. Ambiguous spellings require the exact ion identity. Missing
-  templates return `unsupported_ion_for_water_model`. When no fallback
+  reporting. Solvation and topology validation reconcile monatomic
+  residue names with the PDB element and any declared formal charge,
+  checking alternate positions before the reader picks a conformer.
+  For example, AG1 and TL1 require monovalent templates. Ambiguous
+  spellings require the exact ion identity. Conflicting identities and
+  missing templates return `unsupported_ion_for_water_model`. When no fallback
   model covers all ions, the remedy identifies a compatible water model
   for packmol-memgen if one is available.
   The packmol-memgen path first tries
@@ -304,7 +315,9 @@ signature, update the relevant section here and the matching skill examples.
 - `embed_in_membrane(...)`: membrane embedding and solvation. A prep that
   retained water is refused with `crystal_waters_tool_unsupported`. Retry the
   pending node with `--drop-crystal-waters` to strip only its working copy
-  before orientation. The receipt and node report `crystal_waters.dropped`.
+  before orientation. If the node conditions fix `drop_crystal_waters`
+  to false, create a sibling solv node that permits removal instead.
+  The receipt and node report `crystal_waters.dropped`.
   Keep `membrane_metadata.json` beside the exported PDB for direct builds.
   The patch cache
   is probed before orientation: a patch-tile miss with
@@ -469,8 +482,10 @@ signature, update the relevant section here and the matching skill examples.
 
 - `build_amber_system(...)`: openmmforcefields-based topology builder.
   Both topology builders omit default crystal waters from an unsolvated
-  prep for vacuum and implicit solvent, reporting the count. Explicit
-  retention requires periodic explicit solvent. A recognized solvated box
+  prep for vacuum and implicit solvent, reporting the count. The same
+  residue classifier identifies waters during validation and removal,
+  including H2O, TIP3, SPC, OPC and T5P. Explicit retention requires
+  periodic explicit solvent. A recognized solvated box
   cannot be used for a nonperiodic build. Start directly from prep and skip solv.
   An explicit-solvent sibling branch does not change this route.
   In node mode both builders, minimization and equilibration compare the
@@ -555,14 +570,20 @@ signature, update the relevant section here and the matching skill examples.
   `satisfies_min_node_contract=false` markers as `build_amber_system`; it is
   not a replacement for a `min` node. Users supply XML they already trust.
   For a periodic build, a matching solvation bundle supplies missing cell
-  lengths and the water model. The builder checks the XML names and the
-  loaded HOH atom types against that model on both direct and DAG inputs.
+  lengths and the water model. The builder checks the XML names, loaded
+  HOH atom types and number of sites per water after adding extra
+  particles. These checks apply to direct and DAG inputs, including
+  templates with other residue names. A TIP5P template cannot be used
+  with a TIP3P box. If fixed topology conditions require incompatible
+  settings, use the returned command to create a sibling topology.
   It can recognize standard water templates even in a renamed XML or an
   `Include`. Custom types outside the catalog require independent validation.
   The builder uses HOH internally for rigid-water
   constraints and hydrogen mass repartitioning, then restores the exported
   residue names. Standard ions are bound to the loaded XML by name or by
-  an unambiguous element and charge match. A GB force in the constructed
+  an unambiguous element and charge match. Charges may come from either
+  the template atom or the NonbondedForce atom type, as in older Amber
+  XML files. A GB force in the constructed
   system triggers the same solvent checks even if its XML has a custom
   filename. Implicit solvent has two
   research tiers: (a) **shipped GB XML** — pass

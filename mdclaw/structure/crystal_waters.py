@@ -16,7 +16,7 @@ record names it.
 from __future__ import annotations
 
 import json
-import shlex
+from collections import Counter
 from pathlib import Path
 from typing import Any, Iterable, Optional
 
@@ -34,8 +34,10 @@ KEPT_WATER_RESNAME = "WAT"
 # First-shell cutoff for a metal-oxygen contact. Ln3+ / Ca2+ waters sit at
 # 2.3-2.6 A and the second shell starts beyond 3.7 A.
 METAL_WATER_ANGSTROM = 3.2
-# Include exactly 3.200 Å after subtraction of rounded PDB coordinates.
-SHELL_LIMIT = METAL_WATER_ANGSTROM + 1e-9
+# Subtracting PDB coordinates can put a distance exactly on the cutoff
+# a few ulps to either side. Keep inclusive and strict tests consistent.
+DISTANCE_EPSILON = 1e-9
+SHELL_LIMIT = METAL_WATER_ANGSTROM + DISTANCE_EPSILON
 # Water oxygen to a prepared heavy atom / hydrogen / bare ion. Ordinary
 # hydrogen bonds are 2.6-3.0 A (O...O) and 1.6-2.0 A (H...O).
 CLASH_HEAVY_ANGSTROM = 2.2
@@ -187,6 +189,33 @@ def resolve_keep_waters(requested: Optional[str], *, solvent_type: Optional[str]
 # ---------------------------------------------------------------------------
 
 
+def _deposit_structure(path: Path):
+    """Preserve chain boundaries when author residue numbers are reused."""
+    import gemmi
+
+    if path.suffix.lower() not in (".cif", ".mmcif"):
+        return gemmi.read_pdb(str(path), split_chain_on_ter=True)
+
+    # Gemmi can pool atoms from different label_asym_id values into the
+    # same author residue. Partition by both chain IDs before that grouping,
+    # then restore the author identifiers used for reporting.
+    block = gemmi.cif.read(str(path))[0]
+    authors = block.find_values("_atom_site.auth_asym_id")
+    labels = block.find_values("_atom_site.label_asym_id")
+    chains = {}
+    for row, (author, label) in enumerate(zip(authors, labels)):
+        key = (gemmi.cif.as_string(author), gemmi.cif.as_string(label))
+        if key not in chains:
+            chains[key] = str(len(chains))
+        authors[row] = chains[key]
+    structure = gemmi.make_structure_from_block(block)
+    if chains:
+        names = {name: author or label for (author, label), name in chains.items()}
+        for chain in structure[0]:
+            chain.name = names[chain.name]
+    return structure
+
+
 def _read_deposit(structure_file: str | Path) -> tuple[list[dict], list[tuple[float, float, float]]]:
     """``(waters, non-water heavy-atom positions)`` of the model prep reads (the first).
 
@@ -195,11 +224,7 @@ def _read_deposit(structure_file: str | Path) -> tuple[list[dict], list[tuple[fl
     """
     import gemmi
 
-    path = Path(structure_file)
-    if path.suffix.lower() in (".cif", ".mmcif"):
-        structure = gemmi.make_structure_from_block(gemmi.cif.read(str(path))[0])
-    else:
-        structure = gemmi.read_pdb(str(path))
+    structure = _deposit_structure(Path(structure_file))
     # Use the very same PDB writer as split_molecules. Python round() and
     # Gemmi disagree at half-milliangstrom ties. Project a copy of the first
     # model so PDB chain length limits never change the author identities.
@@ -225,16 +250,14 @@ def _read_deposit(structure_file: str | Path) -> tuple[list[dict], list[tuple[fl
                 deposited.extend(xyz for a, xyz in atoms
                                  if not a.element.is_hydrogen and a.altloc in ("\0", " ", "", "A"))
                 continue
-            # Gemmi groups unnumbered waters into one residue. Blank oxygen
-            # labels are separate sites. A repeated label starts a new set of
-            # alternatives. Preserve a missing author number as null.
+            # A single residue can still contain several water sites. Each
+            # blank oxygen or repeated altloc starts a new set of alternatives.
             groups: list[dict] = []
             for atom, xyz in atoms:
                 if atom.element.name != "O":
                     continue
                 alt = atom.altloc.strip("\0 ")
-                if not groups or (residue.seqid.num is None and
-                                  (not alt or "" in groups[-1] or alt in groups[-1])):
+                if not groups or not alt or "" in groups[-1] or alt in groups[-1]:
                     groups.append({})
                 groups[-1][alt] = {
                     "altloc": alt, "occupancy": round(float(atom.occ), 6),
@@ -244,11 +267,16 @@ def _read_deposit(structure_file: str | Path) -> tuple[list[dict], list[tuple[fl
                 waters.append({
                     "author_chain": chain.name,
                     "resnum": residue.seqid.num,
-                    **({"source_water_index": len(waters)} if residue.seqid.num is None else {}),
                     "icode": str(residue.seqid.icode or "").strip(),
                     "resname": name,
                     "positions": list(positions.values()),
                 })
+    # Disambiguate before filtering so even excluded sites retain stable IDs.
+    keys = [(w["author_chain"], w["resnum"], w["icode"]) for w in waters]
+    counts = Counter(keys)
+    for index, (water, key) in enumerate(zip(waters, keys)):
+        if water["resnum"] is None or counts[key] > 1:
+            water["source_water_index"] = index
     return waters, deposited
 
 
@@ -294,7 +322,7 @@ def _clash(xyz: Any, heavy: Any, hydrogen: Any, ion: Any) -> Optional[float]:
     for points, cutoff in ((heavy, CLASH_HEAVY_ANGSTROM), (hydrogen, CLASH_HYDROGEN_ANGSTROM),
                            (ion, CLASH_ION_ANGSTROM)):
         distance = _nearest(points, xyz)
-        if distance < cutoff:
+        if distance < cutoff - DISTANCE_EPSILON:
             return distance
     return None
 
@@ -340,6 +368,32 @@ def _water_hydrogens(oxygen: Any, metals: Any, heavy: Any, hydrogen: Any) -> Any
     return best
 
 
+def _cycle_winner(remaining: set[int], preferred: list[set[int]], conflicts: list[set[int]]) -> int:
+    """Break a tie inside a preference cycle with no higher-priority outside contender."""
+    def visit(start: int, seen: set[int], *, reverse: bool) -> None:
+        stack = [start]
+        while stack:
+            node = stack.pop()
+            if node in seen:
+                continue
+            seen.add(node)
+            neighbours = preferred[node] if reverse else conflicts[node] - preferred[node]
+            stack.extend(neighbours & remaining)
+
+    # Traverse from winners to losers. The last traversal root lies in a
+    # source strongly connected component: any other component able to
+    # reach it would have visited it earlier or started a later traversal.
+    seen: set[int] = set()
+    for node in sorted(remaining):
+        if node not in seen:
+            root = node
+            visit(root, seen, reverse=False)
+    # Following preferences back from that root now visits only its cycle.
+    cycle: set[int] = set()
+    visit(root, cycle, reverse=True)
+    return min(cycle)
+
+
 def _nonoverlapping_positions(candidates: list[list[dict]]) -> dict[int, dict]:
     """Resolve competing oxygen positions before discarding any viable water.
 
@@ -363,7 +417,8 @@ def _nonoverlapping_positions(candidates: list[list[dict]]) -> dict[int, dict]:
         # Earlier positions outrank this one at overlapping sites, except
         # that alternative positions of the same water compete by quality
         # even when far apart or on different sides of the shell boundary.
-        nearby = np.flatnonzero(np.linalg.norm(xyz[:n] - xyz[n], axis=1) < DUPLICATE_WATER_ANGSTROM)
+        distances = np.linalg.norm(xyz[:n] - xyz[n], axis=1)
+        nearby = np.flatnonzero(distances < DUPLICATE_WATER_ANGSTROM - DISTANCE_EPSILON)
         alternatives = by_water.setdefault(i, [])
         for k in set(nearby.tolist()).union(alternatives):
             conflicts[n].add(k)
@@ -380,7 +435,7 @@ def _nonoverlapping_positions(candidates: list[list[dict]]) -> dict[int, dict]:
         ready = [n for n in remaining if preferred[n].isdisjoint(remaining)]
         # A mixed intra/inter-residue preference cycle has no outright
         # winner. Break that tie by the same global metal/quality ordering.
-        for n in ready or [min(remaining)]:
+        for n in ready or [_cycle_winner(remaining, preferred, conflicts)]:
             *_, i, j = ranked[n]
             accepted[i] = candidates[i][j]
             remaining.remove(n)
@@ -445,7 +500,7 @@ def select_crystal_waters(structure_file: str | Path, solute_files: Iterable[str
         for water in group:
             xyz = np.asarray(water["xyz"])
             if ("metal" not in water
-                    and _nearest(deposited_xyz, xyz) < _nearest(retained, xyz) - OWNER_SLACK_ANGSTROM):
+                    and _nearest(deposited_xyz, xyz) < _nearest(retained, xyz) - OWNER_SLACK_ANGSTROM - DISTANCE_EPSILON):
                 water["reason"] = "belongs_to_unselected_component"
             elif (clash := _clash(xyz, heavy, hydrogen, ion)) is not None:
                 water["reason"] = "clashes_with_prepared_solute"
@@ -493,7 +548,10 @@ def source_water_id(entry: dict) -> str:
     number = entry["resnum"]
     if number is None:
         number = f"site-{entry['source_water_index'] + 1}"
-    return f"{entry['author_chain']}:{number}{entry['icode']}"
+    identity = f"{entry['author_chain']}:{number}{entry['icode']}"
+    if entry["resnum"] is not None and "source_water_index" in entry:
+        identity += f"@site-{entry['source_water_index'] + 1}"
+    return identity
 
 
 def describe_water(entry: dict) -> str:
@@ -594,8 +652,9 @@ def _validate_water_record(record: dict) -> None:
         if (not all(isinstance(water.get(k), str) for k in ("resname", "author_chain", "icode", "merged_chain"))
                 or not isinstance(water.get("merged_resnum"), int)
                 or not (type(water.get("resnum")) is int or (
-                    "resnum" in water and water["resnum"] is None
-                    and type(water.get("source_water_index")) is int and water["source_water_index"] >= 0))):
+                    "resnum" in water and water["resnum"] is None and "source_water_index" in water))
+                or ("source_water_index" in water and
+                    (type(water["source_water_index"]) is not int or water["source_water_index"] < 0))):
             raise ValueError("incomplete water identity")
         if "metal" in water:
             metal = water["metal"]
@@ -677,34 +736,42 @@ def water_residue_indices(pdb_file: str | Path, keys: Optional[set] = None) -> l
             if is_water_block(lines, block) and (keys is None or _water_key(lines[block[0]]) in keys)]
 
 
-def drop_residues(source: str | Path, output: str | Path, indices: Iterable[int]) -> None:
-    """Copy a PDB without the water residues at these positions."""
+def drop_residues(source: str | Path, output: str | Path,
+                  indices: Optional[Iterable[int]] = None) -> tuple[int, int]:
+    """Drop selected waters (all if omitted) and return residue and atom counts."""
     from mdclaw.structure.pdb_utils import _pdb_residue_blocks
 
-    lines = Path(source).read_text(errors="ignore").splitlines()
+    lines = Path(source).read_text().splitlines(keepends=True)
     blocks = _pdb_residue_blocks(lines)
     gone: set[int] = set()
-    for i in indices:
+    count = 0
+    candidates = range(len(blocks)) if indices is None else set(indices)
+    for i in candidates:
         if not is_water_block(lines, blocks[i]):
-            raise ValueError(f"residue {i} of {source} is not water")
+            if indices is not None:
+                raise ValueError(f"residue {i} of {source} is not water")
+            continue
         gone.update(blocks[i])
-    Path(output).write_text("\n".join(line for i, line in enumerate(lines) if i not in gone) + "\n")
+        count += 1
+    if gone or Path(output) != Path(source):
+        Path(output).write_text("".join(line for i, line in enumerate(lines) if i not in gone))
+    return count, len(gone)
 
 
 def kept_waters_unsupported(tool: str, count: int, *, job_dir: Optional[str],
                             node_id: Optional[str]) -> dict:
-    """Refusal of a tool that cannot carry kept waters; one flag on the same node fixes it."""
+    """Omission can be requested on this node unless its conditions forbid it."""
+    from mdclaw.node.failure import condition_recovery
+
     message = (f"The prepared structure carries {count} kept crystal water(s), which {tool} does not "
                "support yet.")
-    context = ""
-    if job_dir and node_id:
-        context = f"--job-dir {shlex.quote(str(job_dir))} --node-id {shlex.quote(str(node_id))} "
+    recovery = condition_recovery(
+        job_dir, node_id, "drop_crystal_waters",
+        f"Run {tool} with --drop-crystal-waters added to the other options to omit these waters.")
     return {
         "code": "crystal_waters_tool_unsupported",
         "message": message,
-        "next_action": (f"Run the same (still pending) node again with --drop-crystal-waters added to your "
-                        f"other options: mdclaw {context}{tool} --drop-crystal-waters ... It leaves them out, "
-                        "as prepare_complex --keep-waters none does."),
+        **recovery,
         "hints": ["Report the missing structural waters as a limitation of the model."],
         "context": {"tool": tool, "crystal_waters": count},
     }
@@ -835,24 +902,32 @@ def topology_water_count(pdb_file: Path, job_dir, node_id) -> int:
     return record["count"] if record.get("solvated") else len(record.get("kept", []))
 
 
-def dry_topology_refusal(record: dict) -> Optional[dict]:
+def dry_topology_refusal(record: dict, *, job_dir: Optional[str] = None,
+                         node_id: Optional[str] = None, dry_options: tuple[str, ...] = ()) -> Optional[dict]:
     """A late change to GB or vacuum may drop default waters only before solvation."""
     if "refusal" in record:
         return record["refusal"]
     if record.get("solvated"):
+        from mdclaw.node.failure import condition_recovery
+
         message = "A solvated box cannot be used as input for an implicit or vacuum topology."
         code = "crystal_waters_route_unsupported" if record["count"] else "implicit_solvent_explicit_box_conflict"
         return {"success": False, "code": code, "message": message, "errors": [message],
                 "error_type": "ValidationError",
-                "next_action": "Build a periodic explicit topology from this box, or branch directly from "
-                               "prepare_complex --keep-waters none and skip solv for implicit solvent or vacuum."}
+                **condition_recovery(
+                    job_dir, node_id, dry_options,
+                    "Build a periodic explicit topology from this box, or branch directly from "
+                    "prepare_complex --keep-waters none and skip solv for implicit solvent or vacuum.")}
     if record.get("mode_source") != "argument" or not record.get("kept"):
         return None
+    from mdclaw.node.failure import prep_branch_recovery
+
     message = "Explicitly retained crystal waters require an explicit solvent box."
     return {"success": False, "code": "crystal_waters_route_unsupported",
             "message": message, "errors": [message],
-            "next_action": "Leave this node pending. Branch a new prep with --keep-waters none "
-                           "and build a new topology from it, or solvate the original prep first."}
+            **prep_branch_recovery(
+                job_dir, node_id, "Run a new prep with --keep-waters none, repeat any derived prep steps "
+                "and build a new topology from it, or solvate the original prep first.")}
 
 
 def derive_water_record(result: dict, record: dict, output: Path, directory: Path, *,

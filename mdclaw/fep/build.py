@@ -271,11 +271,15 @@ def _resolve_inputs(
             extra={"next_action": "Restore the matching prep and solvation records or branch from a new prep."}
         ) from exc
     if kept:
+        from mdclaw.node.failure import prep_branch_recovery
+
         raise BuildStepError(
             code="crystal_waters_tool_unsupported",
             message=f"FEP and ABFE cannot use {kept} retained crystal water(s).",
-            extra={"next_action": "Leave this topology pending. Branch a new prep with --keep-waters none, "
-                                  "solvate it and create a new topology for the free-energy calculation."})
+            extra=prep_branch_recovery(
+                job_dir, node_id,
+                "Run a new prep with --keep-waters none, repeat any derived prep steps, "
+                "solvate and create a new topology for the free-energy calculation."))
     return _Inputs(
         pdb_file=wt_pdb, forcefield=forcefield, water_model=water_model, box_dimensions=box_dimensions,
         is_membrane=is_membrane, ligand_chemistry=ligand_chemistry, disulfide_bonds=disulfide_bonds,

@@ -213,3 +213,44 @@ def test_a_duplicate_jobs_end_does_not_fail_the_node_its_live_owner_runs(tmp_pat
     assert _sync_slurm_state_to_node(str(jd), "prod_001", "FAILED", slurm_job_id="141979") is None
     assert read_node(str(jd), "prod_001")["status"] == "failed"
     assert read_owner(str(jd), "prod_001") is None
+
+
+@pytest.mark.parametrize(("state", "code"), [
+    ("FAILED", "slurm_failed"),
+    ("COMPLETED", "slurm_completed_without_node_completion"),
+])
+def test_scheduler_end_supersedes_only_the_matching_fresh_heartbeat(tmp_path, monkeypatch, state, code):
+    from mdclaw.node.lifecycle import update_node_status
+
+    job, node = str(_job(tmp_path)), "prod_001"
+    monkeypatch.setattr("mdclaw.node.owner.slurm_job_alive", lambda _: None)
+    update_node_status(job, node, "running")
+    record = write_owner(job, node, executor="stage_tool", scheme_id=None)
+    record.update(host="other-compute-host", slurm_job_id="141979")
+    _atomic_write_json(owner_path(job, node), record)
+    _sync_slurm_state_to_node(job, node, state, slurm_job_id="141980")
+    assert read_owner(job, node) == record
+    _sync_slurm_state_to_node(job, node, state, slurm_job_id="141979")
+    after = read_node(job, node)
+    assert after["status"] == "failed"
+    assert after["metadata"]["failure_code"] == code
+    assert read_owner(job, node) is None
+
+
+def test_job_resubmitted_during_end_check_keeps_its_node(tmp_path, monkeypatch):
+    from mdclaw.node.lifecycle import update_node_status
+    from mdclaw.slurm import node_sync
+
+    job, node = str(_job(tmp_path)), "prod_001"
+    update_node_status(job, node, "running")
+
+    def new_submission(*args):
+        data = read_node(job, node)
+        data["metadata"]["slurm_job_id"] = "141980"
+        _atomic_write_json(Path(job, "nodes", node, "node.json"), data)
+        return None
+
+    monkeypatch.setattr(node_sync, "_live_owner_elsewhere", new_submission)
+    _sync_slurm_state_to_node(job, node, "FAILED", slurm_job_id="141979")
+    assert read_node(job, node)["status"] == "running"
+    assert not Path(job, "nodes", node, "artifacts", "failure").exists()

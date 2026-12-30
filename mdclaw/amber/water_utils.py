@@ -389,58 +389,22 @@ def strip_crystal_waters(input_pdb: Path, output_pdb: Path) -> dict:
             - waters_removed: int - Number of water residues removed
             - atoms_removed: int - Number of water atoms removed
     """
-    water_names = {"WAT", "HOH", "SOL", "TP3", "OPC", "T4P", "T5P", "H2O", "DOD", "D2O"}
-
-    result = {
-        "success": False,
-        "waters_removed": 0,
-        "atoms_removed": 0,
-    }
+    from mdclaw.structure.crystal_waters import drop_residues
 
     try:
-        lines_to_keep = []
-        water_residues = set()
-        atoms_removed = 0
-
-        with open(input_pdb, 'r') as f:
-            for line in f:
-                if line.startswith(('ATOM', 'HETATM')):
-                    res_name = line[17:20].strip()
-                    if res_name in water_names:
-                        # Track water residue
-                        res_num = line[22:26].strip()
-                        chain = line[21:22]
-                        water_residues.add(f"{chain}:{res_num}")
-                        atoms_removed += 1
-                        continue  # Skip this line
-                lines_to_keep.append(line)
-
-        with open(output_pdb, 'w') as f:
-            f.writelines(lines_to_keep)
-
-        result["success"] = True
-        result["waters_removed"] = len(water_residues)
-        result["atoms_removed"] = atoms_removed
-
-        if len(water_residues) > 0:
-            logger.info(f"Stripped {len(water_residues)} crystal water(s) ({atoms_removed} atoms) from PDB")
-
-    except Exception as e:
-        logger.error(f"Failed to strip crystal waters: {e}")
-        result["errors"] = [str(e)]
-
-    return result
+        waters, atoms = drop_residues(input_pdb, output_pdb)
+        return {"success": True, "waters_removed": waters, "atoms_removed": atoms}
+    except (OSError, ValueError) as exc:
+        return {"success": False, "waters_removed": 0, "atoms_removed": 0, "errors": [str(exc)]}
 
 
 def dry_topology_input(result: dict, source: Path, target: Path) -> Path:
-    """Exclude waters from nonperiodic builds, writing only to the builder's copy."""
-    from mdclaw.amber.content_detection import detect_water_type
-
-    if not detect_water_type(source)["has_waters"]:
-        return source
+    """Use the same residue classifier as prep, even for four-column aliases."""
     stripped = strip_crystal_waters(source, target)
     if not stripped["success"]:
         raise OSError("Could not strip water: " + ", ".join(stripped["errors"]))
+    if not stripped["waters_removed"]:
+        return source
     count = stripped["waters_removed"]
     result["crystal_waters"] = {"count": 0, "dropped": count}
     result["warnings"].append(f"Removed {count} crystal water(s) for nonperiodic topology.")
