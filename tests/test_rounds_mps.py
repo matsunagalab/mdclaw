@@ -103,7 +103,7 @@ class FakeSlurm:
                 argv = argv[:start + 1] + argv[end:]
                 truncated = True
             proc = subprocess.run([sys.executable, "-m", "mdclaw._cli", *argv],
-                                  capture_output=True, text=True, env=dict(os.environ))
+                                  capture_output=True, text=True, env=dict(os.environ, SLURM_JOB_ID=job_id))
             assert proc.returncode == 0, (proc.stdout[-1500:], proc.stderr[-1500:])
         state = "TIMEOUT" if truncated else "COMPLETED"
         if truncated:

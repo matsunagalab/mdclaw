@@ -11,10 +11,10 @@ Separate from ``metal_site.py`` on purpose: that module's element list decides
 which cysteines become thiolates, and Mg, Ca and the lanthanides must not enter
 that decision. Here a metal is any bare ion the force field gives +2 or more.
 
-Residues are compared, not atoms, so the two carboxylate oxygens of one residue
-(whose names can swap in prep) count as the same donor. The solute keeps prep's
-residue order through solvation and topology, so residues are matched by
-position, and the match is verified by atom names before anything is reported.
+Compare the donors of each coordinating residue as a multiset. Swapping the
+labels of two equivalent carboxylate oxygens preserves the contact, but losing
+one oxygen from a bidentate contact changes it. Solvation and topology preserve
+the solute residue order, so residues are matched by position.
 """
 
 from __future__ import annotations
@@ -145,6 +145,20 @@ def has_multivalent_metal(pdb_file: str | Path) -> bool:
                for line in Path(pdb_file).read_text(errors="ignore").splitlines())
 
 
+def _donor_signature(residue: dict, names: list[str]) -> list[str]:
+    """Group interchangeable oxygens by chemical site, preserving multiplicity."""
+    resname = residue["resname"].upper()
+    equivalent = {}
+    if resname in INSPECTED_PROTEIN_RESNAMES:
+        if resname[-3:] in {"ASP", "ASH"}:
+            equivalent.update(OD1="OD", OD2="OD")
+        elif resname[-3:] in {"GLU", "GLH"}:
+            equivalent.update(OE1="OE", OE2="OE")
+        if any(atom[0] in {"OXT", "OT2"} for atom in residue["atoms"]):
+            equivalent.update(O="OXT", OXT="OXT", OT1="OXT", OT2="OXT")
+    return sorted(equivalent.get(name, name) for name in names)
+
+
 def compare_metal_sites(reference_pdb: str | Path, current_pdb: str | Path,
                         *, waters_expected: bool = True) -> dict:
     """Compare each metal's first shell in ``current_pdb`` with the prepared structure.
@@ -186,6 +200,12 @@ def compare_metal_sites(reference_pdb: str | Path, current_pdb: str | Path,
 
         lost = old["in_shell"].keys() - new["in_shell"].keys()
         gained = new["in_shell"].keys() - old["in_shell"].keys()
+        changes = []
+        for owner in sorted(old["in_shell"].keys() & new["in_shell"].keys()):
+            prev, now = old["in_shell"][owner], new["in_shell"][owner]
+            a, b = paired[owner]
+            if _donor_signature(a, prev) != _donor_signature(b, now):
+                changes.append({"residue": a["label"], "prepared": sorted(prev), "current": sorted(now)})
         original = crystal.intersection(old["waters"])
         present = crystal.intersection(new["waters"])
         missing = sorted(original - present)
@@ -203,10 +223,11 @@ def compare_metal_sites(reference_pdb: str | Path, current_pdb: str | Path,
                        for o, names in sorted(new["in_shell"].items())],
             "donor_residues_gained": spelled(gained),
             "donor_residues_lost": spelled(lost),
+            "donor_atom_changes": changes,
             "waters_lost": len(missing),
             "waters_gained": len(added),
         }
-        site["changed"] = bool(gained or lost or missing or added)
+        site["changed"] = bool(gained or lost or changes or missing or added)
         report["sites"].append(site)
     return report
 
@@ -249,6 +270,9 @@ def record_metal_coordination(result: dict, current_pdb: Optional[str], *,
             changes.append("gained " + ", ".join(site["donor_residues_gained"]))
         if site["donor_residues_lost"]:
             changes.append("lost " + ", ".join(site["donor_residues_lost"]))
+        for donor in site["donor_atom_changes"]:
+            changes.append(f"{donor['residue']} donors changed from "
+                           f"{'/'.join(donor['prepared'])} to {'/'.join(donor['current'])}")
         if site["waters_lost"]:
             changes.append(f"lost {site['waters_lost']} of {site['waters']['prepared']} crystal water(s)")
         if site["waters_gained"]:

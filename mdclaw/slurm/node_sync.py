@@ -28,9 +28,9 @@ from mdclaw._node import (
     _sync_progress_node_entry,
     read_node,
     record_node_failure,
-    update_node_status,
 )
-from mdclaw.node.lifecycle import _node_reservation, slurm_submission_matches
+from mdclaw.node.lifecycle import _apply_status, _node_reservation, slurm_submission_matches
+from mdclaw.node.owner import owner_liveness
 from mdclaw.node.validation import _node_is_terminal, _terminal_node_sealed_response
 
 from mdclaw.slurm import _base
@@ -159,6 +159,22 @@ def _validate_node_ready_for_slurm_submit(job_dir: str, node_id: str) -> Optiona
     return None
 
 
+def _submission_owner_error(job_dir: str, node_id: str, *, stamping: Optional[str] = None) -> Optional[dict]:
+    """Under node.lock, keep an active claim stable through its final write."""
+    owner = owner_liveness(job_dir, node_id)
+    if not owner.get("alive"):
+        return None
+    # An MPS batch can already have registered its own worker.
+    if stamping and (owner.get("owner") or {}).get("slurm_job_id") == stamping:
+        return None
+    return create_validation_error(
+        "node_id", f"Node {node_id!r} has an active owner: {owner['reason']}.",
+        expected="a node without a live owner", actual=owner["reason"],
+        hints=[f"Wait for it with mdclaw wait_node --job-dir {job_dir} --node-id {node_id}."],
+        code="node_already_running",
+    )
+
+
 def _reserve_slurm_submission_on_node(
     job_dir: str,
     node_id: str,
@@ -221,6 +237,9 @@ def _reserve_slurm_submission_on_node(
                     hints=[_STALE_INTENT_HINT.format(job_dir=job_dir, node_id=node_id)],
                     code="slurm_node_submission_in_progress",
                 ), None
+            owner_error = _submission_owner_error(job_dir, node_id)
+            if owner_error:
+                return owner_error, None
             metadata.update({
                 "slurm_submission_intent_id": submission_intent_id,
                 "slurm_submission_kind": kind,
@@ -336,13 +355,15 @@ def _stamp_slurm_on_node(
                     f"(status={data.get('status')!r})"
                 )
             metadata = data.setdefault("metadata", {})
-            if submission_intent_id is not None:
-                actual = metadata.get("slurm_submission_intent_id")
-                if actual != submission_intent_id:
-                    return (
-                        f"could not stamp node {node_id}: submission intent "
-                        f"mismatch (expected {submission_intent_id!r}, got {actual!r})"
-                    )
+            actual = metadata.get("slurm_submission_intent_id")
+            if actual != submission_intent_id:
+                return (
+                    f"could not stamp node {node_id}: submission intent "
+                    f"mismatch (expected {submission_intent_id!r}, got {actual!r})"
+                )
+            owner_error = _submission_owner_error(job_dir, node_id, stamping=slurm_job_id)
+            if owner_error:
+                return owner_error["message"]
             existing = metadata.get("slurm_job_id")
             if existing and existing != slurm_job_id:
                 return (
@@ -355,23 +376,22 @@ def _stamp_slurm_on_node(
                 or "pending"
             )
             metadata.update(meta)
+            metadata.pop("last_cleared_slurm_job_id", None)
             for key in _SLURM_SUBMISSION_INTENT_KEYS:
                 metadata.pop(key, None)
+            # Publish status and ID together. Once a worker sees its job ID
+            # it can begin immediately, so a later queue write is unsafe.
+            if set_queued and data.get("status") != "running":
+                data["status"] = "queued"
             data["updated_at"] = datetime.now(timezone.utc).isoformat()
             _atomic_write_json(node_json, data)
-        if set_queued:
-            status_result = update_node_status(str(job_dir), node_id, "queued")
-            if not status_result.get("success", False):
-                _rollback_slurm_stamp_on_node(
-                    str(job_dir),
-                    node_id,
-                    slurm_job_id,
-                    prior_status,
-                )
-                return (
-                    f"could not mark node {node_id} queued: "
-                    f"{status_result.get('message') or status_result.get('error')}"
-                )
+            if set_queued:
+                try:
+                    _sync_progress_node_entry(str(job_dir), node_id, data)
+                except Exception as exc:
+                    _undo_stamp(data, prior_status)
+                    _atomic_write_json(node_json, data)
+                    return f"could not mark node {node_id} queued: {exc}"
         return None
     except Exception as e:
         return f"could not stamp node {node_id}: {e}"
@@ -386,6 +406,17 @@ def _try_scancel_submitted_job(job_id: str, timeout: int) -> Optional[str]:
         return None
     except Exception as exc:  # noqa: BLE001
         return f"could not scancel submitted SLURM job {job_id}: {exc}"
+
+
+def _undo_stamp(data: dict, prior_status: str) -> None:
+    """Disconnect old tracker records even when a new submission rolls back."""
+    metadata = data["metadata"]
+    metadata["last_cleared_slurm_job_id"] = metadata["slurm_job_id"]
+    for key in (*_SLURM_SUBMISSION_METADATA_KEYS, *_SLURM_SUBMISSION_INTENT_KEYS):
+        metadata.pop(key, None)
+    if data.get("status") == "queued":
+        data["status"] = prior_status if prior_status and prior_status != "queued" else "pending"
+    data["updated_at"] = datetime.now(timezone.utc).isoformat()
 
 
 def _rollback_slurm_stamp_on_node(
@@ -410,23 +441,16 @@ def _rollback_slurm_stamp_on_node(
                 )
             metadata = data.setdefault("metadata", {})
             current_job_id = metadata.get("slurm_job_id")
-            if current_job_id not in (None, slurm_job_id):
+            if current_job_id != slurm_job_id or metadata.get("slurm_submission_intent_id"):
                 return (
                     f"could not rollback node {node_id}: current "
                     f"slurm_job_id={current_job_id!r} does not match "
                     f"{slurm_job_id!r}"
                 )
-            for key in _SLURM_SUBMISSION_METADATA_KEYS:
-                metadata.pop(key, None)
-            for key in _SLURM_SUBMISSION_INTENT_KEYS:
-                metadata.pop(key, None)
-            if data.get("status") == "queued":
-                data["status"] = (
-                    prior_status
-                    if prior_status and prior_status != "queued"
-                    else "pending"
-                )
-            data["updated_at"] = datetime.now(timezone.utc).isoformat()
+            owner_error = _submission_owner_error(job_dir, node_id)
+            if owner_error:
+                return owner_error["message"]
+            _undo_stamp(data, prior_status)
             _atomic_write_json(node_json, data)
         _sync_progress_node_entry(str(Path(job_dir).resolve()), node_id, data)
     except Exception as exc:  # noqa: BLE001
@@ -553,8 +577,27 @@ def _mark_slurm_submission_uncertain(job_dir: str, node_id: str, submission_inte
         logger.warning("Could not write slurm_submission_uncertain event: %s", exc)
 
 
+def wait_for_worker_stamp(job_dir: str, node_id: str, metadata: dict, worker: str) -> None:
+    """Give a fast-starting worker a chance to see its ID, outside node.lock.
+
+    Only the submitter or check_job can release an uncertain reservation.
+    The worker can adopt its own job on a positive marker match.
+    """
+    intent = metadata["slurm_submission_intent_id"]
+    deadline = time.monotonic() + get_timeout("slurm") + 5.0
+    while metadata.get("slurm_submission_intent_id") == intent:
+        if metadata.get("slurm_submission_uncertain_at"):
+            settle_uncertain_submission(job_dir, node_id, wait_seconds=0, worker_job_id=worker)
+            return
+        if time.monotonic() >= deadline:
+            return
+        time.sleep(0.1)
+        metadata = read_node(job_dir, node_id).get("metadata") or {}
+
+
 def settle_uncertain_submission(job_dir: str, node_id: str, *,
-                                wait_seconds: Optional[float] = None) -> dict:
+                                wait_seconds: Optional[float] = None,
+                                worker_job_id: Optional[str] = None) -> dict:
     """Settle a node whose sbatch answer was lost.
 
     ``outcome``: ``settled`` (the node already carries a job id),
@@ -574,6 +617,8 @@ def settle_uncertain_submission(job_dir: str, node_id: str, *,
     if not intent or not metadata.get("slurm_submission_uncertain_at"):
         return {"outcome": "none", "slurm_job_id": None}
     found, answered = find_marked_job(submission_marker(intent), wait_seconds=wait_seconds)
+    if worker_job_id and found != worker_job_id:
+        return {"outcome": "unknown", "slurm_job_id": None}
     if found:
         stdout_log = str(metadata.get("slurm_submission_stdout_log") or "").replace("%j", found)
         stderr_log = str(metadata.get("slurm_submission_stderr_log") or "").replace("%j", found)
@@ -612,11 +657,11 @@ def _superseded_job(job_dir: str, node_id: str, slurm_job_id: Optional[str]) -> 
     if not slurm_job_id:
         return None
     try:
-        meta = read_node(str(job_dir), node_id).get("metadata") or {}
+        node = read_node(str(job_dir), node_id)
     except Exception:  # noqa: BLE001 - a lookup never breaks a sync
         return None
-    recorded = meta.get("slurm_job_id")
-    if slurm_submission_matches(meta, slurm_job_id):
+    recorded = (node.get("metadata") or {}).get("slurm_job_id")
+    if slurm_submission_matches(node.get("metadata") or {}, slurm_job_id):
         return None
     return (f"Slurm job {slurm_job_id} is not node {node_id}'s current submission "
             f"(job {recorded}); its end is recorded as an event only")
@@ -627,16 +672,14 @@ def _live_owner_elsewhere(job_dir: str, node_id: str, slurm_job_id: Optional[str
     owns the running node: that job's end is recorded as an event, not as
     the node's failure (the refused duplicate of 010_membrane_6kux r3 ended
     while the other job was computing the node)."""
-    from mdclaw.node.owner import owner_liveness
-
     try:
         liveness = owner_liveness(str(job_dir), node_id)
     except Exception:  # noqa: BLE001 - a liveness check never breaks a sync
         return None
     if not liveness.get("alive"):
         return None
-    owner_job = str((liveness.get("owner") or {}).get("slurm_job_id") or "")
-    if slurm_job_id and owner_job == str(slurm_job_id):
+    owner = liveness.get("owner") or {}
+    if slurm_job_id and owner.get("slurm_job_id") and slurm_submission_matches(owner, slurm_job_id):
         return None
     return (f"node {node_id} is running under a live owner ({liveness.get('reason')}); "
             f"the end of Slurm job {slurm_job_id or '?'} is recorded as an event only")
@@ -663,7 +706,8 @@ def clear_slurm_submission_on_node(job_dir: str, node_id: str) -> dict:
     node = read_node(jd, node_id)
     if _node_is_terminal(node):
         return _terminal_node_sealed_response(node_id, node.get("status"))
-    slurm_job_id = (node.get("metadata") or {}).get("slurm_job_id")
+    checked = node.get("metadata") or {}
+    slurm_job_id = checked.get("slurm_job_id")
     if slurm_job_id:
         in_queue = _slurm_job_in_queue(str(slurm_job_id))
         if in_queue:
@@ -683,12 +727,26 @@ def clear_slurm_submission_on_node(job_dir: str, node_id: str) -> dict:
         if _node_is_terminal(data):
             return _terminal_node_sealed_response(node_id, data.get("status"))
         metadata = data.setdefault("metadata", {})
+        # The queue query above is deliberately outside the lock. It grants
+        # no permission to clear a reservation created while it was in flight.
+        identity = ("slurm_job_id", "slurm_submitted_at", "slurm_submission_intent_id")
+        if any(checked.get(key) != metadata.get(key) for key in identity):
+            return {**result, **create_validation_error(
+                "node_id", f"The Slurm submission on {node_id!r} changed during the queue check.",
+                expected="the submission that was checked", actual="a different submission",
+                hints=[f"Check it with mdclaw check_job --job-dir {jd} --node-id {node_id}."],
+                code="slurm_node_submission_in_progress")}
+        owner_error = _submission_owner_error(jd, node_id)
+        if owner_error:
+            return {**result, **owner_error}
         cleared = {
             key: metadata.pop(key)
             for key in (*_SLURM_SUBMISSION_METADATA_KEYS, *_SLURM_SUBMISSION_INTENT_KEYS)
             if key in metadata
         }
         prior_status = data.get("status")
+        if slurm_job_id:
+            metadata["last_cleared_slurm_job_id"] = slurm_job_id
         data["status"] = "pending"
         data["updated_at"] = datetime.now(timezone.utc).isoformat()
         _atomic_write_json(node_json, data)
@@ -737,7 +795,10 @@ def _sync_slurm_state_to_node(
         return f"node {node_id} not found under {job_dir} (sync skipped)"
 
     try:
-        current = read_node(str(job_dir), node_id).get("status")
+        node = read_node(str(job_dir), node_id)
+        current = node.get("status")
+        if not slurm_job_id:
+            slurm_job_id = (node.get("metadata") or {}).get("slurm_job_id")
     except Exception as e:
         return f"could not read node {node_id}: {e}"
 
@@ -749,7 +810,7 @@ def _sync_slurm_state_to_node(
         # Only advance from pending/queued states; never demote completed.
         if current in (None, "pending", "queued"):
             try:
-                update_node_status(str(job_dir), node_id, "running")
+                _apply_status(str(job_dir), node_id, "running", observed_slurm_job_id=slurm_job_id or "")
             except Exception as e:
                 return f"could not set node {node_id} running: {e}"
         return None

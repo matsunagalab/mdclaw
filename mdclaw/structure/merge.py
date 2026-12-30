@@ -279,6 +279,7 @@ def merge_structures(
                         new_atom.occ = atom.occ
                         new_atom.b_iso = atom.b_iso
                         new_atom.element = atom.element
+                        new_atom.charge = atom.charge
                         new_residue.add_atom(new_atom)
                         if atom.serial > 0:
                             source_serial_to_merged_atom_index[int(atom.serial)] = total_atoms

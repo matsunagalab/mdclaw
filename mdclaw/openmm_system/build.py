@@ -147,17 +147,121 @@ def _water_models_named_by_xml(forcefield_xml: List[str]) -> List[str]:
     return found
 
 
-def _loaded_water_model(forcefield) -> Optional[str]:
-    """Identify a standard water template even in a renamed or including XML.
+# OpenMM's CHARMM waters share OT/HT atom types. The matching template
+# distinguishes their models, including variants outside the Amber catalog.
+_CHARMM_WATERS = {
+    "TIP3": "tip3p", "SPCE": "spce", "TP4E": "tip4pew", "TP45": "tip4p2005",
+    "TP3B": "tip3p-pme-b", "TP3F": "tip3p-pme-f", "TIP5": "tip5p", "TP5E": "tip5pew",
+}
 
-    The shipped HOH types share a model prefix (e.g. opc-O, opc-H, opc-M).
-    Leave unrelated custom type names to the user-supplied force field.
-    """
-    water = forcefield._templates.get("HOH")
-    if water is None:
+
+def _water_template_model(template) -> Optional[str]:
+    if template is None:
         return None
-    names = {_xml_water_model(atom.type.rpartition("-")[0]) for atom in water.atoms}
-    return names.pop() if len(names) == 1 else None
+    names = {_xml_water_model(atom.type.rpartition("-")[0]) for atom in template.atoms}
+    if len(names) == 1 and None not in names:
+        return names.pop()
+    return _CHARMM_WATERS.get(template.name)
+
+
+def _water_site_parameters(ff, template):
+    """Read charge, sigma and epsilon from the generators that parametrize the sites."""
+    from openmm.app.forcefield import LennardJonesGenerator, NonbondedGenerator
+
+    nonbonded, lj = {}, {}
+    for generator in ff.getGenerators():
+        if isinstance(generator, NonbondedGenerator):
+            nonbonded = generator.params.paramsForType
+        elif isinstance(generator, LennardJonesGenerator):
+            # CHARMM uses a separate force for Lennard-Jones interactions.
+            lj = generator.ljTypes.paramsForType
+    sites = []
+    for atom in template.atoms:
+        params = nonbonded.get(atom.type, {})
+        dispersion = (lj or nonbonded).get(atom.type, {})
+        q = params.get("charge", atom.parameters.get("charge"))
+        if q is None or "epsilon" not in dispersion or "sigma" not in dispersion:
+            return None
+        epsilon = dispersion["epsilon"]
+        sites.append((atom.element.symbol if atom.element else "X", q,
+                      dispersion["sigma"] if epsilon else 0.0, epsilon))
+    return sorted(sites)
+
+
+def _reference_water_sites(name, template_name):
+    """Try installed versions of the matched family, independent of user XML paths."""
+    from openmm import app
+    from mdclaw.forcefield_catalog import WATER_MODELS
+
+    data = Path(app.__file__).parent / "data"
+    if template_name in _CHARMM_WATERS:
+        # SPC/E oxygen sigma differs between CHARMM36 distributions.
+        filename = "water.xml" if name == "tip3p" else f"{name}.xml"
+        sources = data.glob(f"charmm36*/{filename}")
+    elif name in WATER_MODELS:
+        sources = data.glob(f"amber[0-9][0-9]/{name}.xml")
+    elif name == "tip5p":
+        sources = [data / "tip5p.xml"]
+    else:
+        return
+    for source in sources:
+        if source.is_file():
+            reference = app.ForceField(str(source))
+            template = reference._templates.get(template_name)
+            if template:
+                yield _water_site_parameters(reference, template)
+
+
+def _verified_template(ff, template):
+    name = _water_template_model(template)
+    actual = _water_site_parameters(ff, template) if name else None
+    if actual:
+        for expected in _reference_water_sites(name, template.name):
+            if not expected or len(actual) != len(expected):
+                continue
+            if all(a[0] == b[0] and all(math.isclose(x, y, abs_tol=1e-7) for x, y in zip(a[1:], b[1:]))
+                   for a, b in zip(actual, expected)):
+                return name, [(site[0], site[1]) for site in expected]
+    return None, []
+
+
+def _assigned_water_models(forcefield, topology, system) -> set[Optional[str]]:
+    """Verify each assigned template once and each water's final charges.
+
+    Repeat only the water matches. Matching the entire topology without the
+    pinned ion templates could give ambiguous assignments for monatomic ions.
+    """
+    from openmm import NonbondedForce, unit
+
+    forces = [f for f in system.getForces() if isinstance(f, NonbondedForce)]
+    if len(forces) != 1:
+        return {None}
+    bonded = forcefield._buildBondedToAtomList(topology)
+    verified = {}
+    models = set()
+    for residue in topology.residues():
+        if residue.name != "HOH":
+            continue
+        template, _ = forcefield._getResidueTemplateMatches(residue, bonded)
+        if template not in verified:
+            verified[template] = _verified_template(forcefield, template)
+        name, expected = verified[template]
+        if not name:
+            models.add(None)
+            continue
+        # Compare by element, as CHARMM and Amber order extra sites differently.
+        actual = sorted(
+            (atom.element.symbol if atom.element else "X",
+             forces[0].getParticleParameters(atom.index)[0].value_in_unit(unit.elementary_charge))
+            for atom in residue.atoms()
+        )
+        if len(actual) != len(expected) or any(
+            symbol != element or not math.isclose(q, charge, abs_tol=1e-7)
+            for (symbol, q), (element, charge) in zip(actual, expected)
+        ):
+            name = None
+        models.add(name)
+    return models
 
 
 def _check_gb99_openmm_version_compatible(forcefield_xml: List[str]) -> Optional[str]:
@@ -403,7 +507,12 @@ def build_openmm_system(
         defer_begin = bool(_node_mode and not dry and (water_record.get("solvated") or water_record.get("kept")))
 
     # A portable solv bundle and its DAG have the same water-model contract.
-    xml_waters = _water_models_named_by_xml(list(forcefield_xml or []))
+    from mdclaw import forcefield_catalog as _fc
+
+    # Only use distribution names for the early check. A supplied local
+    # file can wrap any model, even if named after another one.
+    xml_waters = _water_models_named_by_xml([entry for entry in forcefield_xml or [] if not Path(entry).is_file()])
+    solvation_water_model = _fc.normalize_water(solvation_water_model) or solvation_water_model
     recorded_model = water_record.get("water_model")
     if recorded_model and solvation_water_model and recorded_model != solvation_water_model:
         return _emit_failure({
@@ -482,7 +591,6 @@ def build_openmm_system(
     #   * no declaration but multiple shipped ``implicit/*.xml`` are
     #     bundled (cannot decide which model the System actually carries)
     #     -> ``implicit_solvent_xml_ambiguous``
-    from mdclaw import forcefield_catalog as _fc
 
     canonical_implicit: Optional[str] = None
     if implicit_solvent is not None:
@@ -638,19 +746,6 @@ def build_openmm_system(
         )
         return _emit_failure(result)
 
-    loaded_model = _loaded_water_model(ff)
-    if loaded_model and solvation_water_model and loaded_model != solvation_water_model:
-        return water_model_mismatch([loaded_model])
-    # Even an opaque type prefix cannot turn a three-site box into a four-
-    # or five-site model without changing the simulation it represents.
-    water_template = ff._templates.get("HOH")
-    expected_water = _fc.WATER_MODELS.get(solvation_water_model)
-    expected_sites = None
-    if expected_water is not None:
-        expected_sites = 4 if expected_water.requires_extra_particles else 3
-    if water_template is not None and expected_sites and len(water_template.atoms) != expected_sites:
-        return water_model_mismatch([f"{len(water_template.atoms)}-site"])
-
     # Stamp the file's residue names back onto the loaded topology before any
     # extra particles exist, while its atoms still correspond one to one with
     # the source's records. Doing it on the written text instead fails whenever
@@ -713,12 +808,14 @@ def build_openmm_system(
             f"{type(exc).__name__}: {exc}"
         )
 
-    # XML water templates can have arbitrary names (e.g. CHARMM TP5E).
-    # Check what Modeller actually placed, even when there is no HOH template.
-    if expected_sites:
+    # A model with opaque type names can still be ruled out by site count.
+    expected_water = _fc.WATER_MODELS.get(solvation_water_model)
+    if expected_water:
+        expected_sites = 4 if expected_water.requires_extra_particles else 3
         sites = {sum(1 for _ in r.atoms()) for r in modeller.topology.residues() if r.name == "HOH"}
         if sites and sites != {expected_sites}:
-            return water_model_mismatch([f"{n}-site" for n in sorted(sites)])
+            name = _water_template_model(ff._templates.get("HOH"))
+            return water_model_mismatch([name] if name else [f"{n}-site" for n in sorted(sites)])
 
     create_system_kwargs: Dict[str, Any] = {
         "nonbondedMethod": nb_method_map[nonbonded_method],
@@ -744,6 +841,15 @@ def build_openmm_system(
             f"{tail_for_agent(exc)}"
         )
         return _emit_failure(result)
+
+    loaded_model = None
+    if not dry:
+        models = _assigned_water_models(ff, modeller.topology, system)
+        known = models - {None}
+        if solvation_water_model and known - {solvation_water_model}:
+            return water_model_mismatch(sorted(known))
+        if len(models) == 1:
+            loaded_model = models.pop()
 
     # When an implicit-solvent model was declared or inferred, the built
     # System must actually carry a Generalized-Born force. Otherwise the
@@ -1005,31 +1111,21 @@ def build_openmm_system(
     else:
         solvent_type = "vacuum"
 
-    # ``parameters.water_model`` is the topology's water-model record
-    # (MDDataBench reads it from amber_metadata.json, the run side from node
-    # metadata). Use the validated box record when available, then the
-    # loaded water template or the one water XML named by the user.
+    # Only claim a box or XML label when the assigned waters confirm it.
+    result["parameters"]["water_model"] = loaded_model if solvent_type == "explicit" else None
     if solvent_type == "explicit":
-        if solvation_water_model:
-            result["parameters"]["water_model"] = solvation_water_model
+        if not loaded_model:
+            result["warnings"].append(
+                "The assigned water model could not be verified. The topology metadata "
+                "leaves parameters.water_model empty.")
+        elif solvation_water_model:
             result["parameters"]["water_model_source"] = (
                 f"inherited from solv node {solvation_node_id}" if solvation_node_id
                 else "inherited from the solvation bundle")
-        elif loaded_model and xml_waters != [loaded_model]:
-            result["parameters"]["water_model"] = loaded_model
-            result["parameters"]["water_model_source"] = "identified by the loaded HOH template"
-        elif len(xml_waters) == 1:
-            result["parameters"]["water_model"] = xml_waters[0]
+        elif xml_waters == [loaded_model]:
             result["parameters"]["water_model_source"] = "named by forcefield_xml"
         else:
-            result["parameters"]["water_model"] = None
-            result["warnings"].append(
-                "The water model could not be identified: no solv parent records one and "
-                + ("forcefield_xml names several (" + ", ".join(xml_waters) + ")"
-                   if xml_waters else "no forcefield_xml entry is a known water XML")
-                + "; the topology metadata leaves parameters.water_model empty.")
-    else:
-        result["parameters"]["water_model"] = None
+            result["parameters"]["water_model_source"] = "identified by the assigned water template"
 
     provenance: Dict[str, Any] = {
         "kind": "openmm_xml",

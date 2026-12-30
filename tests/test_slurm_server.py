@@ -1786,7 +1786,7 @@ class TestSubmitJobNodeIntegration:
         assert records[0]["node_id"] == "prod_001"
 
     @patch("mdclaw.slurm._base.check_external_tool", return_value=True)
-    @patch("mdclaw.slurm.node_sync.update_node_status")
+    @patch("mdclaw.slurm.node_sync._sync_progress_node_entry")
     @patch("mdclaw.slurm._base.run_command")
     def test_stamp_status_failure_rolls_back_metadata(
         self, mock_run, mock_update_status, mock_check, tmp_path, monkeypatch
@@ -1804,10 +1804,7 @@ class TestSubmitJobNodeIntegration:
             raise AssertionError(f"unexpected command: {cmd}")
 
         mock_run.side_effect = command_side_effect
-        mock_update_status.return_value = {
-            "success": False,
-            "error": "progress lock failed",
-        }
+        mock_update_status.side_effect = OSError("progress lock failed")
 
         result = submit_job(
             script="echo test",
@@ -1979,8 +1976,8 @@ class TestSubmitJobNodeIntegration:
         assert error is None
 
         with patch(
-            "mdclaw.slurm.node_sync.update_node_status",
-            return_value={"success": False, "message": "status update failed"},
+            "mdclaw.slurm.node_sync._sync_progress_node_entry",
+            side_effect=OSError("status update failed"),
         ):
             stamp_err = slurm_mod._stamp_slurm_on_node(
                 str(jd),

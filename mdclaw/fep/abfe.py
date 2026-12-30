@@ -486,7 +486,8 @@ def build_decoupled_system(
         return _fail(code="invalid_parameter_value", message=str(exc))
     try:
         inputs = _resolve_inputs(
-            job_dir=job_dir, node_id=node_id, mutation=None, pdb_file=pdb_file, forcefield=forcefield,
+            tool="build_decoupled_system", job_dir=job_dir, node_id=node_id, mutation=None,
+            pdb_file=pdb_file, forcefield=forcefield,
             water_model=water_model, hmr=hmr, is_membrane=is_membrane, ligand_chemistry=ligand_chemistry,
             disulfide_bonds=disulfide_bonds, box_dimensions=box_dimensions, mutant_backend=None, n_windows=None,
             lambda_schedule=None, softcore_alpha=softcore_alpha, output_name=output_name, platform=platform,

@@ -14,6 +14,57 @@ add the correction and say what it overturns.
 ---
 
 
+## 2026-12-30 — Resolve the sixth crystal-water review
+
+The review of `48d5dbe5` found that a retained ion could lose its formal
+charge between the source and the topology. Prep now carries the declaration
+through model selection, splitting and merging, including an explicit zero.
+It checks the retained ion name, element and charge before selecting waters.
+A conflicting Cu(I) declaration stays pending. The Fe(II) control gave two
+counterions and a charge of +2 in the XML. The extended PDB water name TIP3
+also retains the same chain and residue identity as its mmCIF equivalent.
+
+The solvation node and the portable box describe the same model. Amber and
+the free-energy builders inherit the recorded model and box dimensions when
+omitted. A direct TIP3P build produced 4,657 particles with or without an
+explicit model. OpenMM checks the assigned water templates, site charges
+and Lennard-Jones parameters against the installed distributions. All 38
+reference XML files tested through Include were identified, including two
+CHARMM36 versions of SPC/E with different oxygen sigma. An unverified
+custom model gets a warning and no standard label. A solvated ASP to ALA
+hybrid rejected SPC/E for a TIP3P box and passed endpoint validation with
+TIP3P.
+
+Prep, FEP and ABFE now compare the permitted correction with the node's
+fixed conditions before recommending retry or branch. Slurm reservations
+protect the node from external validation failures and stale scheduler
+reports. The job ID and queued status are published together. Local tests
+covered concurrent workers, delayed submission, arrays, rollback and MPS
+recovery. No jobs were sent to a cluster.
+
+Coordination comparisons preserve donor multiplicity within a residue.
+They warn on a change in denticity or a backbone to side-chain exchange
+while ignoring equivalent carboxylate oxygen labels. A fresh 8FNS run kept
+8 of 167 waters by default. All 36 comparisons across the source, prep,
+OPC solvation and both 12-6 and 12-6-4 topology, minimization and short
+equilibration endpoints retained the same protein oxygen atoms and water
+IDs within 3.2 Å (7+2, 7+2, 7+2, 8+2). The OpenCL runs used 40 ps each of
+NVT and NPT after a 1 ps warmup. The default restraint selected 778 protein
+heavy atoms and four Nd ions. These endpoint checks do not measure exchange
+kinetics or long-term stability.
+
+PDB and mmCIF gave the same eight sites by default and all 167 with `all`.
+The 1UBQ and 3PTB controls kept zero and two waters respectively with
+unchanged solute coordinates. Of 134 new regression and control cases, 113
+failed on the parent and all passed after the fixes. The related suite
+passed 527 tests, including the previous review's 80 cases. Twelve server
+smoke checks and three additional free-energy tests passed. Ruff and CLI
+discovery passed. The non-slow run reported 3,556 passes, 18 skips,
+153 deselections, one failure and one collection error. The macOS
+`/home` resolution failure and the missing `mcp` collection error both
+reproduced on the parent.
+
+
 ## 2026-12-30 — Resolve the fifth crystal-water review
 
 The review of `ef668bcf` found two ways a run could silently do the wrong

@@ -60,6 +60,14 @@ signature, update the relevant section here and the matching skill examples.
   a null `resnum` and a zero-based `source_water_index`. When sites share
   an author identifier, prep preserves PDB TER boundaries and mmCIF
   `label_asym_id` and also records the index to distinguish the sites.
+  A recognized four-column PDB water name such as TIP3 keeps its fourth
+  character in the residue name and the following column as the chain ID.
+  Prep preserves the formal charge of each retained ion through splitting
+  and merging. An explicit zero remains distinct from a missing charge,
+  including when splitting multiple models into source candidates. Before
+  water selection, the ion name, element and any declared charge must agree. A conflict leaves the node pending with
+  `unsupported_ion_for_water_model`. Check the source oxidation state
+  before choosing a matching template name.
   Prep excludes waters with no occupied position (`zero_occupancy`), adds
   two H atoms per retained O and appends WAT residues to the prepared PDB.
   `crystal_waters.json` records author and merged IDs, oxygen positions,
@@ -78,8 +86,9 @@ signature, update the relevant section here and the matching skill examples.
   overlapping waters. Fragment and ligand extraction report removal of all
   parent waters. Implicit, vacuum, membrane and FEP/ABFE plans default to
   `none`. An explicit request for retention on these routes leaves prep
-  pending with `crystal_waters_route_unsupported`. When the request is fixed
-  in the node conditions, create a new prep with compatible conditions.
+  pending with `crystal_waters_route_unsupported`. When the node requires
+  retention, create a new prep with compatible conditions even if the flag
+  was omitted. A node fixed to `none` can be retried with `--keep-waters none`.
   After a study moves, its local plan under the study root takes precedence
   over a cached absolute path. An unreadable linked plan blocks prep with
   `study_plan_invalid`. Both free-energy builders
@@ -496,16 +505,24 @@ signature, update the relevant section here and the matching skill examples.
   residue indices are zero-based. A donor change or a gained or lost
   crystal water warns (`metal_site_coordination_changed`) without failing
   the node. A bulk replacement does not cancel a loss.
-  Exchanging the two carboxylate oxygens of one residue gives no warning.
+  `donor_atom_changes` lists the prepared and current coordinating atoms of
+  residues that remain in contact. Exchanging equivalent carboxylate oxygen
+  labels gives no warning. A change between one and two coordinating oxygens,
+  or replacement of a side-chain donor by a backbone donor, does warn.
   Protein nitrogen donors include neutral lysine NZ and unprotonated
   histidine ring nitrogens. The check uses both histidine tautomer names
   and explicit ring hydrogens, including for residues exported as HIS.
-  `water_model` and `forcefield` default to `None`: in node mode the water
-  model is inherited from the solv node (`parameters.water_model_source`)
-  and an explicit different value is `solvation_topology_water_model_mismatch`
-  with both ways out; the force field is paired with the water
-  (`default_forcefield_for_water`: ff19SB for OPC, ff14SB for TIP3P).
-  Outside node mode the defaults are OPC and ff19SB. Builder details:
+  Amber and the free-energy builders inherit an omitted `water_model` from
+  the solv node or the matching portable solvation bundle. A direct call
+  also inherits the recorded box dimensions when they are omitted. The
+  bundle, node and requested model must agree. Each water must fit the
+  recorded site count after any required virtual sites are added. A conflict returns
+  `solvation_topology_water_model_mismatch`. If the topo conditions require
+  another water model, create a sibling topo inheriting the box model or
+  solvate a new box. Otherwise retry the same builder without `--water-model`.
+  The paired force field defaults to ff19SB for OPC and ff14SB for TIP3P.
+  With no recorded or requested model, Amber defaults to OPC and ff19SB.
+  The builder uses openmmforcefields
   (`SystemGenerator` and `GAFFTemplateGenerator`,
   with OpenFF Pablo for the PDB → topology stage). Handles ligand, metal,
   modXNA, glycan, nucleic acid,
@@ -570,14 +587,17 @@ signature, update the relevant section here and the matching skill examples.
   `satisfies_min_node_contract=false` markers as `build_amber_system`; it is
   not a replacement for a `min` node. Users supply XML they already trust.
   For a periodic build, a matching solvation bundle supplies missing cell
-  lengths and the water model. The builder checks the XML names, loaded
-  HOH atom types and number of sites per water after adding extra
+  lengths and the water model. The builder checks each assigned template,
+  including its charges and Lennard-Jones parameters, against installed
+  OpenMM references. It checks site counts and charges after adding extra
   particles. These checks apply to direct and DAG inputs, including
   templates with other residue names. A TIP5P template cannot be used
   with a TIP3P box. If fixed topology conditions require incompatible
   settings, use the returned command to create a sibling topology.
   It can recognize standard water templates even in a renamed XML or an
-  `Include`. Custom types outside the catalog require independent validation.
+  `Include`. An unverified model produces a warning and leaves
+  `parameters.water_model` empty. Custom XML still requires independent
+  validation of geometry, mixing rules and any additional forces.
   The builder uses HOH internally for rigid-water
   constraints and hydrogen mass repartitioning, then restores the exported
   residue names. Standard ions are bound to the loaded XML by name or by
@@ -953,7 +973,10 @@ Hybrid-topology free energy perturbation for one point mutation, pure OpenMM
   `build_openmm_system` with `forcefield_xml` instead, for force fields
   outside the Amber catalog — the solvation box is written as a CRYST1
   record with the same 2 Å padding `build_amber_system` applies; prepared
-  ligands are not supported on that path). For a charge-changing mutation in
+  ligands are not supported on that path). In a periodic XML build the
+  assigned water models of both end states must agree with each other
+  and with any recorded or requested model. An unlabelled box with no
+  model request takes the verified XML model. For a charge-changing mutation in
   a periodic box, `charge_correction="coalchemical_ion"` (default,
   `fep/coion.py`) rewrites one bulk water of the mutant end state into a
   counter-ion (parameters copied from an ion already in the System) before

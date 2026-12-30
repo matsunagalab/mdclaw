@@ -50,6 +50,7 @@ from mdclaw.selection_utils import (  # noqa: E402
     selected_associated_ligand_candidates,
 )
 from mdclaw.structure.residue_range import residue_numbering_summary  # noqa: E402
+from mdclaw.structure.crystal_waters import read_source_pdb  # noqa: E402
 
 # Default working directory for prepare_complex when output_dir is not specified
 WORKING_DIR = Path(".")
@@ -418,7 +419,7 @@ def _inspect_molecules_impl(structure_file: str) -> dict:
             block = doc[0]
             structure = gemmi.make_structure_from_block(block)
         else:  # .pdb or .ent
-            structure = gemmi.read_pdb(str(structure_path))
+            structure = read_source_pdb(structure_path)
         structure.setup_entities()
         
         result["num_models"] = len(structure)
@@ -1825,17 +1826,16 @@ def split_molecules(
     try:
         # Read structure with gemmi
         logger.info(f"Reading structure with gemmi ({suffix})...")
-        if suffix == '.cif':
-            doc = gemmi.cif.read(str(structure_path))
-            block = doc[0]
-            structure = gemmi.make_structure_from_block(block)
-        else:  # .pdb or .ent
-            structure = gemmi.read_pdb(str(structure_path))
+        block = gemmi.cif.read(str(structure_path))[0] if suffix == '.cif' else None
+        from mdclaw.source_bundle import declared_zero_atoms, restore_pdb_zero_charges
+
+        structure = gemmi.make_structure_from_block(block) if block is not None else read_source_pdb(structure_path)
         structure.setup_entities()
         
         structure.assign_label_seq_id()
         model = structure[0]  # Use first model
-        
+        neutral_atoms = declared_zero_atoms(structure_path, model, block=block)
+
         # Build chain info lookup from analysis results
         chain_info = {c["chain_id"]: c for c in analysis["chains"]}
         
@@ -2395,6 +2395,7 @@ def split_molecules(
                 key: gemmi.Chain(pdb_chain_name) for key in component_keys
             }
             component_residue_counts = dict.fromkeys(component_keys, 0)
+            neutral_ions = {key: [] for key in component_keys}
             kept_residues_by_component: dict = {key: [] for key in component_keys}
             unit_residues = list(subchain)
             for member_id in info.get("covalent_members") or []:
@@ -2448,6 +2449,7 @@ def split_molecules(
                 new_residue.name = residue.name
                 new_residue.seqid = residue.seqid
                 new_residue.subchain = residue.subchain
+                component_key = component_key_by_range[held.spelled()] if held is not None else None
                 seen_atom_names = set()
                 for atom in residue:
                     altloc_char = atom.altloc
@@ -2459,14 +2461,12 @@ def split_molecules(
                             new_atom.occ = atom.occ
                             new_atom.b_iso = atom.b_iso
                             new_atom.element = atom.element
+                            new_atom.charge = atom.charge
                             new_residue.add_atom(new_atom)
+                            if chain_type == "ion" and neutral_atoms:
+                                neutral_ions[component_key].append(atom in neutral_atoms)
                             seen_atom_names.add(atom.name)
                 if len(list(new_residue)) > 0:
-                    component_key = (
-                        component_key_by_range[held.spelled()]
-                        if held is not None
-                        else None
-                    )
                     component_chains[component_key].add_residue(new_residue)
                     component_residue_counts[component_key] += 1
                     kept_residues_by_component[component_key].append((
@@ -2582,6 +2582,8 @@ def split_molecules(
                     )
 
                 new_structure.write_pdb(str(out_file))
+                if any(neutral_ions[component_key]):
+                    restore_pdb_zero_charges(out_file, neutral_ions[component_key])
                 logger.info(f"Wrote {chain_type}: {out_file}")
                 file_info = {
                     "chain_id": chain_id,
@@ -2618,7 +2620,7 @@ def split_molecules(
                         structure, subchain,
                         [entry for entry in chain_ranges
                          if entry.spelled() in delivered_ranges],
-                        block if suffix == '.cif' else None,
+                        block,
                     )
                 if component_key is not None:
                     resolved_pieces = [

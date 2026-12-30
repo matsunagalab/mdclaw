@@ -79,6 +79,18 @@ _POLICY_MODE = None      # None: choose by interpreter; "inprocess" | "launcher"
 _SLEEP = time.sleep
 
 
+def _fail_ended_segment(job_dir: str, node_id: str, job_id: str, code: str, message: str) -> None:
+    """A host-side fallback can only seal a segment of the job it waited for."""
+    from mdclaw.node.lifecycle import NodeAlreadyRunningError
+    from mdclaw.slurm.node_sync import _record_ended_job
+
+    try:
+        _record_ended_job(job_dir, node_id, job_id, {"success": False, "code": code, "errors": [message]},
+                          tool="slurm")
+    except NodeAlreadyRunningError as exc:
+        raise RoundsError(code="rounds_round_in_progress", message=str(exc)) from exc
+
+
 def _stage_args_to_flags(stage_args: dict, stage_fn=None) -> list[str]:
     """CLI flags for a stage tool's keyword arguments (JSON for structures).
 
@@ -360,18 +372,22 @@ class _Driver:
         """Seal every running record whose owner is gone (``rounds_owner_lost``)
         so the round retries it; returns how many were sealed."""
         from mdclaw._node import fail_node
+        from mdclaw.node.lifecycle import NodeAlreadyRunningError, NodeSealedError, _node_reservation
 
         sealed = 0
         for record in records:
-            if not record.get("stale"):
+            if not record.get("stale") or not record.get("owner"):
                 continue
             node_id = record["node_id"]
             reason = record.get("owner_reason") or "owner gone"
-            logger.warning("rounds: %s has no live owner (%s); sealing it failed for retry", node_id, reason)
-            fail_node(self.job_dir, node_id,
-                      errors=[f"the run_rounds that was running this node is gone: {reason}"],
-                      code="rounds_owner_lost")
-            clear_owner(self.job_dir, node_id)
+            try:
+                with _node_reservation(self.job_dir, node_id, stale_owner=record["owner"]):
+                    logger.warning("rounds: %s has no live owner (%s); sealing it failed for retry", node_id, reason)
+                    fail_node(self.job_dir, node_id,
+                              errors=[f"the run_rounds that was running this node is gone: {reason}"],
+                              code="rounds_owner_lost")
+            except (NodeAlreadyRunningError, NodeSealedError):
+                continue
             self.recovered.append({"node_id": node_id, "round": round_index, "reason": reason})
             sealed += 1
         return sealed
@@ -477,6 +493,7 @@ class _Driver:
         groups = [pending[i:i + per_task] for i in range(0, len(pending), per_task)]
         Path(self.slurm_output_dir).mkdir(parents=True, exist_ok=True)
         job_ids: list[str] = []
+        submitted: dict[str, str] = {}
         for k in range(0, len(groups), chunk):
             job_groups = groups[k:k + chunk]
             batch = [nid for group in job_groups for nid in group]
@@ -502,6 +519,7 @@ class _Driver:
                 )
             job_id = str(result["slurm_job_id"])
             job_ids.append(job_id)
+            submitted.update(dict.fromkeys(batch, job_id))
             self.slurm_jobs.append({"slurm_job_id": job_id, "round": round_index, "segments": batch,
                                     "tasks": len(tasks), "segments_per_task": per_task})
             self.segments_run += len(batch)
@@ -521,11 +539,9 @@ class _Driver:
                 # sync marks a zombie failed; anything still open here means
                 # the sync could not run (no tracker record). Fail it so the
                 # round can retry rather than spin.
-                from mdclaw._node import fail_node
-
-                fail_node(self.job_dir, nid, errors=[f"segment left {status!r} after its Slurm job ended"],
-                          code="slurm_completed_without_node_completion")
-                status = "failed"
+                _fail_ended_segment(self.job_dir, nid, submitted[nid], "slurm_completed_without_node_completion",
+                                    f"segment left {status!r} after its Slurm job ended")
+                status = self._node_status(nid)
             if status == "failed":
                 meta = (_read_node_json(self.job_dir, nid) or {}).get("metadata") or {}
                 self.failures.append({"node_id": nid, "code": meta.get("failure_code"),
@@ -598,13 +614,10 @@ class _Driver:
                 if result.get("code") == "slurm_job_vanished":
                     # Left the queue with no record: the packed nodes are
                     # stranded; seal them so the round retries them.
-                    from mdclaw._node import fail_node
-
                     for stranded in result.get("stranded_nodes") or []:
                         if stranded.get("job_dir") == self.job_dir and stranded.get("node_id"):
-                            fail_node(self.job_dir, stranded["node_id"],
-                                      errors=[f"Slurm job {job_id} vanished before the segment finished"],
-                                      code="slurm_job_vanished")
+                            _fail_ended_segment(self.job_dir, stranded["node_id"], job_id, "slurm_job_vanished",
+                                                f"Slurm job {job_id} vanished before the segment finished")
                     logger.warning("rounds: Slurm job %s vanished; its segments are failed for retry", job_id)
                     continue
                 if not result.get("success") or not state:

@@ -158,8 +158,8 @@ use the HPacker-based `create_mutated_structure` branch in
    multivalent metals. Use `all` for other structural waters or `none` for
    implicit, vacuum, membrane and FEP/ABFE. Export the unchanged PDB with
    its water record. Follow `next.action=branch` when a refusal requires
-   a new parent or conditions. Check `metal_coordination` for changes in donor residues
-   and crystal waters at each metal.
+   a new parent or conditions. Verify any ion charge conflict against the source.
+   Check `metal_coordination` for changes in donor atoms, residues and crystal waters.
    If a peptide must become one ligand residue, read `peptide-ligands.md`;
    use the explicit component declaration rather than manually rewriting PDB atoms.
 5. For ions, act on `inspect_molecules.preparation_guidance.ions` rather than

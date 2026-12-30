@@ -47,6 +47,7 @@ from mdclaw.chemistry_constants import (  # noqa: E402
     STANDARD_BARE_ION_RESNAMES,
     PDB_ION_ALIASES,
     bare_ion_template_request,
+    is_standard_bare_ion_resname,
     ion_element_symbol as _ion_element_symbol,
     standard_bare_ion_name,
 )
@@ -202,12 +203,16 @@ def validate_pdb_ion_identities(path: Path, *, xml_requests: Optional[dict] = No
             symbol = _ion_element_symbol(canonical)
             if (not element or element == symbol) and (charge is None or charge == BARE_ION_CHARGES[canonical]):
                 continue
-        elif charge is None or element not in _ION_ELEMENTS or bare_ion_template_request(name):
-            continue
-        elif xml_requests is not None:
-            identity = (element, charge)
-            if xml_requests.setdefault(name, identity) == identity:
+        elif not is_standard_bare_ion_resname(name):
+            # Only names outside the catalog can be custom. A recognized
+            # spelling with no unique canonical form (ag vs AG/Ag) must
+            # be resolved before prep decides whether it is a metal site.
+            if charge is None or element not in _ION_ELEMENTS:
                 continue
+            if xml_requests is not None:
+                identity = (element, charge)
+                if xml_requests.setdefault(name, identity) == identity:
+                    continue
         candidates = sorted(k for k, q in BARE_ION_CHARGES.items()
                             if _ion_element_symbol(k) == element and (charge is None or q == charge))
         action = ("Verify the ion element and oxidation state, then prepare the source again "
@@ -488,12 +493,14 @@ def detect_water_type(pdb_path: Path) -> dict:
         Dict with:
         - water_count: Number of water residues found
         - atoms_per_water: Average atoms per water (3=TIP3P, 4=OPC/TIP4P, 5=TIP5P)
+        - max_atoms_per_water: Largest observed water, even in a mixed box
         - detected_type: "tip3p", "opc", "tip4p", "tip5p", or "unknown"
         - has_waters: Whether waters were found
     """
     result = {
         "water_count": 0,
         "atoms_per_water": 0,
+        "max_atoms_per_water": 0,
         "detected_type": "unknown",
         "has_waters": False
     }
@@ -512,6 +519,7 @@ def detect_water_type(pdb_path: Path) -> dict:
     if water_residues:
         result["has_waters"] = True
         result["water_count"] = len(water_residues)
+        result["max_atoms_per_water"] = max(map(len, water_residues))
         result["atoms_per_water"] = round(water_atoms_count / len(water_residues), 1)
 
         # Determine water type based on atoms per residue

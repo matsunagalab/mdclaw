@@ -196,39 +196,29 @@ def _resolve_inputs(
     *, job_dir, node_id, mutation, pdb_file, forcefield, water_model, hmr, is_membrane,
     ligand_chemistry, disulfide_bonds, box_dimensions, mutant_backend, n_windows, lambda_schedule,
     softcore_alpha, output_name, platform="auto", phase_bounds=None, endstate_builder="amber",
-    forcefield_xml=None, charge_correction="coalchemical_ion", conditions=None,
+    forcefield_xml=None, charge_correction="coalchemical_ion", conditions=None, tool="build_hybrid_system",
 ) -> _Inputs:
     """Force field / water model from the DAG (or the explicit arguments) and,
     in node mode, the solvated PDB plus solvation metadata."""
     from mdclaw.amber.build_system import _resolve_build_amber_node_inputs
-    from mdclaw.amber.water_utils import resolve_water_and_forcefield
+    from mdclaw.amber.water_utils import resolve_topology_water_input
+    from mdclaw.structure.crystal_waters import retained_water_count
 
     node_mode = bool(job_dir and node_id)
-    solvation_water_model = solvation_node_id = None
-    if node_mode:
-        try:
-            from mdclaw._node import resolve_node_inputs as _peek_inputs
-
-            peek = _peek_inputs(job_dir, node_id, "topo")
-            solvation_water_model = peek.get("solvation_water_model")
-            solvation_node_id = peek.get("solvation_node_id")
-        except Exception:  # noqa: BLE001 - the full resolver reports problems below
-            pass
-    ff_water = resolve_water_and_forcefield(
-        water_model=water_model, forcefield=forcefield,
-        solvation_water_model=solvation_water_model,
-        solvation_node_id=solvation_node_id, job_dir=job_dir, node_id=node_id,
+    inputs, record, ff_water = resolve_topology_water_input(
+        job_dir=job_dir, node_id=node_id, pdb_file=pdb_file,
+        water_model=water_model, forcefield=forcefield, tool=tool,
     )
     warnings = list(ff_water["warnings"])
     if ff_water["mismatch"]:
         mismatch = ff_water["mismatch"]
         raise BuildStepError(code="solvation_topology_water_model_mismatch", message=mismatch["message"],
-                             extra={"next_action": mismatch["next_action"]})
+                             extra={**mismatch["recovery"], "hints": mismatch["hints"]})
     water_model, forcefield = ff_water["water_model"], ff_water["forcefield"]
     neutralization_expected = False
     if node_mode:
         resolved = _resolve_build_amber_node_inputs(
-            job_dir=job_dir, node_id=node_id,
+            inputs=inputs, job_dir=job_dir, node_id=node_id,
             # ``conditions`` lets another topo tool (build_decoupled_system)
             # reuse this resolver with its own declared parameters.
             actual_conditions={**conditions, "forcefield": forcefield, "water_model": water_model} if conditions else {
@@ -261,15 +251,16 @@ def _resolve_inputs(
     wt_pdb = Path(pdb_file).resolve()
     if not wt_pdb.is_file():
         raise BuildStepError(code="file_not_found", message=f"pdb_file not found: {wt_pdb}")
-    from mdclaw.structure.crystal_waters import topology_water_count
-
-    try:
-        kept = topology_water_count(wt_pdb, job_dir, node_id)
-    except (OSError, ValueError, TypeError, KeyError) as exc:
-        raise BuildStepError(
-            code="crystal_water_record_invalid", message=str(exc),
-            extra={"next_action": "Restore the matching prep and solvation records or branch from a new prep."}
-        ) from exc
+    if "refusal" in record:
+        refusal = record["refusal"]
+        raise BuildStepError(code=refusal["code"], message=refusal["message"], extra=refusal)
+    if box_dimensions is None:
+        box_dimensions = record.get("box_dimensions")
+    if endstate_builder == "openmm" and ff_water["water_model_source"] == "default":
+        # Only an Amber end state can assume OPC. With no recorded or
+        # requested model use the water that the XML actually assigns.
+        water_model = None
+    kept = retained_water_count(record)
     if kept:
         from mdclaw.node.failure import prep_branch_recovery
 
@@ -338,6 +329,7 @@ def _build_endstates(inputs: _Inputs, spec: MutationSpec, mutant_pdb: Path, out_
                 output_dir=str(endstate_dir), output_name=label,
             )
 
+    assigned_models = set()
     for label, pdb in (("wt", inputs.pdb_file), ("mut", mutant_pdb)):
         logger.info("build_hybrid_system: building %s end state (%s) from %s", label, endstate_builder, pdb)
         built = _build(label, pdb)
@@ -347,8 +339,24 @@ def _build_endstates(inputs: _Inputs, spec: MutationSpec, mutant_pdb: Path, out_
                 message=f"{label} end-state build failed ({built.get('code')}): " + "; ".join(built.get("errors", [])[:3]),
                 extra={"endstate": label, "endstate_result": {k: built.get(k) for k in ("code", "errors", "warnings", "output_dir")}},
             )
+        if endstate_builder == "openmm" and inputs.box_dimensions:
+            # Adding CRYST1 to a new file detaches the original bundle.
+            # Check both results against that box before merging the systems.
+            from mdclaw.forcefield_catalog import normalize_water
+
+            assigned = (built.get("parameters") or {}).get("water_model")
+            expected = normalize_water(inputs.water_model) or inputs.water_model
+            assigned_models.add(assigned)
+            if len(assigned_models) > 1 or (expected and assigned != expected):
+                raise BuildStepError(
+                    code="solvation_topology_water_model_mismatch",
+                    message=f"The {label} end state assigned {assigned!r} water. Both end states "
+                            f"must agree with each other and the input box ({expected!r}).",
+                    extra={"next_action": "Build a new hybrid topology with XML matching the solvation model."})
         out[label] = built
         out["warnings"].extend(f"[{label}] {w}" for w in built.get("warnings", []))
+    if assigned_models:
+        inputs.water_model = assigned_models.pop()
     wt_charge = out["wt"].get("system_net_charge_e")
     if inputs.neutralization_expected and wt_charge is not None and abs(float(wt_charge)) > 1e-3:
         raise BuildStepError(code="neutralization_charge_mismatch",

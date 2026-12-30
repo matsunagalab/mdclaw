@@ -2660,6 +2660,16 @@ def prepare_complex(
                     result[key] = split_result[key]
             return _refused(result)
 
+        # Validate only the ions that will reach the merge. Split preserves
+        # the PDB/mmCIF element and charge, so the same check as solvation
+        # can refuse a contradictory name before it selects a metal's waters.
+        from mdclaw.amber.content_detection import validate_pdb_ion_identities
+
+        for ion_file in result["retained_ion_files"]:
+            refusal = validate_pdb_ion_identities(Path(ion_file))
+            if refusal:
+                return _refused({**result, **refusal})
+
         # Two more refusals the split output decides, before anything runs.
         terminal_builds = bool(build_terminal_missing_residues or terminal_caps_requested)
         if disulfide_pairs and split_result.get("protein_files"):

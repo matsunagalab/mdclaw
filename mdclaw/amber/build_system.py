@@ -75,7 +75,7 @@ from mdclaw.amber.ligand_validation import implicit_ligand_diagnostics, validate
 from mdclaw.amber.openmm_build import LIGAND_CHARGE_METHODS, _record_topology_build_stage, _run_openmmforcefields_build  # noqa: E402
 from mdclaw.amber.topology_bonds import _plan_glycan_topology_bonds  # noqa: E402
 from mdclaw.amber.ion_1264 import ION_LJ_MODELS, check_ion_1264_request  # noqa: E402
-from mdclaw.amber.water_utils import _canonical_forcefield_name, _canonical_water_model_name, _evaluate_forcefield_water_guardrails, fix_histidine_protonation_consistency, fix_ligand_residue_names, resolve_water_and_forcefield  # noqa: E402
+from mdclaw.amber.water_utils import _canonical_forcefield_name, _canonical_water_model_name, _evaluate_forcefield_water_guardrails, fix_histidine_protonation_consistency, fix_ligand_residue_names, resolve_topology_water_input  # noqa: E402
 
 
 _NUCLEIC_FORCEFIELD_ALIASES = {
@@ -102,6 +102,7 @@ def _resolve_build_amber_node_inputs(
     glycan_linkages: Optional[List[Dict[str, Any]]],
     box_dimensions: Optional[Dict[str, float]],
     is_membrane: Optional[bool],
+    inputs: Optional[dict] = None,
 ) -> dict:
     """Validate and merge DAG-resolved inputs for ``build_amber_system``."""
     from mdclaw._node import (
@@ -124,12 +125,11 @@ def _resolve_build_amber_node_inputs(
             default_error="build_amber_system node execution context invalid",
         )
 
-    inputs = resolve_node_inputs(
-        job_dir,
-        node_id,
-        "topo",
-        explicit_paths={"pdb_file": pdb_file} if pdb_file else None,
-    )
+    if inputs is None:
+        inputs = resolve_node_inputs(
+            job_dir, node_id, "topo",
+            explicit_paths={"pdb_file": pdb_file} if pdb_file else None,
+        )
     if "input_resolution_error" in inputs:
         return fail_node_from_result(
             job_dir,
@@ -246,11 +246,10 @@ def build_amber_system(
                         vacuum.
         forcefield: Protein FF. Omitted: paired with the water model
                     (``ff19SB`` for OPC, ``ff14SB`` for TIP3P).
-        water_model: Water model for explicit solvent. In node mode an
-                     omitted value is inherited from the solv node, whose
-                     coordinates fix it; a different explicit value is a
-                     ``solvation_topology_water_model_mismatch``. Outside node
-                     mode the default is ``"opc"`` (Amber25 ch.3.6).
+        water_model: Inherit from the solv node or matching portable
+                     solvation bundle. Conflicts are refused with
+                     ``solvation_topology_water_model_mismatch``. Without a
+                     recorded model the default is ``"opc"`` (Amber25 ch.3.6).
         nucleic_forcefield: ``"auto"`` loads DNA OL15 / RNA OL3 when
                             standard nucleic residues are present;
                             ``"none"`` disables it.
@@ -389,58 +388,33 @@ def build_amber_system(
             return fail_node_from_result(job_dir, node_id, blocked,
                                          default_error="build_amber_system unknown ion_lj_model")
         return blocked
-    solvation_water_model = None
-    solvation_node_id = None
-    neutralization_expected = False
-    # The water model belongs to the solv node: peek at it before the
-    # condition cross-check so an omitted --water-model / --forcefield is
-    # resolved from the DAG rather than reported as unverifiable.
-    if job_dir and node_id:
-        try:
-            from mdclaw._node import resolve_node_inputs as _peek_inputs
+    from mdclaw.structure.crystal_waters import dry_topology_refusal
 
-            _peek = _peek_inputs(job_dir, node_id, "topo")
-            solvation_water_model = _peek.get("solvation_water_model")
-            solvation_node_id = _peek.get("solvation_node_id")
-        except Exception:  # noqa: BLE001 - the full resolver reports problems below
-            pass
-    _ff_water = resolve_water_and_forcefield(
+    neutralization_expected = False
+    inputs, record, _ff_water = resolve_topology_water_input(
+        job_dir=job_dir, node_id=node_id, pdb_file=pdb_file,
         water_model=water_model, forcefield=forcefield,
-        solvation_water_model=solvation_water_model,
-        solvation_node_id=solvation_node_id, job_dir=job_dir, node_id=node_id,
     )
+    solvation_node_id = inputs.get("solvation_node_id")
     water_model = _ff_water["water_model"]
     forcefield = _ff_water["forcefield"]
     if _ff_water["mismatch"]:
-        from mdclaw.node.failure import condition_recovery
+        from mdclaw._node import fail_node_from_result
 
         mismatch = _ff_water["mismatch"]
-        inherited = mismatch["solvation_water_model"]
-        recovery = condition_recovery(
-            job_dir, node_id, "water_model", f"Omit --water-model so the topology inherits {inherited!r}.",
-            corrected={"water_model": inherited})
         blocked = {
             **create_validation_error(
-                "water_model",
-                mismatch["message"],
-                expected=mismatch["solvation_water_model"],
-                actual=water_model,
-                hints=(["For another water model, create a new solv node first."]
-                       if recovery.get("retry_same_node") is False else mismatch["hints"]),
-                code="solvation_topology_water_model_mismatch",
+                "water_model", mismatch["message"],
+                expected=mismatch["solvation_water_model"], actual=mismatch["actual"],
+                hints=mismatch["hints"], code="solvation_topology_water_model_mismatch",
             ),
-            **recovery,
+            **mismatch["recovery"],
         }
-        if job_dir and node_id:
-            from mdclaw._node import fail_node_from_result
-            return fail_node_from_result(
-                job_dir, node_id, blocked,
-                default_error="build_amber_system water model differs from the solv node",
-            )
-        return blocked
+        return fail_node_from_result(job_dir, node_id, blocked)
     # Auto-resolve input from DAG when in node mode and pdb_file not provided
     if job_dir and node_id:
         _resolved = _resolve_build_amber_node_inputs(
+            inputs=inputs,
             job_dir=job_dir,
             node_id=node_id,
             actual_conditions={
@@ -475,8 +449,6 @@ def build_amber_system(
         glycan_linkages = _resolved["glycan_linkages"]
         box_dimensions = _resolved["box_dimensions"]
         is_membrane = _resolved["is_membrane"]
-        solvation_water_model = _resolved["solvation_water_model"]
-        solvation_node_id = _resolved["solvation_node_id"]
         neutralization_expected = _resolved["neutralization_expected"]
 
     if is_membrane is None:
@@ -578,6 +550,8 @@ def build_amber_system(
 
     # A bare prep in the DAG has no solvent box. A JSON file beside its
     # PDB can belong to a different structure in the same input directory.
+    if box_dimensions is None:
+        box_dimensions = record.get("box_dimensions")
     if box_dimensions is None and (solvation_node_id or not (job_dir and node_id)):
         box_json = pdb_path.parent / "box_dimensions.json"
         if box_json.exists():
@@ -706,10 +680,7 @@ def build_amber_system(
     )
     # Coordination reports identify crystal waters by their position in the
     # solvated PDB. Verify that exact input before any topology transform.
-    if pdb_path.is_file():
-        from mdclaw.structure.crystal_waters import dry_topology_refusal, topology_water_record
-
-        record = topology_water_record(pdb_path, job_dir, node_id)
+    if record:
         refusal = record.get("refusal") if solvent_type == "explicit" else dry_topology_refusal(
             record, job_dir=job_dir, node_id=node_id)
         if refusal:
@@ -853,23 +824,6 @@ def build_amber_system(
                 blocked,
                 default_error="build_amber_system explicit ions in implicit solvent",
             )
-        return blocked
-
-    if solvation_water_model and solvation_water_model != water_model:
-        blocked = {
-            **result,
-            **create_validation_error(
-                "water_model",
-                "Topology water_model does not match the solv node water_model",
-                expected=solvation_water_model,
-                actual=water_model,
-                warnings=result["warnings"],
-            ),
-            "code": "solvation_topology_water_model_mismatch",
-        }
-        if job_dir and node_id:
-            from mdclaw._node import fail_node
-            fail_node(job_dir, node_id, errors=blocked.get("errors", [blocked.get("message", "")]))
         return blocked
 
     # Validate explicit-solvent compatibility before any filesystem or external-tool checks.
@@ -1016,19 +970,24 @@ def build_amber_system(
         detected = detect_water_type(pdb_path)
         if detected["has_waters"]:
             detected_type = detected["detected_type"]
-            requested_type = water_model.lower()
+            model = _ff_catalog.WATER_MODELS[water_model]
+            if (inputs.get("solvation_water_model") or record.get("water_model")) and (
+                detected["max_atoms_per_water"] > (4 if model.requires_extra_particles else 3)
+            ):
+                from mdclaw._node import fail_node_from_result
 
-            # Map water models to their atom counts
-            # TIP3P: 3 atoms (O, H1, H2)
-            # OPC: 4 atoms (O, H1, H2, EPW)
-            # TIP4P: 4 atoms (O, H1, H2, M)
-            three_site = {"tip3p", "spc", "spce"}
-            four_site = {"opc", "opc3", "tip4p", "tip4pew"}
+                blocked = create_validation_error(
+                    "water_model", f"The box contains more sites per water than recorded for {water_model}.",
+                    expected=water_model, actual=detected["max_atoms_per_water"],
+                    code="solvation_topology_water_model_mismatch",
+                )
+                blocked["next_action"] = "Restore the matching solvation bundle or solvate a new box."
+                return fail_node_from_result(job_dir, node_id, blocked)
 
             # Check for mismatch — under the openmmforcefields path,
             # ``Modeller.addExtraParticles`` will add virtual sites (EPW, etc.)
             # for 4-site waters, so a 3-site → 4-site request is fine.
-            if detected_type == "tip3p" and requested_type in four_site:
+            if detected_type == "tip3p" and model.requires_extra_particles:
                 logger.info(
                     f"Input PDB has TIP3P-format waters ({detected['atoms_per_water']:.1f} atoms/water). "
                     f"Modeller.addExtraParticles will add missing atoms for '{water_model}' (e.g., EPW for OPC)."
@@ -1036,7 +995,7 @@ def build_amber_system(
                 result["warnings"].append(
                     f"Note: Input has 3-atom waters; addExtraParticles will inject virtual sites for {water_model}."
                 )
-            elif detected_type in ["opc", "tip4p"] and requested_type in three_site:
+            elif detected_type in ["opc", "tip4p"] and not model.requires_extra_particles:
                 logger.warning(
                     f"Water model mismatch! Input has 4-site waters but '{water_model}' requested. "
                     f"Using detected type '{detected_type}'."

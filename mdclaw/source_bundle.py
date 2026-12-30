@@ -335,10 +335,78 @@ def generate_biological_assembly_candidates(
     }
 
 
+def declared_zero_atoms(path: Path, model, *, block=None, model_index: int = 0):
+    """Identify atoms in one source model with an explicitly declared zero charge.
+
+    Gemmi's Atom.charge is zero for both a neutral atom and a missing value.
+    Only the former contradicts a charged ion template. Track the original
+    atoms so that chain selection and alternate-position filtering apply
+    equally to their coordinates and declarations.
+    """
+    import gemmi
+
+    if block is not None:
+        charges = block.find_values("_atom_site.pdbx_formal_charge")
+        neutral = {i for i, field in enumerate(charges, 1)
+                   if gemmi.cif.as_number(gemmi.cif.as_string(field)) == 0}
+        if not neutral:
+            return set()
+        # Read a parallel model with source row numbers as its atom serials.
+        # This works even if the original atom IDs are not unique integers.
+        ids = block.find_values("_atom_site.id")
+        original = list(ids)
+        for i in range(len(ids)):
+            ids[i] = str(i + 1)
+        structure = gemmi.make_structure_from_block(block)
+        for i, value in enumerate(original):
+            ids[i] = value
+        return {site.atom for site, row in zip(model.all(), structure[model_index].all(), strict=True)
+                if row.atom.serial in neutral}
+
+    def key(cra):
+        atom = cra.atom
+        return (cra.chain.name, cra.residue.name, str(cra.residue.seqid),
+                atom.name, atom.altloc, atom.serial, tuple(atom.pos))
+
+    # A PDB atom serial may be reused. Let Gemmi read the complete site
+    # identity of a zero declaration, including hybrid-36 residue numbers.
+    neutral = set()
+    current = 0
+    with path.open(errors="replace") as source:
+        for line in source:
+            if line[:6].strip() == "ENDMDL":
+                current += 1
+                if current > model_index:
+                    break
+            if current != model_index:
+                continue
+            if line.startswith(("ATOM  ", "HETATM")) and line[78:80].strip() in {"0+", "0-", "+0", "-0", "0"}:
+                record = gemmi.read_pdb_string(line)
+                neutral.update(key(cra) for cra in record[0].all())
+    if not neutral:
+        return set()
+    return {cra.atom for cra in model.all() if key(cra) in neutral}
+
+
+def restore_pdb_zero_charges(path: Path, neutral_atoms: list[bool]) -> None:
+    """Gemmi leaves columns 79-80 blank for a zero-valued Atom.charge."""
+    lines = path.read_text().splitlines()
+    records = (i for i, line in enumerate(lines) if line.startswith(("ATOM  ", "HETATM")))
+    for i, declared in zip(records, neutral_atoms, strict=True):
+        if declared:
+            lines[i] = lines[i][:78].ljust(78) + "0+"
+    path.write_text("\n".join(lines) + "\n")
+
+
 def _write_single_model(path: Path, model_index: int, out_file: Path) -> None:
     structure, gemmi = _read_structure(path)
     if model_index < 0 or model_index >= len(structure):
         raise ValueError(f"model_index {model_index} outside 0..{len(structure) - 1}")
+
+    block = gemmi.cif.read(str(path)).sole_block() if path.suffix.lower() in {".cif", ".mmcif"} else None
+    selected = structure[model_index]
+    neutral = declared_zero_atoms(path, selected, block=block, model_index=model_index)
+    zero_mask = [site.atom in neutral for site in selected.all()] if neutral else []
 
     # Keep polymer sequence/identity metadata when selecting a coordinate model.
     new_structure = structure.clone()
@@ -356,13 +424,20 @@ def _write_single_model(path: Path, model_index: int, out_file: Path) -> None:
     out_file.parent.mkdir(parents=True, exist_ok=True)
     if out_file.suffix.lower() == ".cif":
         document = new_structure.make_mmcif_document()
-        if path.suffix.lower() in {".cif", ".mmcif"}:
-            scheme = gemmi.cif.read(str(path)).sole_block().get_mmcif_category("_pdbx_poly_seq_scheme.")
+        if zero_mask:
+            charges = document.sole_block().find_values("_atom_site.pdbx_formal_charge")
+            for i, declared in zip(range(len(charges)), zero_mask, strict=True):
+                if declared:
+                    charges[i] = "0"
+        if block is not None:
+            scheme = block.get_mmcif_category("_pdbx_poly_seq_scheme.")
             if scheme:
                 document.sole_block().set_mmcif_category("_pdbx_poly_seq_scheme.", scheme)
         document.write_file(str(out_file))
     else:
         new_structure.write_pdb(str(out_file))
+        if zero_mask:
+            restore_pdb_zero_charges(out_file, zero_mask)
 
 
 def _copy_candidate(src: Path, dst: Path) -> None:

@@ -271,7 +271,17 @@ job's node index (`_preflight_fix`), plus `dag` and `next`:
   `node_already_running` and leaves the live owner's work untouched.
   Slurm synchronization rechecks the current submission under the lock.
   A terminal notification can supersede a fresh heartbeat only for the
-  matching owner job.
+  matching owner job. Resubmission must wait until that observation is
+  recorded. Clearing a submission or reserving a new one invalidates old
+  scheduler notifications. A queued node is reserved for its submitted
+  job or array task even before that worker writes a heartbeat. A different
+  caller cannot seal the queued node by failing a preflight check.
+  Job ID and queued status are published together. A worker that starts
+  first waits outside the lock for the submission timeout plus five seconds.
+  If the submitter lost the response, the worker may claim the submission
+  only when its job ID matches the reservation marker in the queue.
+  A container with a clean environment receives the job and array IDs from
+  its host. A numeric cgroup ID alone cannot identify an array task.
   These reservations do not start execution. A refusal through
   `fail_node_from_result` releases its reservation. An explicit
   `fail_node` by the owner seals the node.

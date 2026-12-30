@@ -736,6 +736,11 @@ def _build_singularity_command(
     if extra_flags:
         parts.append(extra_flags)
     parts.append(f"--bind {bind_arg}")
+    if set(shlex.split(extra_flags or "")) & {"--cleanenv", "-e", "--containall", "-C"}:
+        # Expand on the compute host. The numeric job id in a container's
+        # cgroup alone cannot identify which array element owns this node.
+        for key in ("SLURM_JOB_ID", "SLURM_ARRAY_JOB_ID", "SLURM_ARRAY_TASK_ID"):
+            parts.append(f'--env "{key}=${{{key}:-}}"')
     if source_root:
         parts.append(f"--env PYTHONPATH={Path(source_root).resolve()}")
     parts.append(image)

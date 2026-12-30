@@ -94,18 +94,17 @@ def resolve_water_and_forcefield(
     forcefield: Optional[str],
     solvation_water_model: Optional[str] = None,
     solvation_node_id: Optional[str] = None,
+    bundle_water_model: Optional[str] = None,
+    tool: str = "build_amber_system",
     job_dir: Optional[str] = None,
     node_id: Optional[str] = None,
 ) -> dict:
     """Effective water model and force field for a topology build.
 
-    The water model is fixed by the solvated coordinates (OPC waters carry a
-    virtual site, TIP3P waters do not), so in node mode an omitted
-    ``water_model`` is inherited from the solv node and a different explicit
-    value is a mismatch that names both ways out. An omitted force field is
-    paired with the water. On 036_ligand_1ceb (2026-09-10) the agent
-    solvated with the default and built with ``--water-model tip3p``; the
-    old check only said "match the solvation step".
+    A solv node and its portable bundle describe one box. Resolve the model
+    before pairing the protein force field or validating topology conditions.
+    The model cannot be inferred from the PDB alone, since four-site models
+    may store only the three physical atoms.
     """
     warnings: list[str] = []
     # "auto" / "default" mean "decide for me", the same as omitting the flag:
@@ -115,38 +114,50 @@ def resolve_water_and_forcefield(
         forcefield = None
     if isinstance(water_model, str) and water_model.strip().lower() in {"auto", "default", ""}:
         water_model = None
-    solvation_canonical = _canonical_water_model_name(solvation_water_model) if solvation_water_model else None
-    if water_model is None:
-        if solvation_water_model:
-            effective_water = solvation_water_model
-            water_source = f"inherited from solv node {solvation_node_id or 'ancestor'}"
-        else:
-            effective_water = "opc"
-            water_source = "default"
-    else:
-        effective_water = water_model
-        water_source = "argument"
-    requested_canonical = _canonical_water_model_name(effective_water) or effective_water
+    parent = _canonical_water_model_name(solvation_water_model) or solvation_water_model
+    bundle = _canonical_water_model_name(bundle_water_model) or bundle_water_model
+    inherited = parent or bundle
+    origin = f"solv node {solvation_node_id or 'ancestor'}" if parent else "the solvation bundle"
+    effective_water = water_model or inherited or "opc"
+    water_source = "argument" if water_model else (f"inherited from {origin}" if inherited else "default")
+
     mismatch = None
-    if (water_model is not None and solvation_water_model
-            and requested_canonical != (solvation_canonical or solvation_water_model)):
-        job = job_dir or "<job_dir>"
-        node = node_id or "<topo_node_id>"
-        keep = (f"mdclaw --job-dir {job} --node-id {node} build_amber_system ... "
-                f"(without --water-model; the topo inherits {solvation_water_model!r})")
-        change = (f"mdclaw create_node --job-dir {job} --node-type solv, then "
-                  f"mdclaw --job-dir {job} --node-id <new solv node> solvate_structure "
-                  f"--water-model {water_model} ..., then a new topo node")
+    if parent and bundle and parent != bundle:
+        restore = "Restore the matching solvation bundle or create a new solv node."
         mismatch = {
-            "message": (
-                f"Topology water_model {water_model!r} does not match solv node "
-                f"{solvation_node_id or 'ancestor'} ({solvation_water_model!r}); the solvated "
-                "coordinates fix the water model, so the topology cannot change it."
-            ),
-            "hints": [f"Keep the solvation: {keep}", f"Change the water: {change}"],
-            "next_action": keep,
-            "solvation_water_model": solvation_water_model,
+            "message": f"The {origin} water model {parent!r} disagrees with the solvation bundle ({bundle!r}).",
+            "hints": [restore], "next_action": restore, "recovery": {"next_action": restore},
+            "solvation_water_model": parent, "actual": bundle,
         }
+    elif inherited:
+        from mdclaw.node.failure import condition_recovery
+
+        # Even an omitted flag is impossible to correct on a node that fixes
+        # another water model. The new topo must inherit from the same box.
+        keep = f"Run {tool} without --water-model to inherit {inherited!r}."
+        change = "For another model, solvate a new box and build a new topology from it."
+        if job_dir and node_id:
+            keep = (f"mdclaw --job-dir {job_dir} --node-id {node_id} {tool} ... "
+                    f"(without --water-model to inherit {inherited!r})")
+            change = (f"mdclaw create_node --job-dir {job_dir} --node-type solv, then "
+                      f"mdclaw --job-dir {job_dir} --node-id <new solv node> solvate_structure "
+                      f"--water-model {water_model} ..., then a new topo node")
+        recovery = {"next_action": keep}
+        if job_dir and node_id and (Path(job_dir) / "nodes" / node_id / "node.json").is_file():
+            recovery = condition_recovery(
+                job_dir, node_id, "water_model",
+                f"Run {tool} without --water-model to inherit {inherited!r}.",
+                corrected={"water_model": inherited})
+        fixed = recovery.get("retry_same_node") is False
+        if fixed or (_canonical_water_model_name(effective_water) or effective_water) != inherited:
+            conflict = "The fixed topology water_model" if fixed else f"Topology water_model {water_model!r}"
+            mismatch = {
+                "message": f"{conflict} does not match {origin} ({inherited!r}).",
+                "hints": (["For another water model, create a new solv node first."] if fixed
+                          else [f"Keep the solvation: {keep}", f"Change the water: {change}"]),
+                "next_action": recovery["next_action"], "recovery": recovery,
+                "solvation_water_model": inherited, "actual": water_model,
+            }
     if forcefield is None:
         effective_forcefield = default_forcefield_for_water(effective_water)
         forcefield_source = f"paired with water model {effective_water!r}"
@@ -166,6 +177,35 @@ def resolve_water_and_forcefield(
         "warnings": warnings,
         "mismatch": mismatch,
     }
+
+
+def resolve_topology_water_input(
+    *, job_dir, node_id, pdb_file, water_model, forcefield, tool="build_amber_system",
+) -> tuple[dict, dict, dict]:
+    """Return the resolved DAG inputs, validated PDB water record and model decision."""
+    from mdclaw.structure.crystal_waters import topology_water_record
+
+    # Validate the exact input once, before pairing a force field or checking
+    # node conditions. The bundle can be the only record of the water model.
+    inputs = {}
+    if job_dir and node_id:
+        from mdclaw._node import resolve_node_inputs
+
+        inputs = resolve_node_inputs(
+            job_dir, node_id, "topo",
+            explicit_paths={"pdb_file": pdb_file} if pdb_file else None,
+        )
+    source = inputs.get("pdb_file") if job_dir and node_id else pdb_file
+    record = topology_water_record(source, job_dir, node_id) if source and Path(source).is_file() else {}
+    solvation_node_id = inputs.get("solvation_node_id")
+    decision = resolve_water_and_forcefield(
+        tool=tool,
+        water_model=water_model, forcefield=forcefield,
+        solvation_water_model=inputs.get("solvation_water_model"),
+        bundle_water_model=record.get("water_model"),
+        solvation_node_id=solvation_node_id, job_dir=job_dir, node_id=node_id,
+    )
+    return inputs, record, decision
 
 
 def _evaluate_forcefield_water_guardrails(forcefield: str, water_model: str) -> list[Dict[str, Any]]:

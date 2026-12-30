@@ -63,6 +63,17 @@ def read_owner(job_dir: str, node_id: str) -> Optional[dict]:
     return record if isinstance(record, dict) else None
 
 
+def slurm_execution_id() -> Optional[str]:
+    """Use the same array identity as submit_array_job, even for task zero."""
+    from mdclaw.simulation.run_guard import slurm_allocation
+
+    array = os.environ.get("SLURM_ARRAY_JOB_ID")
+    task = os.environ.get("SLURM_ARRAY_TASK_ID")
+    if array and task:
+        return f"{array}_{task}"
+    return slurm_allocation()
+
+
 def write_owner(job_dir: str, node_id: str, *, executor: str, scheme_id: str, role: str = "segment") -> dict:
     now = _now().isoformat()
     record = {
@@ -71,7 +82,7 @@ def write_owner(job_dir: str, node_id: str, *, executor: str, scheme_id: str, ro
         "role": role,
         "host": socket.gethostname(),
         "pid": os.getpid(),
-        "slurm_job_id": os.environ.get("SLURM_JOB_ID"),
+        "slurm_job_id": None if role == "slurm_observer" else slurm_execution_id(),
         "started_at": now,
         "heartbeat_at": now,
     }

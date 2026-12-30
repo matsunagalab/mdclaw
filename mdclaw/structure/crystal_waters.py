@@ -24,6 +24,7 @@ from mdclaw.chemistry_constants import (
     BARE_ION_CHARGES,
     is_water_residue,
     standard_bare_ion_name,
+    water_resnames,
 )
 
 KEEP_WATERS_MODES = ("none", "metal-site", "all")
@@ -165,18 +166,26 @@ def resolve_keep_waters(requested: Optional[str], *, solvent_type: Optional[str]
     if route is None:
         return {"mode": mode or DEFAULT_KEEP_WATERS, "source": "argument" if mode else "default",
                 "note": None}
-    if mode in (None, "none"):
+    from mdclaw.node.failure import condition_recovery
+
+    # Only "none" is compatible with this route. Test that correction
+    # against the node even if the caller omitted the option. A fixed
+    # "none" permits a retry, while fixed retention requires a sibling.
+    recovery = condition_recovery(
+        job_dir, node_id, "keep_waters",
+        "Run prepare_complex --keep-waters none and report the omitted waters.",
+        corrected={"keep_waters": "none"})
+    if recovery.get("retry_same_node") is False:
+        message = (f"The fixed keep_waters condition conflicts with {_ROUTE_NAMES[route]}, "
+                   "which requires --keep-waters none.")
+    elif mode in (None, "none"):
         return {"mode": "none", "source": "argument" if mode else f"default for {route}",
                 "route": route,
                 "note": None if mode else (
                     f"Crystal waters are not kept: {_ROUTE_NAMES[route]} does not support them.")}
-    message = (f"--keep-waters {mode} was requested, but this preparation is for "
-               f"{_ROUTE_NAMES[route]}, which cannot carry crystal waters yet.")
-    from mdclaw.node.failure import condition_recovery
-
-    recovery = condition_recovery(
-        job_dir, node_id, "keep_waters",
-        "Run prepare_complex --keep-waters none and report the omitted waters.")
+    else:
+        message = (f"--keep-waters {mode} was requested, but this preparation is for "
+                   f"{_ROUTE_NAMES[route]}, which cannot carry crystal waters yet.")
     return {"refusal": {
         "code": "crystal_waters_route_unsupported", "message": message, "errors": [message],
         "context": {"field": "keep_waters", "requested": mode, "route": route},
@@ -189,12 +198,65 @@ def resolve_keep_waters(requested: Optional[str], *, solvent_type: Optional[str]
 # ---------------------------------------------------------------------------
 
 
+def read_source_pdb(path: Path, *, split_chain_on_ter: bool = False):
+    """Give Gemmi unambiguous residue and chain columns for extended water names.
+
+    Gemmi treats column 21 as part of a two-character chain. After parsing,
+    TIP3 with a blank chain and TIP on chain 3 would be indistinguishable.
+    Substitute unused three-column names only for recognized water blocks
+    and restore them before inspecting chains or recording their identities.
+    """
+    from itertools import product
+    from string import ascii_uppercase, digits
+
+    import gemmi
+
+    from mdclaw.structure.pdb_utils import _pdb_residue_blocks
+
+    aliases = {name for name in water_resnames() if len(name) == 4}
+    if path.suffix.lower() not in (".pdb", ".ent"):
+        return gemmi.read_pdb(str(path), split_chain_on_ter=split_chain_on_ter)
+    content = path.read_bytes()
+    upper = content.upper()
+    if not any(name.encode() in upper for name in aliases):
+        return gemmi.read_pdb(str(path), split_chain_on_ter=split_chain_on_ter)
+    # Keep byte offsets even for files with non-ASCII comments.
+    lines = [line.decode("latin-1") for line in content.splitlines(keepends=True)]
+    blocks = _pdb_residue_blocks(lines)
+    used = {lines[block[0]][17:20] for block in blocks}
+    tokens = ("".join(chars) for chars in product(digits + ascii_uppercase, repeat=3))
+    replacements = {}
+    for block in blocks:
+        name = lines[block[0]][17:21].upper()
+        if name not in aliases or not is_water_block(lines, block):
+            continue
+        if name not in replacements:
+            token = next((t for t in tokens if t not in used), None)
+            if token is None:
+                raise ValueError(f"No unused three-column PDB residue name to represent water {name}.")
+            replacements[name] = token
+        for i in block:
+            lines[i] = lines[i][:17] + replacements[name] + " " + lines[i][21:]
+    if not replacements:
+        return gemmi.read_pdb(str(path), split_chain_on_ter=split_chain_on_ter)
+    structure = gemmi.read_pdb_string("".join(lines).encode("latin-1"), split_chain_on_ter=split_chain_on_ter)
+    if structure.name == "string":
+        structure.name = path.stem
+    original = {token: name for name, token in replacements.items()}
+    for model in structure:
+        for chain in model:
+            for residue in chain:
+                if residue.name in original:
+                    residue.name = original[residue.name]
+    return structure
+
+
 def _deposit_structure(path: Path):
     """Preserve chain boundaries when author residue numbers are reused."""
     import gemmi
 
     if path.suffix.lower() not in (".cif", ".mmcif"):
-        return gemmi.read_pdb(str(path), split_chain_on_ter=True)
+        return read_source_pdb(path, split_chain_on_ter=True)
 
     # Gemmi can pool atoms from different label_asym_id values into the
     # same author residue. Partition by both chain IDs before that grouping,
@@ -871,9 +933,19 @@ def _checked_solvation(pdb: Path, bundle, job_dir, node_id, solv) -> dict:
         parameters = bundle.get("parameters") or {}
         if not isinstance(parameters, dict):
             raise ValueError("invalid solvation parameters")
-        model = parameters.get("water_model") or bundle.get("water_model")
-        if model:
-            result["water_model"] = model
+        from mdclaw.forcefield_catalog import normalize_water
+
+        models = set()
+        for model in (parameters.get("water_model"), bundle.get("water_model")):
+            if model is None:
+                continue
+            if not isinstance(model, str) or not model.strip():
+                raise ValueError("the solvation bundle water_model must be a nonempty string")
+            models.add(normalize_water(model) or model)
+        if len(models) > 1:
+            raise ValueError("conflicting water models in the solvation bundle")
+        if models:
+            result["water_model"] = models.pop()
     return result
 
 
@@ -896,7 +968,11 @@ def topology_water_record(pdb_file, job_dir, node_id) -> dict:
 
 def topology_water_count(pdb_file: Path, job_dir, node_id) -> int:
     """Count recorded waters only. Bulk waters may repeat the same PDB ids."""
-    record = topology_water_record(pdb_file, job_dir, node_id)
+    return retained_water_count(topology_water_record(pdb_file, job_dir, node_id))
+
+
+def retained_water_count(record: dict) -> int:
+    """Use the retained subset of a box or the retained list of a prep."""
     if "refusal" in record:
         raise ValueError(record["refusal"]["message"])
     return record["count"] if record.get("solvated") else len(record.get("kept", []))
