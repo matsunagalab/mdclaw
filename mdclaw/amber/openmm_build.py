@@ -1107,6 +1107,10 @@ def _run_openmmforcefields_build(
                 fh_out.write(line)
 
     _stage("pablo_load")
+    from mdclaw.amber.content_detection import pdb_ion_inventory
+    from mdclaw.amber.topology_validation import ion_conservation_refusal, validate_loader_conservation
+
+    expected_ions = pdb_ion_inventory(pablo_input)
     pablo_result = _topology_pablo.load_topology(
         sanitized_input,
         extra_smiles=pablo_smiles,
@@ -1116,6 +1120,8 @@ def _run_openmmforcefields_build(
         _record_demotable_warning(warning)
     omm_topology = pablo_result.topology
     omm_positions = pablo_result.positions
+    if refusal := ion_conservation_refusal(expected_ions, omm_topology):
+        return {**result, **refusal}
     if pablo_result.unrecognised_water:
         unknown = pablo_result.unrecognised_water
         shown = ", ".join(unknown[:8]) + (f", ... ({len(unknown)} total)" if len(unknown) > 8 else "")
@@ -1128,7 +1134,6 @@ def _run_openmmforcefields_build(
         return result
 
     from openmm.app import PDBFile
-    from mdclaw.amber.topology_validation import validate_loader_conservation
     reference = PDBFile(str(sanitized_input))
     input_conservation = validate_loader_conservation(reference.topology, omm_topology)
     del reference
@@ -1755,6 +1760,9 @@ def _run_openmmforcefields_build(
         )
         return result
 
+    if refusal := ion_conservation_refusal(expected_ions, modeller.topology, system=system):
+        return {**result, **refusal}
+
     ion_model_report: Dict[str, Any] = {"model": "12-6"}
     if ion_lj_model == "12-6-4":
         from mdclaw.amber.ion_1264 import Ion1264Error, apply_ion_1264
@@ -1800,6 +1808,7 @@ def _run_openmmforcefields_build(
         )
         simulation = new_simulation(modeller.topology, system, integrator)
         simulation.context.setPositions(modeller.positions)
+        simulation.context.computeVirtualSites()
         initial_state = simulation.context.getState(
             getEnergy=True,
             getPositions=True,

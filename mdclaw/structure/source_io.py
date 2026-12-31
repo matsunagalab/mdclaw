@@ -5,7 +5,7 @@ import re
 from pathlib import Path
 
 from mdclaw.chemistry_constants import (
-    BARE_ION_CHARGES, bare_ion_template_request, ion_element_symbol, pdb_formal_charge,
+    BARE_ION_CHARGES, ION_ELEMENTS, bare_ion_template_request, ion_element_symbol, pdb_formal_charge,
 )
 
 
@@ -50,7 +50,7 @@ def distinguish_source_partitions(structure) -> None:
 
 
 def read_source_structure(path: Path, *, preserve_partitions: bool = False, index_rows: bool = False,
-                          preserve_ion_positions: bool = False):
+                          preserve_ion_positions: bool = False, pdb_rows=None):
     """Return a structure and its optional CIF block for sequence and charge lookup.
 
     Build residues within TER and label partitions first. Gemmi can merge
@@ -69,11 +69,30 @@ def read_source_structure(path: Path, *, preserve_partitions: bool = False, inde
         structure = read_source_cif(block, index_rows=index_rows, preserve_ion_positions=preserve_ion_positions)
     else:
         block = None
-        structure = read_source_pdb(path, split_chain_on_ter=True, preserve_ion_positions=preserve_ion_positions)
+        structure = read_source_pdb(path, split_chain_on_ter=True, preserve_ion_positions=preserve_ion_positions,
+                                    pdb_rows=pdb_rows)
     if not preserve_partitions:
         distinguish_source_partitions(structure)
         structure.merge_chain_parts()
     return structure, block
+
+
+def read_indexed_source(path: Path, *, preserve_ion_positions: bool = False):
+    """Keep original quality columns keyed by one-based row, even after symmetry copies."""
+    pdb_rows = []
+    structure, block = read_source_structure(
+        path, preserve_partitions=True, index_rows=True,
+        preserve_ion_positions=preserve_ion_positions, pdb_rows=pdb_rows)
+    if block is not None:
+        columns = (block.find_values("_atom_site.occupancy"), block.find_values("_atom_site.B_iso_or_equiv"))
+    else:
+        columns = ([row[0] for row in pdb_rows], [row[1] for row in pdb_rows])
+        for model in structure:
+            for site in model.all():
+                flag = pdb_rows[site.atom.serial - 1][2]
+                if flag == "0" or (flag == "!" and is_ion_site(site.residue)):
+                    site.atom.flag = flag
+    return structure, block, columns
 
 
 def _cif_charge_fields(block) -> tuple[dict[int, str], dict[int, str]]:
@@ -239,34 +258,105 @@ def pdb_ion_element(line: str) -> str:
     return ion_element_symbol(name) if name else ""
 
 
+# A converted PDB must stand alone when copied to a source bundle. Preserve
+# only measurements that do not fit the PDB's two decimal places. Bind each
+# correction to the exported serial, site, altloc and *written* field, so a
+# later edit to a field takes precedence over its old correction.
+PDB_QUALITY_PREFIX = "REMARK 999 MDCLAW Q "
+
+
+def _quality_corrections(lines):
+    corrections = {}
+    for line in lines:
+        if line.startswith(PDB_QUALITY_PREFIX):
+            payload = line[len(PDB_QUALITY_PREFIX):]
+            corrections[payload[:28]] = payload[28:].strip()
+    return corrections
+
+
+def _pdb_quality(line, corrections):
+    def field(kind, raw):
+        key = line[6:27] + kind + raw
+        value = corrections.get(key, raw).strip()
+        try:
+            number = float(value)
+        except ValueError:
+            # PDB predictions can have short or shifted numeric fields.
+            # Neither a blank nor an unparseable measurement is a real zero.
+            return "?"
+        return str(number) if math.isfinite(number) else "?"
+
+    return field("O", line[54:60]), field("B", line[60:66])
+
+
+def pdb_charge_flag(line):
+    """Flag an explicit zero or invalid declaration that Gemmi would lose."""
+    try:
+        return "0" if pdb_formal_charge(line[78:80]) == 0 else ""
+    except ValueError:
+        return "!"
+
+
+def _row_serial(row):
+    """Encode a temporary row ID in Gemmi's five-column hybrid-36 serial."""
+    if row < 100000:
+        return f"{row:5d}"
+    value = row - 100000 + 10 * 36**4
+    result = ""
+    while value:
+        value, digit = divmod(value, 36)
+        result = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"[digit] + result
+    if len(result) > 5:
+        raise ValueError("Too many PDB records to index. Use mmCIF input.")
+    return result
+
+
+def index_pdb_rows(lines, rows):
+    """Index before parsing. Gemmi groups repeated sites and can reorder records."""
+    corrections = _quality_corrections(lines)
+    for i, line in enumerate(lines):
+        if line.startswith(("ATOM  ", "HETATM")):
+            rows.append((*_pdb_quality(line, corrections), pdb_charge_flag(line)))
+            lines[i] = line[:6] + _row_serial(len(rows)) + line[11:]
+
+
 def select_pdb_ion_positions(lines: list[str], *, clear_altloc: bool = True) -> bool:
     """Keep one position per ion, leaving ambiguous input visible to validation."""
     from mdclaw.structure.pdb_utils import _pdb_residue_blocks
 
     def quality(i):
         line = lines[i]
-        occ, b = line[54:60].strip(), line[60:66].strip()
-        return (*position_quality(float(occ) if occ else None, float(b) if b else None), line[16])
+        occ, b = _pdb_quality(line, corrections)
+        return (*position_quality(float(occ) if occ != "?" else None, float(b) if b != "?" else None), line[16])
 
     if not any(line.startswith(("ATOM  ", "HETATM")) and line[16:17].strip() for line in lines):
         return False
+    corrections = _quality_corrections(lines)
     changed = False
     # A model boundary also ends a site, even with no TER between models.
     records = ["TER" if line.startswith(("MODEL ", "ENDMDL")) else line for line in lines]
     for block in _pdb_residue_blocks(records):
-        name = bare_ion_template_request(lines[block[0]][17:21])
-        if not name:
-            continue
         if len({lines[i][12:16].strip() for i in block}) != 1:
             continue
         labels = tuple(lines[i][16:17] for i in block)
         if ambiguous_ion_altlocs(labels) or not any(label.strip() for label in labels):
             continue
-        if any(pdb_ion_element(lines[i]) not in ("", ion_element_symbol(name)) for i in block):
-            continue
+        name = bare_ion_template_request(lines[block[0]][17:21])
         try:
-            if any(pdb_formal_charge(lines[i][78:80]) not in (None, BARE_ION_CHARGES.get(name)) for i in block):
-                continue
+            charges = {pdb_formal_charge(lines[i][78:80]) for i in block}
+            if name:
+                if not charges.issubset({None, BARE_ION_CHARGES.get(name)}):
+                    continue
+                if any(pdb_ion_element(lines[i]) not in ("", ion_element_symbol(name)) for i in block):
+                    continue
+            else:
+                # Custom XML names (e.g. CHARMM CAL) need explicit, consistent
+                # chemistry on every alternate. Never infer it from a name.
+                elements = {lines[i][76:78].strip().capitalize() for i in block}
+                if len(elements) != 1 or not elements.issubset(ION_ELEMENTS):
+                    continue
+                if len(charges) != 1 or charges.intersection({None, 0}):
+                    continue
             best = min(block, key=quality)
         except ValueError:
             continue  # Do not remove a malformed declaration before validation.

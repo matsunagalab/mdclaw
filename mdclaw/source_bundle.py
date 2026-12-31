@@ -17,9 +17,9 @@ import re
 import shutil
 from pathlib import Path
 from typing import Any
-from mdclaw.chemistry_constants import pdb_formal_charge
 from mdclaw.structure.source_io import (
-    distinguish_source_partitions, is_ion_site, read_source_structure, source_format,
+    PDB_QUALITY_PREFIX, cif_quality_value, distinguish_source_partitions, is_ion_site,
+    pdb_charge_flag, read_indexed_source, read_source_structure, source_format,
 )
 from mdclaw.structure.pdb_utils import overlay_source_resnames  # noqa: E402
 
@@ -79,20 +79,17 @@ def _read_structure(path: Path, model_index: int = 0):
     except ImportError as exc:
         raise ValueError("gemmi library not installed; cannot split source models") from exc
 
-    structure, block = read_source_structure(
-        path, preserve_partitions=True, index_rows=True, preserve_ion_positions=True)
+    structure, block, quality = read_indexed_source(path, preserve_ion_positions=True)
     if not structure:
         raise ValueError(f"source structure has no models: {path}")
     if not 0 <= model_index < len(structure):
         raise ValueError(f"model_index {model_index} outside 0..{len(structure) - 1}")
 
-    if block is None:
-        mark_pdb_charge_declarations(path, structure[model_index], model_index=model_index)
-    else:
+    if block is not None:
         # Assembly operations act on complete author chains. Join the parts
         # only after Gemmi has built distinct residues for each label ID.
         structure.merge_chain_parts()
-    return structure, gemmi, block
+    return structure, gemmi, block, quality
 
 
 def biological_assembly_request_enabled(
@@ -175,7 +172,7 @@ def _assembly_generator_metadata(assembly) -> list[dict[str, Any]]:
     return generators
 
 
-def _write_structure(structure, out_file: Path, *, source_block=None, polymer_scheme=None) -> None:
+def _write_structure(structure, out_file: Path, *, quality, polymer_scheme=None) -> None:
     """Serialize a single transformed model, restoring fields Gemmi cannot encode."""
     from mdclaw.chemistry_constants import is_water_residue
 
@@ -198,15 +195,11 @@ def _write_structure(structure, out_file: Path, *, source_block=None, polymer_sc
             block.set_mmcif_category("_mdclaw_invalid_charge.", {
                 "atom_site_id": [ids[i] for i, flag in enumerate(flags) if flag == "!"],
             })
-        if source_block is not None:
-            # The serial is the original one-based CIF row, even on a
-            # symmetry copy. Do not turn missing measures into Gemmi's
-            # defaults or quantize competing positions during conversion.
-            for field in ("_atom_site.occupancy", "_atom_site.B_iso_or_equiv"):
-                original = source_block.find_values(field)
-                written = block.find_values(field)
-                for i, site in enumerate(model.all()):
-                    written[i] = original[site.atom.serial - 1] if original else "?"
+        # Preserve missing measurements and precision on every symmetry copy.
+        for field, original in zip(("_atom_site.occupancy", "_atom_site.B_iso_or_equiv"), quality, strict=True):
+            written = block.find_values(field)
+            for i, site in enumerate(model.all()):
+                written[i] = original[site.atom.serial - 1] if original else "?"
         if polymer_scheme:
             block.set_mmcif_category("_pdbx_poly_seq_scheme.", polymer_scheme)
         document.write_file(str(out_file))
@@ -236,8 +229,9 @@ def _write_structure(structure, out_file: Path, *, source_block=None, polymer_sc
     # Repeated chain identifiers require TER boundaries even after waters.
     names = [chain.name for chain in model]
     structure.write_pdb(str(out_file), ter_ignores_type=len(set(names)) < len(names))
-    if any(flag in {"0", "!"} for flag in flags) or extended or boundaries:
-        restore_pdb_fields(out_file, flags, extended_names=extended, boundaries=boundaries)
+    measures = [(cif_quality_value(quality[0], site.atom.serial), cif_quality_value(quality[1], site.atom.serial))
+                for site in model.all()]
+    restore_pdb_fields(out_file, flags, extended_names=extended, boundaries=boundaries, measures=measures)
 
 
 def generate_biological_assembly_candidates(
@@ -279,7 +273,7 @@ def generate_biological_assembly_candidates(
         )
     )
 
-    structure, gemmi, source_block = _read_structure(structure_path)
+    structure, gemmi, _, quality = _read_structure(structure_path)
     try:
         structure.setup_entities()
     except Exception:
@@ -341,7 +335,7 @@ def generate_biological_assembly_candidates(
 
         safe_id = _safe_id(assembly_id, f"assembly_{selected_index}")
         out_file = output_dir / f"{structure_path.stem}_assembly_{safe_id}.{output_format}"
-        _write_structure(out_structure, out_file, source_block=source_block)
+        _write_structure(out_structure, out_file, quality=quality)
 
         output_chain_names = [chain.name for chain in assembled_model]
         generators = _assembly_generator_metadata(assembly)
@@ -415,14 +409,9 @@ def mark_pdb_charge_declarations(path: Path, model, *, model_index: int = 0) -> 
                     break
             if current != model_index or not line.startswith(("ATOM  ", "HETATM")):
                 continue
-            try:
-                charge = pdb_formal_charge(line[78:80])
-            except ValueError:
-                flag = "!"
-            else:
-                if charge != 0:
-                    continue
-                flag = "0"
+            flag = pdb_charge_flag(line)
+            if not flag:
+                continue
             record = gemmi.read_pdb_string(line)
             for cra in record[0].all():
                 flags[key(cra)] = flag
@@ -437,23 +426,36 @@ def mark_pdb_charge_declarations(path: Path, model, *, model_index: int = 0) -> 
 
 def restore_pdb_fields(
     path: Path, flags: list[str], *, extended_names: dict[int, str] | None = None,
-    boundaries: set[int] | None = None,
+    boundaries: set[int] | None = None, measures=None,
 ) -> None:
-    """Restore charge declarations, four-column names and boundaries in atom order."""
-    lines = path.read_text().splitlines()
+    """Restore charge, name, boundaries and deposited quality in exported atom order."""
+    lines = [line for line in path.read_text().splitlines() if not line.startswith(PDB_QUALITY_PREFIX)]
+    corrections = []
     records = (i for i, line in enumerate(lines) if line.startswith(("ATOM  ", "HETATM")))
     for index, (i, flag) in enumerate(zip(records, flags, strict=True)):
         if extended_names and index in extended_names:
             lines[i] = lines[i][:17] + extended_names[index] + lines[i][21:]
         if flag in {"0", "!"}:
             lines[i] = lines[i][:78].ljust(78) + ("0+" if flag == "0" else "??")
+        if measures is not None:
+            for kind, start, value in zip(("O", "B"), (54, 60), measures[index], strict=True):
+                if value is None:
+                    lines[i] = lines[i][:start] + "      " + lines[i][start + 6:]
+                else:
+                    raw = lines[i][start:start + 6]
+                    if float(raw) != value:
+                        key = lines[i][6:27] + kind + raw
+                        corrections.append(f"{PDB_QUALITY_PREFIX}{key} {value!r}")
         if boundaries and index in boundaries and not lines[i - 1].startswith("TER"):
             lines[i] = "TER\n" + lines[i]
+    if corrections:
+        start = int(lines[0].startswith("HEADER"))
+        lines[start:start] = corrections
     path.write_text("\n".join(lines) + "\n")
 
 
 def _write_single_model(path: Path, model_index: int, out_file: Path) -> None:
-    structure, _, block = _read_structure(path, model_index)
+    structure, _, block, quality = _read_structure(path, model_index)
 
     # Keep polymer sequence/identity metadata when selecting a coordinate model.
     new_structure = structure.clone()
@@ -469,7 +471,7 @@ def _write_single_model(path: Path, model_index: int, out_file: Path) -> None:
         pass
 
     scheme = block.get_mmcif_category("_pdbx_poly_seq_scheme.") if block is not None else None
-    _write_structure(new_structure, out_file, source_block=block, polymer_scheme=scheme)
+    _write_structure(new_structure, out_file, quality=quality, polymer_scheme=scheme)
 
 
 def _copy_candidate(src: Path, dst: Path) -> None:

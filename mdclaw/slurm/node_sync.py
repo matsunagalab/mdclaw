@@ -542,18 +542,23 @@ def submission_marker(submission_intent_id: str) -> str:
     return f"mdclaw:{submission_intent_id}"
 
 
-# sbatch answers that leave the request's fate unknown: the controller may
-# have created the job although its reply never came back (the client side of
-# "Socket timed out on send/recv operation").
-_SBATCH_UNCERTAIN_PATTERNS = (
-    "socket timed out", "timed out", "unable to contact slurm controller",
-    "zero bytes were transmitted", "connection refused", "connection reset",
+# A positive client exit is not proof that the controller rejected the
+# request. Only a diagnostic identifying a definite request/policy error
+# releases the reservation. Unknown or mixed replies require reconciliation.
+_SBATCH_REJECTIONS = (
+    "invalid partition", "invalid account", "invalid qos", "invalid time limit",
+    "invalid job dependency", "invalid generic resource", "invalid node name",
+    "invalid directive", "unrecognized option", "job violates accounting/qos policy",
+    "requested node configuration is not available", "requested time limit is invalid",
 )
 
 
 def sbatch_outcome_uncertain(detail: str) -> bool:
-    text = (detail or "").lower()
-    return any(pattern in text for pattern in _SBATCH_UNCERTAIN_PATTERNS)
+    diagnostics = [line.strip().lower() for line in detail.splitlines() if line.strip()]
+    if len(diagnostics) != 1:
+        return True
+    diagnostic = diagnostics[0].removeprefix("sbatch: error: ").removeprefix("batch job submission failed: ")
+    return not diagnostic.startswith(_SBATCH_REJECTIONS)
 
 
 def _squeue_markers() -> Optional[list[tuple[str, str]]]:

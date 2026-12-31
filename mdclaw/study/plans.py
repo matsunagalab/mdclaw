@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 import json
+import os
 from pathlib import Path
 from typing import Any, Optional
 from mdclaw._lock import file_lock
@@ -11,6 +12,7 @@ from mdclaw.study._base import (
     _load_study,
     _now_iso,
     _resolve_study_dir,
+    _solvent_regime,
     _study_plan_path,
     _validate_study_plan,
     logger,
@@ -97,6 +99,8 @@ def record_study_plan(
 
 def get_study_plan(study_dir: str, plan_id: Optional[str] = None) -> dict:
     """Read a study plan using the same validation as record_study_plan."""
+    from mdclaw.node.io import _load_json_settled
+
     result: dict[str, Any] = {
         "success": False,
         "study_dir": None,
@@ -109,10 +113,10 @@ def get_study_plan(study_dir: str, plan_id: Optional[str] = None) -> dict:
         sd = _resolve_study_dir(study_dir)
         _load_study(sd)
         plan_file = _study_plan_path(sd, plan_id or "active")
-        if not plan_file.exists():
+        data = _load_json_settled(plan_file)
+        if data is None:
             result["errors"].append(f"study plan not found at {plan_file}")
             return result
-        data = json.loads(plan_file.read_text())
         plan = data.get("plan") if isinstance(data, dict) else None
         errors = _validate_study_plan(plan)
         if errors:
@@ -134,6 +138,34 @@ def get_study_plan(study_dir: str, plan_id: Optional[str] = None) -> dict:
         logger.error(f"get_study_plan failed: {exc}")
         result["errors"].append(f"get_study_plan failed: {type(exc).__name__}: {exc}")
         return result
+
+
+def job_solvent_route(job: Path, params: dict) -> tuple[str | None, dict]:
+    """Resolve the job and its linked plan identically for prep and CLI guidance.
+
+    An explicit link is mandatory once recorded. For old, unlinked jobs,
+    discover plans from the directory entries, independent of a negative stat
+    during an atomic rename. A moved study takes precedence over a cached path.
+    """
+    study = params.get("study_dir")
+    plan_id = params.get("study_plan_id")
+    try:
+        if job.parent.name == "jobs":
+            root = job.parent.parent
+            entries = os.listdir(root)
+            if "study.json" in entries or "study_plan.json" in entries:
+                study = root
+        if plan_id and not study:
+            raise ValueError("The linked study directory is missing")
+        plan = {}
+        if study and (plan_id or "study_plan.json" in os.listdir(study)):
+            stored = get_study_plan(str(study), plan_id=plan_id)
+            if not stored["success"]:
+                raise ValueError(" ".join(stored["errors"]))
+            plan = stored["plan"]["plan"]
+    except (OSError, ValueError, TypeError) as exc:
+        raise ValueError(f"Cannot determine the solvent route from the study plan for {job}. {exc}") from exc
+    return _solvent_regime(params, plan), plan
 
 
 def list_study_plans(study_dir: str) -> dict:

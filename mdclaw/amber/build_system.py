@@ -1206,7 +1206,10 @@ def build_amber_system(
 
     # Fix ligand residue names (UNL -> correct name)
     # Note: N-terminal hydrogen naming is handled by pdb4amber --reduce in structure_server.py
-    fix_lig_result = fix_ligand_residue_names(pdb_path, working_pdb, ligand_res_names)
+    from mdclaw.solvation.preflight import SolutePositions
+
+    with SolutePositions(pdb_path).path() as selected:
+        fix_lig_result = fix_ligand_residue_names(selected, working_pdb, ligand_res_names)
     if not fix_lig_result.get("success", True):
         result["errors"].extend(fix_lig_result.get("errors", []))
         logger.error(f"Ligand residue-name repair failed: {fix_lig_result.get('errors', [])}")

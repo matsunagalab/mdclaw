@@ -203,10 +203,7 @@ def resolve_centroid_groups(
                 for atom_index in indices
             }
             water_count = sum(_is_water(residue) for residue in selected_residues.values())
-            ion_count = sum(
-                is_bare_ion_residue(residue.name, len(list(residue.atoms())))
-                for residue in selected_residues.values()
-            )
+            ion_count = sum(_is_ion(residue) for residue in selected_residues.values())
             if water_count or ion_count:
                 raise DistanceRestraintError(
                     code="distance_restraints_invalid",
@@ -378,9 +375,15 @@ def _is_water(residue) -> bool:
     ))
 
 
+def _is_ion(residue) -> bool:
+    atoms = list(residue.atoms())
+    symbol = atoms[0].element.symbol if len(atoms) == 1 and atoms[0].element else ""
+    return is_bare_ion_residue(residue.name, len(atoms), element=symbol)
+
+
 def _is_legacy_solute_atom(atom) -> bool:
     residue = atom.residue
-    return not _is_water(residue) and not is_bare_ion_residue(residue.name, len(list(residue.atoms())))
+    return not _is_water(residue) and not _is_ion(residue)
 
 
 def _component_label(component: dict[str, Any]) -> str:

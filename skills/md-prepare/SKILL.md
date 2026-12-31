@@ -155,7 +155,8 @@ use the HPacker-based `create_mutated_structure` branch in
    --solvent-type explicit|implicit|vacuum`. Read `inspection-and-chains.md` or
    `prepare-complex.md` when molecule selection is not trivial.
    For assembly copies with the same author chain, use the full chain label
-   from inspection for protonation overrides.
+   from inspection for protonation overrides. Keep `REMARK 999 MDCLAW Q`
+   lines in converted PDBs so alternate positions retain their measured precision.
    `--keep-waters metal-site` (default) keeps waters within 3.2 Å of retained
    multivalent metals. Use `all` for other structural waters or `none` for
    implicit, vacuum, membrane and FEP/ABFE. Keep the study's solvent type

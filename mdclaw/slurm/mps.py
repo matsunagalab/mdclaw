@@ -572,7 +572,7 @@ def submit_mps_job(
         result["success"] = True
     finally:
         release = followers if result["success"] else leaders + followers
-        if result.get("code") == "slurm_submit_uncertain":
+        if not result.get("slurm_job_id") and result.get("code") != "slurm_submit_failed":
             release = []
         for jd, nid, intent_id, _prior_status in release:
             _clear_slurm_submission_intent(

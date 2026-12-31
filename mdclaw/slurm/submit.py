@@ -633,9 +633,27 @@ def _submit_sbatch(script_file: Path, result: dict, timeout: int, intent: Option
     The job comment identifies the submission. The array index or MPS slot
     already stored under each node lock identifies the task within it.
     """
+    try:
+        return _resolve_sbatch(script_file, result, timeout, intent, reserved, group)
+    except BaseException as exc:
+        # Interrupting the submitter (including a queue lookup) says
+        # nothing about whether Slurm already accepted the script.
+        if intent and reserved and result.get("code") != "slurm_submit_uncertain":
+            _retain_submission(result, reserved, intent, f"{type(exc).__name__}: {exc}")
+            if isinstance(exc, OSError):
+                return None
+        raise
+
+
+def _resolve_sbatch(script_file, result, timeout, intent, reserved, group):
     error = None
     try:
         output = _base.run_command(["sbatch", str(script_file)], timeout=timeout).stdout
+    except (FileNotFoundError, PermissionError) as exc:
+        # exec failed before sbatch could send the request.
+        result["code"] = "slurm_submit_failed"
+        result["errors"].append(f"Cannot launch sbatch: {exc}")
+        return None
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
         error = exc
         output = exc.stdout
@@ -674,6 +692,12 @@ def _submit_sbatch(script_file: Path, result: dict, timeout: int, intent: Option
             )
             return parent
 
+    _retain_submission(result, reserved, intent, detail)
+    return None
+
+
+def _retain_submission(result, reserved, intent, detail):
+    """Preserve every task until a worker or check_job confirms its marker."""
     checks = [f"mdclaw check_job --job-dir {shlex.quote(job)} --node-id {shlex.quote(node)}"
               for job, node in reserved]
     message = (f"{detail}. Slurm may hold the job. All nodes keep their reservations. "
@@ -682,8 +706,10 @@ def _submit_sbatch(script_file: Path, result: dict, timeout: int, intent: Option
                   submission_intent_id=intent, hints=checks)
     result["errors"].append(message)
     for job, node in reserved:
-        _mark_slurm_submission_uncertain(job, node, intent, detail)
-    return None
+        try:
+            _mark_slurm_submission_uncertain(job, node, intent, detail)
+        except (OSError, ValueError) as exc:
+            result["warnings"].append(f"Could not annotate reservation for {job}/{node}: {exc}")
 
 
 # ---------------------------------------------------------------------------
@@ -1128,7 +1154,7 @@ def submit_array_job(
 
         result["success"] = True
     finally:
-        if not result["success"] and result.get("code") != "slurm_submit_uncertain":
+        if not result["success"] and (result.get("parent_job_id") or result.get("code") == "slurm_submit_failed"):
             for jd, nid, intent_id, _prior_status in submission_intents:
                 _clear_slurm_submission_intent(
                     jd, nid, intent_id, submitted_job_id=result.get("parent_job_id"),

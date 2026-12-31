@@ -26,6 +26,7 @@ from mdclaw.amber.openmm_build import (  # noqa: E402
 from mdclaw.amber.topology_validation import (  # noqa: E402
     _build_topology_validation_report,
     _unique_messages,
+    ion_conservation_refusal,
 )
 
 from mdclaw.openmm_system._base import (
@@ -701,16 +702,27 @@ def build_openmm_system(
         extra_smiles_pairs.append((str(item[0]), str(item[1])))
 
     _stage("pablo_load")
-    pablo_result = _topology_pablo.load_topology(
-        pdb_path,
-        extra_smiles=extra_smiles_pairs,
-        auto_download=pablo_auto_download,
-    )
+    from mdclaw.amber.content_detection import pdb_ion_inventory
+    from mdclaw.solvation.preflight import SolutePositions
+    from mdclaw.structure.pdb_utils import stamp_source_resnames
+
+    # Pablo, PDBFile and the residue-name overlay must all read the same
+    # physical sites. The original file was validated before any selection.
+    with SolutePositions(pdb_path).path() as selected:
+        expected_ions = pdb_ion_inventory(selected, declared_ions=declared_ions)
+        pablo_result = _topology_pablo.load_topology(
+            selected,
+            extra_smiles=extra_smiles_pairs,
+            auto_download=pablo_auto_download,
+        )
+        _stamped = stamp_source_resnames(pablo_result.topology, selected)
     result["warnings"].extend(pablo_result.warnings)
     demotable_warnings.extend(pablo_result.warnings)
     result["topology_notes"].extend(pablo_result.warnings)
     omm_topology = pablo_result.topology
     omm_positions = pablo_result.positions
+    if refusal := ion_conservation_refusal(expected_ions, omm_topology):
+        return _emit_failure({**result, **refusal})
     if pablo_result.unrecognised_water:
         unknown = pablo_result.unrecognised_water
         shown = ", ".join(unknown[:8]) + (f", ... ({len(unknown)} total)" if len(unknown) > 8 else "")
@@ -771,8 +783,6 @@ def build_openmm_system(
     #
     # Save the names for export. OpenMM requires HOH during createSystem
     # to apply rigid-water constraints and the water exemption from HMR.
-    from mdclaw.structure.pdb_utils import stamp_source_resnames
-    _stamped = stamp_source_resnames(omm_topology, pdb_path)
     if _stamped is None:
         result["warnings"].append(
             f"Residue names were not restored from {pdb_path}: its records do "
@@ -847,6 +857,9 @@ def build_openmm_system(
         )
         return _emit_failure(result)
 
+    if refusal := ion_conservation_refusal(expected_ions, modeller.topology, system=system):
+        return _emit_failure({**result, **refusal})
+
     loaded_model = None
     if not dry:
         models = _assigned_water_models(ff, modeller.topology, system)
@@ -911,6 +924,10 @@ def build_openmm_system(
         )
         simulation = new_simulation(modeller.topology, system, integrator)
         simulation.context.setPositions(modeller.positions)
+        # PDB extra points may be rounded or in a different periodic image.
+        # Restore the parent-defined geometry before measuring any energy,
+        # even when neither minimization nor imaging will run.
+        simulation.context.computeVirtualSites()
         initial_state = simulation.context.getState(
             getEnergy=True,
             getPositions=True,

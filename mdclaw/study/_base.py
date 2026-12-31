@@ -27,8 +27,10 @@ EXECUTION_MODES = frozenset({"autonomous", "human_in_the_loop"})
 def _solvent_regime(*records: dict, default: str | None = None) -> str | None:
     """Use the first declared regime, with more specific records first."""
     for record in records:
-        regime = record.get("solvent_regime")
-        if isinstance(regime, str) and regime in SOLVENT_REGIMES:
+        if "solvent_regime" in record:
+            regime = record["solvent_regime"]
+            if not isinstance(regime, str) or regime not in SOLVENT_REGIMES:
+                raise ValueError(f"solvent_regime must be one of {sorted(SOLVENT_REGIMES)}, got {regime!r}")
             return regime
     return default
 
@@ -68,12 +70,16 @@ def _study_plan_path(study_dir: str | Path, plan_id: str | None = None) -> Path:
 
 
 def _load_study(study_dir: str | Path) -> dict:
+    from mdclaw.node.io import _load_json_settled
+
     path = _study_json_path(study_dir)
-    if not path.exists():
+    data = _load_json_settled(path)
+    if data is None:
         raise FileNotFoundError(
             f"study.json not found at {path}; create it with mdclaw init_study"
         )
-    data = json.loads(path.read_text())
+    if not isinstance(data, dict):
+        raise ValueError(f"Expected a study JSON object at {path}")
     version = data.get("schema_version")
     if version != STUDY_SCHEMA_VERSION:
         raise ValueError(
@@ -216,6 +222,10 @@ def _validate_study_plan(plan: Any) -> list[str]:
         errors.append("plan.decision must be an object")
     if "budget" in plan:
         errors.extend(_validate_budget_block(plan["budget"]))
+    try:
+        _solvent_regime(plan)
+    except ValueError as exc:
+        errors.append(f"plan.{exc}")
     return errors
 
 

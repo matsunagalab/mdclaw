@@ -589,11 +589,26 @@ def blocking_ancestor(node: dict, nodes: dict) -> Optional[tuple[str, str]]:
     return None
 
 
+def _solvent_args(tool: Optional[str], params: dict, conditions: Optional[dict] = None) -> str:
+    """A direct prep -> Amber command without a GB model would build vacuum."""
+    if tool != "build_amber_system" or params.get("solvent_regime") != "implicit":
+        return ""
+    fixed = conditions or {}
+    flags = []
+    for name, default in (("forcefield", "ff14SB"), ("implicit_solvent", "GBn2")):
+        value = fixed.get(name) or default
+        if isinstance(value, list) and len(value) == 1:
+            value = value[0]
+        flags.extend(["--" + name.replace("_", "-"), str(value)])
+    return shlex.join(flags)
+
+
 def _forward_create_step(job_dir: str, parent_id: str, parent_type: Optional[str], forward: str,
                          tools: dict, params: dict, *, alchemical: bool = False,
                          dependency_job_ids: Optional[list[str]] = None) -> dict:
     """Create the forward node under ``parent_id`` and run (or submit) it."""
     stage_tools = stage_tools_for(forward, tools, params, alchemical=alchemical)
+    tool = stage_tools[0] if stage_tools else None
     create = (f"mdclaw create_node --job-dir {shlex.quote(job_dir)} "
               f"--node-type {forward} --parent-node-ids {parent_id}")
     if forward == "analyze" and parent_type == "fep":
@@ -601,7 +616,8 @@ def _forward_create_step(job_dir: str, parent_id: str, parent_type: Optional[str
     return _with_capture({
         "action": "create", "node_type": forward, "create_command": create,
         "stage_tools": stage_tools,
-        **_command_fields(job_dir, NEW_NODE, stage_tools[0] if stage_tools else None, tools,
+        **_command_fields(job_dir, NEW_NODE, tool, tools,
+                          args=_solvent_args(tool, params) if parent_type == "prep" else "",
                           batch=forward in _BATCH_STAGES, dependency_job_ids=dependency_job_ids),
         "inputs": "auto_resolved", "optional": forward == "analyze"})
 
@@ -699,6 +715,29 @@ def next_step(job_dir: str, node_id: Optional[str], tools: dict,
         # The next useful command on a batch cluster is the forward stage,
         # submitted now and held by Slurm until this node's job succeeds.
         return _wait_step(job_dir, node_id, node, nodes, tools, params)
+    prep = None
+    if ((node_type == "prep" and status == "completed")
+            or (node_type in ("solv", "topo") and status == "pending")):
+        from mdclaw.study.plans import job_solvent_route
+
+        try:
+            regime, _ = job_solvent_route(Path(job_dir).resolve(), params)
+        except ValueError as exc:
+            return {"action": "repair", "node_id": node_id, "node_type": node_type,
+                    "code": "study_plan_invalid", "note": str(exc)}
+        # A dry prep can also be requested directly, without a study default.
+        prep = node if node_type == "prep" else None
+        for parent in node.get("parent_node_ids") or []:
+            if node_type != "prep" and (nodes.get(parent) or {}).get("type") == "prep":
+                prep = _read_node(job_dir, parent)
+        prepared = ((prep or {}).get("metadata") or {}).get("prep_solvent_type")
+        if prepared in ("implicit", "vacuum"):
+            regime = prepared
+        if (node_type == "solv" and prep and prep.get("status") == "completed"
+                and regime in ("implicit", "vacuum") and _depth < 32):
+            # A pre-created solv cannot supply the topology of a dry branch.
+            return next_step(job_dir, prep["node_id"], tools, nodes, params, _depth=_depth + 1)
+        params = {**params, "solvent_regime": regime}
     if status in {"pending", "failed"}:
         blocker = blocking_ancestor(node, nodes) if status == "pending" else None
         if blocker and _depth < 32:
@@ -746,9 +785,11 @@ def next_step(job_dir: str, node_id: Optional[str], tools: dict,
             # we_resample policy nodes.
             stage_tools.remove("analyze_we")
             stage_tools.insert(0, "analyze_we")
+        tool = stage_tools[0] if stage_tools else None
         step = {"action": "run", "node_id": node_id, "node_type": node_type,
                 "stage_tools": stage_tools,
-                **_command_fields(job_dir, node_id, stage_tools[0] if stage_tools else None, tools,
+                **_command_fields(job_dir, node_id, tool, tools,
+                                  args=_solvent_args(tool, params, node.get("conditions")) if prep else "",
                                   batch=node_type in _BATCH_STAGES),
                 "inputs": "auto_resolved"}
         return step
@@ -764,6 +805,8 @@ def next_step(job_dir: str, node_id: Optional[str], tools: dict,
             if step:
                 return step
         forward = CANONICAL_FORWARD_NODE_TYPE.get(node_type)
+        if node_type == "prep" and params.get("solvent_regime") in ("implicit", "vacuum"):
+            forward = "topo"
         alchemical = _is_alchemical(job_dir, node_id, nodes)
         if alchemical:
             forward = _ALCHEMICAL_FORWARD.get(node_type, forward)

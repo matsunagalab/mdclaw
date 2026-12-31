@@ -28,7 +28,7 @@ from mdclaw.chemistry_constants import (
 )
 
 from mdclaw.structure.source_io import (
-    cif_quality_value, position_quality, read_source_structure, select_pdb_ion_positions, solute_altlocs,
+    cif_quality_value, position_quality, read_indexed_source, select_pdb_ion_positions, solute_altlocs,
 )
 
 KEEP_WATERS_MODES = ("none", "metal-site", "all")
@@ -107,7 +107,7 @@ def planned_route_without_waters(job_dir: Optional[str]) -> Optional[str]:
     if not job_dir:
         return None
     from mdclaw.node.progress import _load_progress_v3
-    from mdclaw.study._base import _solvent_regime, _study_plan_path
+    from mdclaw.study.plans import job_solvent_route
 
     job = Path(job_dir).resolve()
     try:
@@ -123,27 +123,7 @@ def planned_route_without_waters(job_dir: Optional[str]) -> Optional[str]:
     params = progress.get("params", {})
     if not isinstance(params, dict):
         raise _RouteProgressError(f"Invalid params in {job / 'progress.json'}")
-    # A copied study must use its own plan, even if the old absolute
-    # path still exists. Standalone legacy jobs may have no linked plan.
-    study = params.get("study_dir")
-    if job.parent.name == "jobs" and (job.parent.parent / "study.json").is_file():
-        study = job.parent.parent
-    plan = {}
-    if study:
-        from mdclaw.study.plans import get_study_plan
-
-        plan_id = params.get("study_plan_id")
-        path = _study_plan_path(study, plan_id)
-        if plan_id or path.is_file():
-            stored = get_study_plan(str(study), plan_id=plan_id)
-            if not stored["success"]:
-                errors = " ".join(stored["errors"])
-                raise ValueError(f"Cannot determine the solvent route from the study plan at {path}. {errors}")
-            plan = stored["plan"]["plan"]
-
-    # A job created with add_study_job can have a plan but no cached regime.
-    # Validate the linked plan even if the job already names its own regime.
-    regime = _solvent_regime(params, plan)
+    regime, plan = job_solvent_route(job, params)
     if regime in ("membrane", "implicit", "vacuum"):
         return regime
     # Custom plans may give a step count. Only a list of job steps can
@@ -260,7 +240,8 @@ def resolve_keep_waters(requested: Optional[str], *, solvent_type: Optional[str]
 # ---------------------------------------------------------------------------
 
 
-def read_source_pdb(path: Path, *, split_chain_on_ter: bool = False, preserve_ion_positions: bool = False):
+def read_source_pdb(path: Path, *, split_chain_on_ter: bool = False, preserve_ion_positions: bool = False,
+                    pdb_rows=None):
     """Give Gemmi unambiguous residue and chain columns for extended water names.
 
     Gemmi treats column 21 as part of a two-character chain. After parsing,
@@ -276,7 +257,7 @@ def read_source_pdb(path: Path, *, split_chain_on_ter: bool = False, preserve_io
     from mdclaw.structure.pdb_utils import _pdb_residue_blocks
 
     aliases = {name for name in water_resnames() if len(name) == 4}
-    if path.suffix.lower() not in (".pdb", ".ent"):
+    if pdb_rows is None and path.suffix.lower() not in (".pdb", ".ent"):
         return gemmi.read_pdb(str(path), split_chain_on_ter=split_chain_on_ter)
     content = path.read_bytes()
     upper = content.upper()
@@ -284,7 +265,11 @@ def read_source_pdb(path: Path, *, split_chain_on_ter: bool = False, preserve_io
     # before parsing to distinguish missing PDB quality fields from zero.
     lines = [line.decode("latin-1") for line in content.splitlines(keepends=True)]
     selected = not preserve_ion_positions and select_pdb_ion_positions(lines, clear_altloc=False)
-    if not selected and not any(name.encode() in upper for name in aliases):
+    if pdb_rows is not None:
+        from mdclaw.structure.source_io import index_pdb_rows
+
+        index_pdb_rows(lines, pdb_rows)
+    if pdb_rows is None and not selected and not any(name.encode() in upper for name in aliases):
         return gemmi.read_pdb(str(path), split_chain_on_ter=split_chain_on_ter)
     blocks = _pdb_residue_blocks(lines)
     used = {lines[block[0]][17:20] for block in blocks}
@@ -301,7 +286,7 @@ def read_source_pdb(path: Path, *, split_chain_on_ter: bool = False, preserve_io
             replacements[name] = token
         for i in block:
             lines[i] = lines[i][:17] + replacements[name] + " " + lines[i][21:]
-    if not replacements and not selected:
+    if pdb_rows is None and not replacements and not selected:
         return gemmi.read_pdb(str(path), split_chain_on_ter=split_chain_on_ter)
     structure = gemmi.read_pdb_string("".join(lines).encode("latin-1"), split_chain_on_ter=split_chain_on_ter)
     if structure.name == "string":
@@ -327,10 +312,7 @@ def _read_deposit(structure_file: str | Path) -> tuple[list[dict], list[tuple[fl
     """
     import gemmi
 
-    structure, block = read_source_structure(Path(structure_file), preserve_partitions=True, index_rows=True)
-    if block is not None:
-        occupancy = block.find_values("_atom_site.occupancy")
-        b_iso = block.find_values("_atom_site.B_iso_or_equiv")
+    structure, _, (occupancy, b_iso) = read_indexed_source(Path(structure_file))
     # Use the very same PDB writer as split_molecules. Python round() and
     # Gemmi disagree at half-milliangstrom ties. Project a copy of the first
     # model so PDB chain length limits never change the author identities.
@@ -368,8 +350,8 @@ def _read_deposit(structure_file: str | Path) -> tuple[list[dict], list[tuple[fl
                     groups.append({})
                 groups[-1][alt] = {
                     "altloc": alt, "xyz": xyz,
-                    "occupancy": atom.occ if block is None else cif_quality_value(occupancy, atom.serial),
-                    "b_iso": atom.b_iso if block is None else cif_quality_value(b_iso, atom.serial),
+                    "occupancy": cif_quality_value(occupancy, atom.serial),
+                    "b_iso": cif_quality_value(b_iso, atom.serial),
                 }
             for positions in groups:
                 waters.append({
@@ -390,7 +372,7 @@ def _read_deposit(structure_file: str | Path) -> tuple[list[dict], list[tuple[fl
 
 def _read_solute(pdb_files: Iterable[str | Path]) -> dict[str, list]:
     """Prepared atoms by the role they play for a water: heavy, hydrogen, ion, metal."""
-    from mdclaw.chemistry_constants import is_standard_bare_ion_resname
+    from mdclaw.chemistry_constants import is_bare_ion_residue
     from mdclaw.structure.pdb_utils import _pdb_residue_blocks
 
     atoms: dict[str, list] = {"heavy": [], "hydrogen": [], "ion": [], "metal": []}
@@ -401,11 +383,12 @@ def _read_solute(pdb_files: Iterable[str | Path]) -> dict[str, list]:
             if is_water_block(lines, block):
                 continue
             resname = first[17:21].strip()
+            ion = is_bare_ion_residue(resname, len(block))
             for index in block:
                 line = lines[index].ljust(80)
                 xyz = (float(line[30:38]), float(line[38:46]), float(line[46:54]))
                 element = line[76:78].strip().upper() or line[12:16].strip()[:1].upper()
-                if len(block) == 1 and (is_standard_bare_ion_resname(resname) or multivalent_metal(resname)):
+                if ion:
                     atoms["ion"].append(xyz)
                     if multivalent_metal(resname):
                         atoms["metal"].append({

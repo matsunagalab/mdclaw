@@ -59,7 +59,12 @@ signature, update the relevant section here and the matching skill examples.
   factor, then the first altloc label in lexical order. Prep uses deposited
   mmCIF values before rounding. A missing occupancy ranks below any positive
   one and a missing B factor loses to a measured one at equal occupancy.
-  Unknown values remain null in the water record. When waters overlap,
+  Unknown values remain null in the water record. Model selection, coordinate
+  overrides and assembly expansion preserve missing and full-precision values.
+  For PDB output, keep the `REMARK 999 MDCLAW Q` lines with the atom records.
+  These preserve measurements that exceed the field precision. Removing them
+  leaves the rounded values. Blank or unreadable PDB measurements are unknown.
+  When waters overlap,
   a metal contact takes priority. Only accepted positions exclude other
   waters. If the preferences form a cycle, prep breaks the tie within
   that group and rechecks the remaining candidates. Two water oxygens
@@ -72,12 +77,14 @@ signature, update the relevant section here and the matching skill examples.
   Inspection and splitting resolve these partitions before grouping by
   author chain. This preserves peptide bonds and keeps protonation assignments
   on the coordinating copy even when two assembly copies share a chain name.
-  Use a full chain label for overrides. Prep resolves the chain and build
-  window before writing single-character PDB identifiers. An ambiguous
-  target returns `invalid_protonation_state` while the node is pending.
+  Use a full chain label for overrides. Prep resolves names against all
+  source components before checking the selected copies and build windows.
+  An excluded or ambiguous target returns `invalid_protonation_state` while
+  the node is pending. Each disulfide endpoint is checked on its own copy.
   Metal-assigned CYM records retain their automatic origin and merged
   chain. Phosphorylation from detected sites follows each selected copy
-  and insertion code independently.
+  and insertion code independently. Child `ptm_residues` records retain
+  nonempty insertion codes for restored and newly phosphorylated sites.
   When separate ions or ligands share an author ID, each
   copy gets a distinct file and an `@<chain_id>` suffix on its inspection
   ID. Use the full ID to select or exclude that copy. Ligand member IDs
@@ -113,8 +120,11 @@ signature, update the relevant section here and the matching skill examples.
   declaration. Prep checks the original mmCIF integer before conversion
   to Gemmi's signed byte and the single-digit PDB charge field. This
   prevents an out-of-range value such as 258 from becoming +2.
-  Duplicate ion records without distinct altloc labels and
-  charged aliases with an unresolved element also fail validation. A conflict leaves
+  Duplicate ion records without distinct altloc labels fail validation
+  even when an alias such as MG2 lacks element and charge fields.
+  Single-atom aliases such as LI1 and SOD use the same 1.5 Å water clash
+  distance as their canonical ions. Charged aliases with an unresolved
+  element also fail validation. A conflict leaves
   the node pending with
   `unsupported_ion_for_water_model`. Check the source oxidation state
   before choosing a matching template name.
@@ -149,8 +159,9 @@ signature, update the relevant section here and the matching skill examples.
   as equivalent to `metal-site`. Creation rejects an invalid fixed
   `keep_waters` value. For a legacy node with such a value, use the
   suggested sibling prep. Route inference retries transient reads of
-  `progress.json`. An existing node cannot initialize a replacement job
-  index during a status update. Restore an unreadable index before
+  `progress.json`, `study.json` and the linked plan. A missing or invalid
+  linked plan returns `study_plan_invalid`. An existing node cannot initialize
+  a replacement job index during a status update. Restore an unreadable index before
   choosing the solvent route. A mistaken implicit request
   can be retried with explicit solvent if the node requires retention and the
   study permits it. If the plan or a fixed solvent prevents retention on such
@@ -692,8 +703,14 @@ signature, update the relevant section here and the matching skill examples.
   Initial relaxation and PDB export center and wrap orthorhombic frames
   only. For a skew cell the original frame and full cell vectors are
   preserved so that imaging cannot alter intermolecular distances.
-  Both builders image virtual sites with their parent atoms and recompute
-  them before saving coordinates and energy. When exporting a PDB without
+  Both builders recompute virtual sites after setting positions, before
+  evaluating the initial energy. This includes skew cells, non-PME methods
+  and builds without initial minimization. Sites move with their parents
+  during imaging. Direct PDB inputs use the same ion position ranking as
+  solvation. Custom names with alternate positions require a consistent
+  element and nonzero formal charge. Both builders compare ion counts and
+  elements after loading, then check the assigned particle charges. A
+  mismatch returns `topology_validation_failed`. When exporting a PDB without
   a System, each water residue moves as one unit, including extra points.
   The builder checks each assigned template,
   including its charges and Lennard-Jones parameters, against installed
@@ -785,8 +802,10 @@ signature, update the relevant section here and the matching skill examples.
   including virtual sites. The same rule protects distance restraints
   and distance-based progress coordinates from accidental solvent selection.
   A single-atom residue with an ion alias such as `Cl-` or `MG2` also
-  triggers this check. Use `resid` for a unique topology index if reused
-  PDB residue numbers would select ions. Multi-atom ligands remain eligible.
+  triggers this check. Its element identifies custom ions such as CHARMM
+  `CAL` even when the exported topology no longer carries a charge field.
+  Use `resid` for a unique topology index if reused PDB residue numbers
+  would select ions. Multi-atom ligands remain eligible.
   Every minimization (this node and the ten-iteration relaxation inside both
   topology builders) goes through `mdclaw/simulation/relax.py`:
   `minimize_robustly` runs a capped steepest descent while the largest force
@@ -1418,6 +1437,9 @@ optional DCD after connection. See [deployment](../agents/deployment.md#molstar-
   it (010_membrane_6kux r3 of campaign v4 resubmitted on the generic
   `unhandled_error` advice and two jobs computed the node). Every other
   definitive sbatch rejection is `slurm_submit_failed` and frees the node.
+  An interrupt during submission or queue lookup also keeps the reservations.
+  An unknown positive client exit requires the same check unless the
+  diagnostic confirms rejection, for example an invalid partition.
   Arrays and MPS jobs also retain reservations when the reply is missing
   or lacks a job ID. The comment identifies the submission and each
   reservation identifies its array task or packed slot. Follow the
@@ -1641,7 +1663,10 @@ optional DCD after connection. See [deployment](../agents/deployment.md#molstar-
   warning in study jobs. `analyze` keeps `analyze_parent_invalid_type`.
   Failure returns carry a stable `code` (e.g. `invalid_node_type`,
   `source_already_exists`, `analyze_parents_mixed`, `referenced_node_missing`).
-  Successful creation returns a `next_command`
+  A validation refusal before execution can leave the node pending.
+  If a reserved stage fails after `begin_node`, it records the failure before
+  releasing ownership. Use `trace_failure` and branch from the failed node's
+  parents. Successful creation returns a `next_command`
   pointing to the read-only `explain_node` preflight for the new node.
   Python drivers that create many nodes under one naming rule pass the
   private `_node_id` (a structured id `<type>_<scope>_<letter><4 digits>...`,
@@ -1723,7 +1748,13 @@ optional DCD after connection. See [deployment](../agents/deployment.md#molstar-
   the flat list of declared jobs; an existing plan id without `overwrite`
   is `study_plan_exists`). Reading and writing use the same validator.
   A plan requires `question`, `md_goal`, `jobs`, `analysis` and `decision`.
-  Custom plans can omit `workflow_steps`. Job DAGs own execution state.
+  Custom plans can omit `workflow_steps`. When present, `solvent_regime` must
+  be `explicit`, `implicit`, `vacuum` or `membrane`. The generated steps
+  and `next` use the same solvent choice as prep, including jobs added to
+  an existing plan. Implicit and vacuum workflows go directly from prep
+  to topo. The suggested implicit Amber command defaults to `ff14SB` with
+  `GBn2`. Membrane workflows use `embed_in_membrane` for solv.
+  Job DAGs own execution state.
 - `record_study_log(...)`: append study-level JSONL logs behind a
   `--record-type` selector (`decision` / `question` / `token_usage`). Merges the
   former `record_study_decision` / `record_study_question` / `record_token_usage`

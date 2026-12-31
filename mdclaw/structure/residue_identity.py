@@ -204,8 +204,8 @@ def checked_structure_override(source_file, override_file, output_file):
     from mdclaw.source_bundle import _read_structure, _write_structure
     from mdclaw.structure.source_io import distinguish_source_partitions
 
-    source, _, source_block = _read_structure(Path(source_file))
-    override, _, override_block = _read_structure(Path(override_file))
+    source, _, source_block, _ = _read_structure(Path(source_file))
+    override, _, _, quality = _read_structure(Path(override_file))
     for structure in (source, override):
         if len(structure) != 1:
             raise ValueError("A prep coordinate override must contain exactly one selected model")
@@ -242,5 +242,5 @@ def checked_structure_override(source_file, override_file, output_file):
         scheme["asym_id"] = [labels.get(label, label) for label in scheme["asym_id"]]
         if "entity_id" in scheme:
             scheme["entity_id"] = [entities.get(entity, entity) for entity in scheme["entity_id"]]
-    _write_structure(override, Path(output_file), source_block=override_block, polymer_scheme=scheme)
+    _write_structure(override, Path(output_file), quality=quality, polymer_scheme=scheme)
     return str(output_file)

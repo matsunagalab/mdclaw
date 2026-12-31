@@ -380,7 +380,7 @@ def bootstrap_md_workflow(
                 ] or [safe_job_id]
                 plan_payload["workflow_steps"] = [
                     step for jid in declared
-                    for step in _default_workflow_steps(str(jid), solvent_regime, sampling_stage)
+                    for step in _default_workflow_steps(str(jid), _solvent_regime(plan_payload), sampling_stage)
                 ]
             plan_payload.setdefault(
                 "layout", {"type": "study_jobs", "job_root": "jobs"}
@@ -642,6 +642,12 @@ def add_study_job(
             resolved_job_dir = _resolve_job_dir(sd, job_dir)
             if create_job_dir:
                 ensure_directory(resolved_job_dir)
+                # Link new jobs without capturing a stale copy of the regime.
+                # A pre-existing job can already refer to a named plan.
+                if "study_plan.json" in os.listdir(sd) and "progress.json" not in os.listdir(resolved_job_dir):
+                    update_job_params(str(resolved_job_dir), {
+                        "study_dir": str(sd), "study_plan_id": "active", "study_job_id": job_id,
+                    })
             elif not resolved_job_dir.exists():
                 result["warnings"].append(
                     f"job_dir does not exist yet: {resolved_job_dir}"

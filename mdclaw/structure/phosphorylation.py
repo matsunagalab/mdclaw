@@ -1025,6 +1025,7 @@ def phosphorylate_residues(
             {
                 "chain": s["chain"],
                 "resnum": s["resnum"],
+                **({"icode": s["icode"]} if s.get("icode") else {}),
                 "name": s["target"],
                 "source": "detected" if restore_from_detection else "introduced",
             }

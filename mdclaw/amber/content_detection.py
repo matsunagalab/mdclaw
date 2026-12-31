@@ -33,6 +33,7 @@ from mdclaw._common import setup_logger  # noqa: E402
 
 logger = setup_logger(__name__)
 
+from collections import Counter  # noqa: E402
 from pathlib import Path  # noqa: E402
 from typing import Optional, Dict, Any  # noqa: E402
 
@@ -41,6 +42,7 @@ from mdclaw._common import (  # noqa: E402
 )
 from mdclaw.chemistry_constants import (  # noqa: E402
     BARE_ION_CHARGES,
+    ION_ELEMENTS,
     is_glycan_residue_name,
     PHOSPHO_RESNAMES,
     STANDARD_BARE_ION_RESNAMES,
@@ -197,7 +199,7 @@ def validate_pdb_ion_identities(path: Path, *, xml_requests: Optional[dict] = No
         charge_field = line[78:80].strip()
         if name in STANDARD_PROTEIN_RESIDUES:
             continue
-        known_ion = is_standard_bare_ion_resname(name) or element in _ION_ELEMENTS
+        known_ion = bare_ion_template_request(name) is not None or element in ION_ELEMENTS
         if repeated and (known_ion or (not element and charge_field)):
             action = ("Give distinct ions separate residue or chain IDs. For alternate positions "
                       "of one ion, use distinct altloc labels.")
@@ -227,7 +229,17 @@ def validate_pdb_ion_identities(path: Path, *, xml_requests: Optional[dict] = No
             # Only names outside the catalog can be custom. A recognized
             # spelling with no unique canonical form (ag vs AG/Ag) must
             # be resolved before prep decides whether it is a metal site.
-            if charge is None or (element and element not in _ION_ELEMENTS):
+            if line[16:17].strip() and element in ION_ELEMENTS and not charge:
+                action = ("Provide the element and formal charge on every alternate position "
+                          "of this non-standard ion, or use the exact standard ion name.")
+                return {
+                    **create_validation_error(
+                        "pdb_file", f"Missing ion identity for alternate position of {name!r}.",
+                        actual=line, hints=[action], code="unsupported_ion_for_water_model",
+                    ),
+                    "next_action": action,
+                }
+            if charge is None or (element and element not in ION_ELEMENTS):
                 continue
             if element and xml_requests is not None:
                 identity = (element, charge)
@@ -251,9 +263,6 @@ def validate_pdb_ion_identities(path: Path, *, xml_requests: Optional[dict] = No
     return None
 
 
-_ION_ELEMENTS = frozenset(_ion_element_symbol(name) for name in BARE_ION_CHARGES)
-
-
 def _scan_pdb_ion_residue_names(path: Path, *, heterogens_only: bool = True) -> list[str]:
     """Collect canonical monoatomic ions, respecting TER and repeated residue ids."""
     return sorted({
@@ -261,6 +270,26 @@ def _scan_pdb_ion_residue_names(path: Path, *, heterogens_only: bool = True) -> 
         if (not heterogens_only or line.startswith("HETATM"))
         and (name := bare_ion_template_request(line[17:21]))
     })
+
+
+def pdb_ion_inventory(path: Path, *, declared_ions: Optional[dict] = None) -> Counter:
+    """Count validated ions after selecting positions, before any topology reader.
+
+    Keep multiplicity even when chain IDs and residue numbers are reused.
+    Amber sanitation can rewrite an alias, so compare canonical names where
+    available. External XML declarations keep their original names.
+    """
+    declared_ions = declared_ions or {}
+    expected = Counter()
+    for line, _ in _monoatomic_records(path):
+        raw = line[17:21].strip()
+        name = standard_bare_ion_name(raw)
+        if name:
+            expected[name, _ion_element_symbol(name), BARE_ION_CHARGES[name]] += 1
+        elif raw in declared_ions:
+            symbol, charge = declared_ions[raw]
+            expected[raw, symbol, charge] += 1
+    return expected
 
 
 def _residue_is_phosphodiester_linked(residue: dict, residues: dict) -> bool:

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+from collections import Counter
 from typing import Any, Optional
 
 
@@ -307,9 +309,53 @@ def _build_topology_validation_report(
     }
 
 
+def ion_conservation_refusal(expected: Counter, topology: Any, *, system: Any = None) -> Optional[dict]:
+    """Check loaded elements and counts, then each actual particle charge.
+
+    Comparing a set of names or only the total charge would miss a lost
+    copy of one ion or compensating charge changes on two different atoms.
+    """
+    from openmm import NonbondedForce, unit
+    from mdclaw.chemistry_constants import BARE_ION_CHARGES, standard_bare_ion_name
+
+    charges = {name: charge for name, _, charge in expected}
+    observed = Counter()
+    if system is not None:
+        forces = [f for f in system.getForces() if isinstance(f, NonbondedForce)]
+    for residue in topology.residues():
+        canonical = standard_bare_ion_name(residue.name)
+        if canonical is None and residue.name not in charges:
+            continue
+        atoms = list(residue.atoms())
+        if len(atoms) != 1:
+            continue
+        atom = atoms[0]
+        symbol = atom.element.symbol if atom.element else None
+        name = canonical or residue.name
+        charge = BARE_ION_CHARGES[canonical] if canonical else charges[name]
+        if system is not None:
+            if len(forces) != 1 or atom.index >= forces[0].getNumParticles():
+                charge = None
+            else:
+                q = forces[0].getParticleParameters(atom.index)[0].value_in_unit(unit.elementary_charge)
+                if not math.isclose(q, charge, abs_tol=1e-7):
+                    charge = q
+        observed[name, symbol, charge] += 1
+    if observed == expected:
+        return None
+    stage = "System creation" if system is not None else "Topology loading"
+    return {
+        "success": False,
+        "code": "topology_validation_failed",
+        "errors": [f"{stage} changed the input ions (name, element, charge in e). "
+                   f"Missing: {dict(expected - observed)}. Unexpected: {dict(observed - expected)}."],
+        "next_action": "Check the ion positions, elements and oxidation states in the PDB "
+                       "and verify the matching force-field templates before rebuilding.",
+    }
+
+
 def heavy_atom_inventory(topology: Any):
     """Count heavy-atom identities, including multiplicity and insertion codes."""
-    from collections import Counter
     from mdclaw.chemistry_constants import AMBER_RESTORED_VARIANT_BASES
 
     aliases = {**AMBER_RESTORED_VARIANT_BASES,

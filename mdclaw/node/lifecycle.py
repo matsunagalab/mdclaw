@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import shlex
+import traceback
 from contextlib import contextmanager
 from contextvars import ContextVar
 from functools import partial, wraps
@@ -41,6 +42,7 @@ _HEARTBEATS: dict = {}
 # A process can run multiple CLI commands and a worker can finish after a
 # competing command's preflight. Capture the actual seals at the locked write,
 # independent of error codes, process IDs and the lifetime of owner.json.
+_RESERVED_STARTS: ContextVar[Optional[set[Path]]] = ContextVar("reserved_starts", default=None)
 _INVOCATION_SEALS: ContextVar[Optional[set[Path]]] = ContextVar("invocation_seals", default=None)
 
 
@@ -1282,6 +1284,9 @@ def _apply_status(
             nodes = progress.setdefault("nodes", {})
             nodes[node_id] = _node_progress_summary(data)
             _atomic_write_json(node_json, data)
+            starts = _RESERVED_STARTS.get()
+            if starts is not None and canonical_status == "running":
+                starts.add(node_dir.resolve())
             seals = _INVOCATION_SEALS.get()
             if seals is not None and canonical_status in TERMINAL_NODE_STATUSES:
                 seals.add(node_dir.resolve())
@@ -1724,7 +1729,38 @@ def reserve_during_validation(tool=None, *, observe_terminal: bool = False):
                 refusal = fixed_condition_refusal(job_dir, node)
                 if refusal:
                     return fail_node_from_result(job_dir, node_id, refusal)
-            return tool(*args, **kwargs)
+            if observe_terminal:
+                return tool(*args, **kwargs)
+            # A stage can return a failure directly or raise after begin_node.
+            # Seal it under this claim. Once released, a running node without
+            # an owner cannot safely be reclaimed by CLI failure recording.
+            started = set()
+            token = _RESERVED_STARTS.set(started)
+
+            def finish_failure(result, trace=None):
+                if (Path(job_dir) / "nodes" / node_id).resolve() not in started:
+                    return
+                if read_node(job_dir, node_id).get("status") != "running":
+                    return
+                from mdclaw.node.failure import record_node_failure
+
+                record_node_failure(job_dir, node_id, result, tool=tool.__name__, traceback_text=trace)
+
+            try:
+                result = tool(*args, **kwargs)
+            except BaseException as exc:
+                try:
+                    finish_failure({"success": False, "errors": [str(exc) or type(exc).__name__]},
+                                   traceback.format_exc())
+                except Exception:
+                    logger.exception("Could not record failure of %s", node_id)
+                raise
+            else:
+                if isinstance(result, dict) and result.get("success") is False:
+                    finish_failure(result)
+                return result
+            finally:
+                _RESERVED_STARTS.reset(token)
 
     return reserved
 

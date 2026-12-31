@@ -892,40 +892,29 @@ def _drop_detections_outside_ranges(result, split_result, disulfide_bonds, metal
     if not resolved:
         return disulfide_bonds, metal_sites
 
+    components = split_result.get("chain_file_info") or []
+    # Only an author-only endpoint (e.g. an unobserved SSBOND partner)
+    # needs numeric windows. Observed cysteines have exact split identities.
     bounds = {}
     for entry in resolved.values():
-        for name in (entry.get("author_chain"),):
-            if name:
-                bounds[str(name).strip()] = [(piece["start"], piece["end"])
-                                             for piece in _pieces(entry)]
-
-    def inside(chain, resnum):
-        windows = bounds.get(str(chain).strip())
-        if not windows:
-            return True
-        try:
-            number = int(str(resnum).strip())
-        except (TypeError, ValueError):
-            return True
-        # Any piece, because a chain given several ranges holds a residue if one
-        # of them does; the gaps between them are what the ranges left out.
-        return any(start <= number <= end for start, end in windows)
+        author = entry.get("author_chain")
+        if author:
+            bounds.setdefault(author, []).extend(
+                (piece["start"], piece["end"]) for piece in _pieces(entry))
 
     kept_bonds = []
     for pair in disulfide_bonds:
-        ends = [(pair.get("cys1") or {}), (pair.get("cys2") or {})]
-        if all(inside(end.get("chain"), end.get("resnum")) for end in ends):
+        if _inside_windows(pair, bounds, components):
             kept_bonds.append(pair)
         else:
+            ends = (pair.get("cys1") or {}, pair.get("cys2") or {})
+            labels = sorted({end["source_label_asym_id"] for end in ends if end.get("source_label_asym_id")})
+            scope = f" (source {', '.join(labels)})" if labels else ""
             result.setdefault("warnings", []).append(
-                f"Dropped the disulfide "
-                f"{ends[0].get('chain')}:{ends[0].get('resnum')}-"
-                f"{ends[1].get('chain')}:{ends[1].get('resnum')}: a residue range "
-                "cut one of its cysteines, so the bond has nothing to join and "
-                "the cysteine that remains is left free rather than renamed CYX")
+                f"Dropped the disulfide {_spell_pair(pair)}{scope} because a residue range "
+                "excluded at least one cysteine. Any remaining partner is left free.")
 
     kept_sites = []
-    components = split_result.get("chain_file_info") or []
     for site in metal_sites:
         outside = [item for item in site["ligands"]
                    if not any(_source_site_in_component(item, info) for info in components)]
@@ -960,10 +949,14 @@ def _source_pair_key(pair):
     return frozenset(ends)
 
 
-def _inside_windows(pair, windows) -> bool:
-    """Both cysteines inside the residue ranges of their chains (chains without a range pass)."""
+def _inside_windows(pair, windows, components=None) -> bool:
+    """Check both endpoints against the exact split copies before falling back to author ranges."""
     for end in ("cys1", "cys2"):
         site = pair.get(end) or {}
+        if components and site.get("source_label_asym_id"):
+            if not any(_source_site_in_component(site, info) for info in components):
+                return False
+            continue
         spans = (windows or {}).get(str(site.get("chain") or "").strip())
         if not spans:
             continue
@@ -977,7 +970,7 @@ def _inside_windows(pair, windows) -> bool:
 
 
 def deposit_disulfides(structure_path, select_chains=None, range_windows=None, *,
-                       metal_labels=None, protein_labels=None) -> list[dict]:
+                       metal_labels=None, protein_labels=None, components=None) -> list[dict]:
     """The disulfides the deposit says are there, on the selected chains and ranges.
 
     SSBOND / ``_struct_conn`` records merged with S-S distances (metal-bridged
@@ -1007,13 +1000,14 @@ def deposit_disulfides(structure_path, select_chains=None, range_windows=None, *
         recorded = "ssbond" in str(pair.get("source") or "")
         if pair.get("geometry") in ("bonded", "overlap") or (
                 recorded and pair.get("distance_angstrom") is None):
-            if _inside_windows(pair, range_windows):
+            if _inside_windows(pair, range_windows, components):
                 kept.append(pair)
     return kept
 
 
 def _detected_disulfides_not_declared(structure_path, declared_pairs, select_chains,
-                                      range_windows=None, *, metal_labels=None, protein_labels=None) -> list[dict]:
+                                      range_windows=None, *, metal_labels=None, protein_labels=None,
+                                      components=None) -> list[dict]:
     """Bonded disulfides the deposit shows that a declared list leaves out.
 
     A declared ``--disulfide-pairs`` list replaces detection entirely, and
@@ -1026,7 +1020,7 @@ def _detected_disulfides_not_declared(structure_path, declared_pairs, select_cha
     """
     declared_keys = {_source_pair_key(pair) for pair in declared_pairs or []} - {None}
     detected = deposit_disulfides(structure_path, select_chains, range_windows, metal_labels=metal_labels,
-                                  protein_labels=protein_labels)
+                                  protein_labels=protein_labels, components=components)
     return [pair for pair in detected if _source_pair_key(pair) not in declared_keys]
 
 
@@ -1583,6 +1577,20 @@ def _split_chain_id(info):
     return (info.get("author_chain", info.get("chain_id")) or "A")[:1]
 
 
+def _protonation_site_in_piece(site, info, source, window):
+    """Use the split's exact rows for deposited sites and build windows for unobserved gaps."""
+    if info.get("residue_identity") is not None:
+        if _source_site_in_component(site, info):
+            return True
+        # A cropped residue is not a gap for missing-residue repair to fill.
+        # Rebuilt residues have no insertion code.
+        rows = (source.get("residue_numbering") or {}).get("ordered_residues") or []
+        if site["icode"] or any(row["resnum"] == int(site["resnum"]) and not row["insertion_code"]
+                               for row in rows):
+            return False
+    return bool(_states_for_chain([site], site["chain"], None, window))
+
+
 def _route_protonation_sites(sites, split_result):
     """Resolve each override once, before any one-character PDB conversion.
 
@@ -1595,20 +1603,31 @@ def _route_protonation_sites(sites, split_result):
     infos = {info["file"]: info for info in split_result.get("chain_file_info") or []
              if info.get("file") in routed}
     windows = {path: _window_for_component(split_result, info) for path, info in infos.items()}
+    # Resolve names on the deposit. Excluding chain A cannot turn A into
+    # an abbreviation for AA, and excluding A2 cannot make A unique to A1.
+    sources = {info["chain_id"]: info for info in split_result.get("all_chains") or infos.values()}
     names = {}
     short_names = {}
-    for path, info in infos.items():
+    for label, info in sources.items():
+        protein = info.get("chain_type", "protein") == "protein"
         for name in {info.get("author_chain"), info.get("chain_id")}:
             if name:
-                names.setdefault(name, []).append(path)
-        short_names.setdefault(_split_chain_id(info), []).append(path)
+                labels = names.setdefault(name, set())
+                if protein:
+                    labels.add(label)
+        if protein:
+            short_names.setdefault(_split_chain_id(info), set()).add(label)
     for site in sites:
         name = site["chain"]
-        # A known name outside its selected range must not fall through to a
-        # different copy with the same PDB prefix.
-        candidates = names.get(name, short_names.get(name, []))
-        matches = [path for path in candidates if _states_for_chain(
-            [site], name, None, windows[path])]
+        labels = names.get(name, short_names.get(name, set()))
+        if len(labels) > 1:
+            raise ValueError(
+                f"Protonation target ambiguous: {name}:{site['resnum']}{site['icode']}"
+                f"; matching source protein labels are {', '.join(sorted(labels))}")
+        label = next(iter(labels), None)
+        source_site = {**site, "source_label_asym_id": label}
+        matches = [path for path, info in infos.items() if info["chain_id"] == label
+                   and _protonation_site_in_piece(source_site, info, sources[label], windows[path])]
         if len(matches) != 1:
             held = []
             for path in matches or infos:
@@ -2679,7 +2698,7 @@ def prepare_complex(
             suppressed = _detected_disulfides_not_declared(
                 structure_path, disulfide_bonds, ss_select_chains,
                 range_windows=chain_selection["range_windows_by_author"], metal_labels=metal_labels,
-                protein_labels=ss_labels)
+                protein_labels=ss_labels, components=components)
             if suppressed:
                 spelled = ", ".join(_spell_pair(b) + f" ({b.get('distance_angstrom')} A)"
                                     for b in suppressed)
@@ -3935,7 +3954,7 @@ def prepare_complex(
                             deposit_pairs=deposit_disulfides(
                                 structure_path, written_authors,
                                 chain_selection["range_windows_by_author"], metal_labels=metal_labels,
-                                protein_labels=protein_labels,
+                                protein_labels=protein_labels, components=components,
                             ) if written_authors else [],
                             label_map=label_map,
                             chain_mapping_entries=merge_result.get("chain_mapping_entries") or [],

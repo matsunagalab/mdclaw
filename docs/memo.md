@@ -14,6 +14,63 @@ add the correction and say what it overturns.
 ---
 
 
+## 2026-12-31 — Resolve the thirteen findings from the thirteenth crystal-water review
+
+The same 130 regression cases ran against `dc720f93` and the updated
+branch. The baseline failed 101 cases across two P1, ten P2 and one P3
+finding. The other 29 controls passed. All 130 passed after the changes.
+
+- Resolve protonation addresses against the full source before selecting
+  copies or ranges. Apply range checks to both disulfide endpoints and
+  preserve insertion codes in child phosphorylation records. Cropping
+  one BPTI copy left three bonds in the full copy and two in the fragment.
+- Preserve deposited occupancy and B factors through model, assembly and
+  coordinate conversions. PDB remarks carry precision that cannot fit the
+  fields. Reading shifted fields as unknown also restored multi-model
+  prediction imports. Both 8FNS formats gave the same eight waters by
+  default and the same 167 with `all`, including their oxygen coordinates.
+- Choose one ion position before loading and check ion counts, elements
+  and assigned charges. Use single-atom identity for clashes, duplicate
+  detection, distance restraints and collective variables. In 13 direct
+  builds each metal remained 2.4 Å from the first water and each system
+  retained all 32 particles and zero net charge. Recomputing virtual sites
+  on Reference changed no coordinates or forces in 13 OPC and TIP4P-Ew
+  checks, including skew cells and builds without minimization.
+- Record a started stage's failure before releasing its claim. Keep
+  uncertain batch reservations until reconciliation. Local simulations
+  covered interrupted submissions and delayed workers for single jobs,
+  arrays and MPS. No remote scheduler was used.
+- Validate and recover the linked solvent plan before selecting waters or
+  suggesting a CLI command. Three ways of creating a study led to the
+  same direct implicit and vacuum builds. The membrane plans pointed to
+  membrane embedding.
+
+The non-slow suite covered 222 modules and produced 4,196 passes, 18 skips,
+one failure and one collection error. Both exceptions reproduced on
+`main`. The macOS resolution of `/home` differed from the simulated mount
+table, and the environment lacked `mcp`. All 44 local viewer tests, seven
+additional slow tests covering OPC, FEP, ABFE and Packmol, and Ruff passed.
+
+An independent OpenCL run of 8FNS with default prep, OPC, both ion models
+and short equilibration retained the original 7+2, 7+2, 7+2 and 8+2 oxygen
+counts at all 36 saved site checks. We repeated the complete workflow
+after the shifted-field fix. Input, prepared and solvated structures and
+each serialized System matched byte for byte. Coordinates differed from
+the topology relaxation onward. Both models retained the four sites
+through minimization. After 40 ps NVT and 40 ps NPT, 12-6-4 retained
+all eight crystal waters. In 12-6, Nd202 gained Asp61 OD2 at 2.512 Å and
+lost water 322 at 5.875 Å, giving 8+1. The other sites retained their
+original donors. This run therefore met 35 of 36 retention checks. Its
+coordination warning matched the saved state, as did all 24 site records
+across the two branches. A separate 12-6 equilibration from the same minimized
+state with the same seed retained all eight waters. Water 322 ended at
+2.466 Å and Asp61 OD2 at 3.379 Å. The cause and frequency of the
+difference remain undetermined. These checks describe saved
+endpoints only. We did not add restraints or change the 3.2 Å cutoff.
+
+---
+
+
 ## 2026-12-31 — Resolve the eleven findings from the twelfth crystal-water review
 
 We ran the same 103 regression cases on `02ca5636` and the updated branch.

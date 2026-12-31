@@ -168,11 +168,12 @@ def _reject_solvent(topology, indices: np.ndarray, label: str) -> None:
 
     residues = {topology.atom(int(i)).residue for i in indices}
     # MDTraj represents OpenMM's elementless virtual sites as element zero.
-    water = sum(is_water_residue(res.name, (
-        atom.element.symbol if atom.element and atom.element.atomic_number else ""
-        for atom in res.atoms
-    )) for res in residues)
-    ions = sum(is_bare_ion_residue(res.name, res.n_atoms) for res in residues)
+    water = ions = 0
+    for res in residues:
+        symbols = [atom.element.symbol if atom.element and atom.element.atomic_number else ""
+                   for atom in res.atoms]
+        water += is_water_residue(res.name, symbols)
+        ions += is_bare_ion_residue(res.name, res.n_atoms, element=symbols[0])
     if water or ions:
         raise CVError(
             code="cv_selection_invalid",
