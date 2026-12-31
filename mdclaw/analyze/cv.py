@@ -173,7 +173,8 @@ def _reject_solvent(topology, indices: np.ndarray, label: str) -> None:
         symbols = [atom.element.symbol if atom.element and atom.element.atomic_number else ""
                    for atom in res.atoms]
         water += is_water_residue(res.name, symbols)
-        ions += is_bare_ion_residue(res.name, res.n_atoms, element=symbols[0])
+        charge = getattr(res.atom(0), "formal_charge", None) if res.n_atoms == 1 else None
+        ions += is_bare_ion_residue(res.name, res.n_atoms, element=symbols[0], formal_charge=charge)
     if water or ions:
         raise CVError(
             code="cv_selection_invalid",

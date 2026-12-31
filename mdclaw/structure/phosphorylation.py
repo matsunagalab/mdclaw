@@ -50,11 +50,19 @@ pdb2pqr_wrapper = BaseToolWrapper("pdb2pqr")
 pdb4amber_wrapper = BaseToolWrapper("pdb4amber")
 
 
+_PHOSPHO_ATOMS = ("P", "O1P", "O2P", "O3P", "HOP2", "HOP3")
 _PHOSPHO_TARGETS = {
     "SEP": {"source": "SER", "hydroxyl_h": "HG", "ester_o": "OG", "parent_c": "CB"},
     "TPO": {"source": "THR", "hydroxyl_h": "HG1", "ester_o": "OG1", "parent_c": "CB"},
     "PTR": {"source": "TYR", "hydroxyl_h": "HH", "ester_o": "OH", "parent_c": "CZ"},
 }
+
+
+def _phospho_heavy_atoms(name: str) -> set[str]:
+    """Atoms needed for a continuous parent side chain and its phosphate ester."""
+    side_chain = {"SEP": set(), "TPO": {"CG2"}, "PTR": {"CG", "CD1", "CD2", "CE1", "CE2", "CZ"}}
+    return {"N", "CA", "C", "O", "CB", _PHOSPHO_TARGETS[name]["ester_o"],
+            "P", "O1P", "O2P", "O3P"} | side_chain[name]
 
 
 def _compute_phospho_atom_coords(
@@ -468,6 +476,64 @@ def _parse_sites_str(sites_str: str) -> list[dict]:
     return out
 
 
+def _phospho_conect(lines: list[str]) -> list[str]:
+    """Complete PTM bonds omitted by standard PDB peptide templates.
+
+    Readers like OpenMM infer the incoming peptide link from the *following*
+    residue's template, which does not exist for SEP, TPO or PTR. Emit links
+    using file adjacency, respecting chain breaks and existing CONECTs.
+    """
+    from mdclaw.chemistry_constants import PROTEIN_RESNAMES
+    from mdclaw.sidechain_packer import _conect_serials, _residue_blocks
+
+    seen = set()
+    for line in lines:
+        if line.startswith("CONECT"):
+            ids = _conect_serials(line)
+            seen.update(frozenset((ids[0], target)) for target in ids[1:])
+
+    out = []
+
+    def bond(a, b):
+        if a and b and frozenset((a, b)) not in seen:
+            out.append(f"CONECT{a:5d}{b:5d}")
+
+    peptide = PROTEIN_RESNAMES | _PHOSPHO_TARGETS.keys()
+    previous = {}
+    previous_name = ""
+    for group in _residue_blocks(lines):
+        name = group[0][17:20].strip() if group else ""
+        atoms = {line[12:16].strip(): int(line[6:11]) for line in group}
+        if (name in peptide and previous_name in peptide
+                and (name in _PHOSPHO_TARGETS or previous_name in _PHOSPHO_TARGETS)):
+            bond(previous.get("C"), atoms.get("N"))
+        if name in _PHOSPHO_TARGETS:
+            spec = _PHOSPHO_TARGETS[name]
+            # Only emit edges with both ends present. Hydrogenation and the
+            # presence of terminal atoms depend on the prepared input.
+            for parent, children in {
+                "N": ("H", "H1", "H2", "H3", "CA"),
+                "CA": ("HA", "C", "CB"),
+                "C": ("O", "OXT"),
+                "OXT": ("HXT",),
+                "CB": ("HB", "HB2", "HB3", "CG", "CG2"),
+                "CG2": ("HG21", "HG22", "HG23"),
+                "CG": ("CD1", "CD2"),
+                "CD1": ("HD1", "CE1"),
+                "CD2": ("HD2", "CE2"),
+                "CE1": ("HE1", "CZ"),
+                "CE2": ("HE2", "CZ"),
+                "P": (spec["ester_o"], "O1P", "O2P", "O3P"),
+                "O2P": ("HOP2",),
+                "O3P": ("HOP3",),
+            }.items():
+                for child in children:
+                    bond(atoms.get(parent), atoms.get(child))
+            bond(atoms.get(spec["parent_c"]), atoms.get(spec["ester_o"]))
+        previous_name, previous = name, atoms
+    return out
+
+
 def _apply_phosphorylation_to_pdb(
     in_path: Path,
     out_path: Path,
@@ -568,7 +634,6 @@ def _apply_phosphorylation_to_pdb(
 
     seen: dict[tuple, str] = {}
     mismatch: list[dict] = []
-    last_serial = 0
     pending_phospho_lines: list[str] = []
     current_residue_key: Optional[tuple] = None
 
@@ -583,7 +648,6 @@ def _apply_phosphorylation_to_pdb(
         these protons after Pablo loads so the dianion phosaa templates
         used by ``protein.ff*.xml`` apply.
         """
-        nonlocal last_serial
         geom = site_geometry.get(key, {})
         parent_c = geom.get("parent_c")
         ester_o = geom.get("ester_o")
@@ -594,13 +658,12 @@ def _apply_phosphorylation_to_pdb(
         resnum_field = last_template_line[22:26]
         icode_field = last_template_line[26:27]
         out_lines: list[str] = []
-        for atom_name in ("P", "O1P", "O2P", "O3P", "HOP2", "HOP3"):
+        for atom_name in _PHOSPHO_ATOMS:
             x, y, z = coords[atom_name]
             element = "H" if atom_name.startswith("H") else atom_name[0]
             atom_field = f"{atom_name:>4}" if len(atom_name) < 4 else atom_name[:4]
-            last_serial += 1
             out_lines.append(
-                f"ATOM  {last_serial:>5} {atom_field} {target:>3} {chain_field}"
+                f"ATOM        {atom_field} {target:>3} {chain_field}"
                 f"{resnum_field}{icode_field}   "
                 f"{x:>8.3f}{y:>8.3f}{z:>8.3f}  1.00  0.00          {element:>2}\n"
             )
@@ -608,7 +671,14 @@ def _apply_phosphorylation_to_pdb(
 
     blk = -1
     _prev_c = None
-    with in_path.open() as fin, out_path.open("w") as fout:
+    from io import StringIO
+
+    from mdclaw.sidechain_packer import _renumber_pdb_lines
+
+    # Assign serials once the complete stream is known, including later chains,
+    # heterogens and TER. Blank serial fields identify newly generated atoms.
+    fout = StringIO()
+    with in_path.open() as fin:
         for line in fin:
             if line.startswith(("ATOM  ", "HETATM")):
                 chain = line[21:22].strip()
@@ -626,10 +696,6 @@ def _apply_phosphorylation_to_pdb(
                         pending_phospho_lines = []
                     fout.write(line)
                     continue
-                try:
-                    last_serial = max(last_serial, int(line[6:11].strip()))
-                except ValueError:
-                    pass
                 atom_name = line[12:16].strip()
                 key = (blk, resnum, line[26:27].strip())
 
@@ -683,6 +749,10 @@ def _apply_phosphorylation_to_pdb(
         if pending_phospho_lines:
             for pl in pending_phospho_lines:
                 fout.write(pl)
+
+    lines = _renumber_pdb_lines(fout.getvalue().splitlines())
+    lines[-1:-1] = _phospho_conect(lines)
+    out_path.write_text("\n".join(lines) + "\n")
 
     applied = []
     for key, target in seen.items():
@@ -933,9 +1003,16 @@ def phosphorylate_residues(
     pref = f"{name}_" if name else ""
     output_path = variant_output_path(base_dir, f"{pref}phosphorylated", node_mode=_node_mode)
 
-    edit_result = _apply_phosphorylation_to_pdb(
-        pdb_path, output_path, resolved_sites
-    )
+    try:
+        edit_result = _apply_phosphorylation_to_pdb(
+            pdb_path, output_path, resolved_sites
+        )
+    except ValueError as exc:
+        result["errors"].append(f"Cannot write phosphorylated PDB: {exc}")
+        if _node_mode:
+            from mdclaw._node import fail_node
+            fail_node(job_dir, node_id, errors=result["errors"])
+        return result
 
     if edit_result["mismatch"]:
         result["errors"].append(

@@ -370,20 +370,44 @@ def heavy_atom_inventory(topology: Any):
     )
 
 
-def validate_loader_conservation(reference: Any, loaded: Any) -> dict:
+def _water_oxygen_sites(topology, positions):
+    """Keep residue order and coordinates, including duplicate water numbers."""
+    import numpy as np
+    from openmm import unit
+    from mdclaw.chemistry_constants import water_resnames
+
+    names = water_resnames()
+    oxygens = [a for a in topology.atoms() if a.element and a.element.atomic_number == 8
+               and a.residue.name.upper() in names]
+    xyz = np.asarray(positions.value_in_unit(unit.nanometer))
+    return [a.residue.index for a in oxygens], xyz[[a.index for a in oxygens]]
+
+
+def validate_loader_conservation(reference: Any, loaded: Any, *, reference_positions: Any,
+                                 loaded_positions: Any) -> dict:
     """Compare the effective prepared input with loader output, before patching.
 
     PDBFile resolves altlocs and standard atom aliases on the reference side.
     Added virtual particles and changed hydrogen patterns cannot hide heavy
     atom or residue loss; duplicate residue IDs retain their multiplicity.
     """
+    import numpy as np
+
     expected = heavy_atom_inventory(reference)
     observed = heavy_atom_inventory(loaded)
     missing, added = expected - observed, observed - expected
+    # A counter alone cannot detect a bulk oxygen substituted for a
+    # recorded water with the same identifiers. No geometry may move yet.
+    original, xyz = _water_oxygen_sites(reference, reference_positions)
+    current, loaded_xyz = _water_oxygen_sites(loaded, loaded_positions)
+    waters_match = original == current and bool(np.allclose(xyz, loaded_xyz, atol=1e-6, rtol=0))
     return {
-        "status": "passed" if (not missing and not added
+        "status": "passed" if (not missing and not added and waters_match
                                and reference.getNumResidues() == loaded.getNumResidues()) else "failed",
         "source": "effective_prepared_pdb_before_loader",
+        "input_water_oxygens": len(original),
+        "loaded_water_oxygens": len(current),
+        "water_oxygen_sites_preserved": waters_match,
         "input_heavy_atoms": sum(expected.values()),
         "loaded_heavy_atoms": sum(observed.values()),
         "input_residues": reference.getNumResidues(),

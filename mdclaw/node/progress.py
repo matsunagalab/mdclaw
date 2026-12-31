@@ -298,17 +298,17 @@ def rebuild_progress_index(job_dir: str) -> dict:
 
     with file_lock(jd / "progress.lock"):
         pj = jd / "progress.json"
-        if pj.exists():
-            progress = _load_progress_v3(pj)
-        else:
-            progress = {
-                "schema_version": SCHEMA_VERSION,
-                "job_id": jd.name,
-                "created_at": datetime.now(timezone.utc).isoformat(),
-                "system": {},
-                "preparation": {},
-                "params": {},
-                "warnings": [],
+        # Node files can restore the index but not the job parameters (in
+        # particular, the selected study_plan_id). Never replace a temporarily
+        # invisible index with an unlinked job.
+        try:
+            progress = _existing_progress_v3(pj)
+        except ValueError as exc:
+            return {
+                "success": False, "code": "progress_unreadable", "errors": [str(exc)],
+                "job_dir": str(jd), "progress_file": str(pj),
+                "next_action": "Restore access to the original progress.json with its job parameters "
+                               "and retry rebuild_progress_index.",
             }
         progress["nodes"] = rebuilt_nodes
         if warnings:

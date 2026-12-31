@@ -8,6 +8,7 @@ keeps PDB normalization/validation close to the backend boundary.
 from __future__ import annotations
 
 import importlib
+import math
 import re
 import tempfile
 from dataclasses import dataclass, field
@@ -15,6 +16,7 @@ from pathlib import Path
 from typing import Iterable
 
 from mdclaw._common import tail_for_agent
+from mdclaw.chemistry_constants import INSPECTED_PROTEIN_RESNAMES, PHOSPHO_RESNAMES
 
 
 AA_ONE_TO_THREE = {
@@ -100,6 +102,7 @@ class HPackerRunResult:
     warnings: list[str] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
     code: str | None = None
+    mutation_ids: tuple[tuple[str, int, str], ...] = ()
 
 
 def _load_hpacker_class():
@@ -378,86 +381,210 @@ def _remap_conect_lines(
     atoms. Translate through serial-independent atom identity instead and drop
     any record whose atoms no longer exist.
     """
-    identity_to_new: dict[tuple[str, int, str, str], int] = {}
-    for line in emitted_atom_lines:
-        if not _is_pdb_atom(line):
-            continue
-        try:
-            identity_to_new[_atom_identity(line)] = int(line[6:11])
-        except (TypeError, ValueError):
-            continue
-    old_to_identity: dict[int, tuple[str, int, str, str]] = {}
-    for line in original_lines:
-        if not _is_pdb_atom(line):
-            continue
-        identity = _atom_identity(line)
-        if identity is None:
-            continue
-        try:
-            old_to_identity[int(line[6:11])] = identity
-        except ValueError:
-            continue
+    referenced = {serial for line in original_lines if line.startswith("CONECT")
+                  for serial in _conect_serials(line)}
+    if not referenced:
+        return []
 
-    def _translate(old_serial: int) -> int | None:
-        identity = old_to_identity.get(old_serial)
-        if identity is None:
-            return None
-        return identity_to_new.get(identity)
+    def indexed_atoms(lines):
+        # Only the rebuilt peptide changes residue names. Passthrough atoms
+        # retain their residue type and relative order, even for repeated
+        # author numbers. They can never claim a peptide atom's bonds.
+        counts = {}
+        for line in lines:
+            site = _atom_identity(line)
+            if site is None:
+                continue
+            kind = None if _is_protein_or_cap_atom(line) else line[17:20].strip()
+            key = (site, kind)
+            ordinal = counts.get(key, 0)
+            counts[key] = ordinal + 1
+            yield (key, ordinal), int(line[6:11])
 
-    out: list[str] = []
-    for line in original_lines:
+    identity_to_new = dict(indexed_atoms(emitted_atom_lines))
+    serial_map = {}
+    seen = set()
+    for identity, serial in indexed_atoms(original_lines):
+        if serial not in referenced:
+            continue
+        if serial in seen:
+            raise ValueError(f"Ambiguous duplicate input atom serial {serial}. Re-prepare the PDB.")
+        seen.add(serial)
+        if identity in identity_to_new:
+            serial_map[serial] = identity_to_new[identity]
+    return _translated_conect(original_lines, serial_map)
+
+
+def _conect_serials(line: str) -> list[int]:
+    # Full-width PDB serials abut the previous field, including "CONECT".
+    try:
+        return [int(line[i:i + 5]) for i in range(6, len(line.rstrip()), 5)
+                if line[i:i + 5].strip()]
+    except ValueError:
+        return [int(field) for field in line[6:].split()]
+
+
+def _translated_conect(lines: list[str], serial_map: dict[int, int]) -> list[str]:
+    """Translate surviving endpoints independently, retaining bond multiplicities."""
+    out = []
+    for line in lines:
         if not line.startswith("CONECT"):
             continue
-        fields = line.split()[1:]
-        try:
-            serials = [int(field) for field in fields]
-        except ValueError:
+        serials = _conect_serials(line)
+        if not serials or serials[0] not in serial_map:
             continue
-        if not serials:
-            continue
-        source = _translate(serials[0])
-        if source is None:
-            continue
-        targets = [
-            new for new in (_translate(old) for old in serials[1:]) if new is not None
-        ]
+        targets = [serial_map[t] for t in serials[1:] if t in serial_map]
         if targets:
-            out.append(f"CONECT{source:5d}" + "".join(f"{t:5d}" for t in targets))
+            out.append(f"CONECT{serial_map[serials[0]]:5d}" + "".join(f"{t:5d}" for t in targets))
     return out
+
+
+def _residue_blocks(lines: list[str]):
+    """Yield contiguous PDB residues. An empty block marks a chain break."""
+    group = []
+    for line in lines:
+        if line.startswith("TER"):
+            if group:
+                yield group
+                group = []
+            yield []
+        elif _is_pdb_atom(line):
+            if group and group[0][17:27] != line[17:27]:
+                yield group
+                if group[0][21] != line[21]:
+                    yield []
+                group = []
+            group.append(line)
+    if group:
+        yield group
+
+
+def _peptide_sequence(lines: list[str], mutations: dict | None = None) -> list[list[tuple]]:
+    """Include caps, PTMs, insertion codes and chain boundaries in the contract."""
+    def xyz(line):
+        return tuple(float(line[i:i + 8]) for i in (30, 38, 46))
+
+    chains = []
+    current = []
+    previous = None
+    seen_chains = set()
+    seen_ids = set()
+    for group in _residue_blocks(lines):
+        if not group:
+            current = []
+            previous = None
+            continue
+        first = group[0]
+        name = first[17:20].strip()
+        atoms = {line[12:16].strip(): line for line in group}
+        if not _is_protein_or_cap_atom(first) and name not in PHOSPHO_RESNAMES:
+            if (name in INSPECTED_PROTEIN_RESNAMES and name != "UNK"
+                    or {"N", "CA", "C"} <= atoms.keys()):
+                raise HPackerExecutionError(
+                    f"Unsupported peptide residue {first[17:27]}. Prepare a standard residue before mutation."
+                )
+            continue
+        identity = _atom_identity(first)
+        if identity is None or identity[:3] in seen_ids or len(atoms) != len(group):
+            raise HPackerExecutionError(
+                f"Invalid or ambiguous peptide residue {first[17:27]}. Resolve duplicate sites before packing."
+            )
+        key = identity[:3]
+        seen_ids.add(key)
+        if not current:
+            if first[21] in seen_chains:
+                raise HPackerExecutionError(
+                    f"Repeated peptide chain {first[21]!r}. Assign distinct chain IDs before packing."
+                )
+            seen_chains.add(first[21])
+            chains.append(current)
+        if name in PHOSPHO_RESNAMES:
+            from mdclaw.structure.phosphorylation import _phospho_heavy_atoms
+
+            missing = _phospho_heavy_atoms(name) - atoms.keys()
+            if missing:
+                raise HPackerExecutionError(
+                    f"Incomplete phosphorylated residue {first[17:27]} (missing {', '.join(sorted(missing))}). "
+                    "Re-prepare before mutation."
+                )
+        if previous and (name in PHOSPHO_RESNAMES or previous[0] in PHOSPHO_RESNAMES):
+            try:
+                distance = math.dist(xyz(previous[1]["C"]), xyz(atoms["N"]))
+            except (KeyError, ValueError) as exc:
+                raise HPackerExecutionError(
+                    f"Missing peptide link to {first[17:27]}. Re-prepare the chain."
+                ) from exc
+            # Use the same broad C-N interval as the merged peptide audit.
+            if not 1.0 <= distance <= 2.0:
+                raise HPackerExecutionError(
+                    f"Broken peptide link to {first[17:27]} ({distance:.3f} A). Re-prepare the chain."
+                )
+        previous = name, atoms
+        current.append((key, (mutations or {}).get(key, name)))
+    return chains
+
+
+def _packing_proxies(lines: list[str]) -> tuple[list[str], dict]:
+    """Keep modified residues in the backbone during packing and H rebuilding.
+
+    Use unmodified parent residues as context only. The original, complete PTM
+    replaces each proxy after the rebuild, including all input coordinates.
+    """
+    if not any(_is_pdb_atom(line) and line[17:20] in PHOSPHO_RESNAMES for line in lines):
+        return lines, {}
+
+    from mdclaw.structure.phosphorylation import _PHOSPHO_ATOMS, _PHOSPHO_TARGETS
+
+    packing_lines = []
+    originals = {}
+    for line in lines:
+        name = line[17:20].strip()
+        if not _is_pdb_atom(line) or name not in PHOSPHO_RESNAMES:
+            packing_lines.append(line)
+            continue
+        key = _atom_identity(line)
+        if key is None:
+            raise HPackerExecutionError(f"Invalid phosphorylated residue number: {line[17:27]}")
+        originals.setdefault(key[:3], []).append(line)
+        if key[3] in _PHOSPHO_ATOMS:
+            continue
+        packing_lines.append("ATOM  " + line[6:17] + _PHOSPHO_TARGETS[name]["source"] + line[20:])
+    return packing_lines, originals
 
 
 def _split_hpacker_and_nonprotein_lines(
     hpacker_output: Path,
     original_lines: list[str],
+    phospho_groups: dict,
 ) -> list[str]:
     atom_lines: list[str] = []
+    restored = set()
     for line in hpacker_output.read_text().splitlines():
-        if line.startswith(("ATOM  ", "TER")) or _is_terminal_cap_atom(line):
+        key = _line_residue_key(line)
+        if key in phospho_groups:
+            if key not in restored:
+                atom_lines.extend(phospho_groups[key])
+                restored.add(key)
+        elif line.startswith(("ATOM  ", "TER")) or _is_terminal_cap_atom(line):
             atom_lines.append(line)
     for line in original_lines:
-        if _is_terminal_cap_atom(line):
-            # Terminal caps were merged back into the protein stream in
-            # sequence order; re-appending them here would detach them from
-            # their chain and break OpenMM residue bonding.
-            continue
-        if line.startswith("HETATM") or (
-            line.startswith("ATOM  ") and not _is_standard_protein_atom(line)
-        ):
+        if _is_pdb_atom(line) and not _is_protein_or_cap_atom(line) and line[17:20].strip() not in PHOSPHO_RESNAMES:
             atom_lines.append(line)
 
-    # Give every emitted atom a unique serial before CONECT is rebuilt; the
-    # protein and heterogen streams come from different files and would
-    # otherwise collide in the serial map.
-    lines: list[str] = []
-    serial = 1
-    for line in atom_lines:
-        if not _is_pdb_atom(line):
-            lines.append(line)
-            continue
-        lines.append(f"{line[:6]}{serial:5d}{line[11:]}")
-        serial += 1
-
+    # Both streams have their own numbering. Translate original CONECTs only
+    # after every atom and TER has its final, unique serial.
+    if len(atom_lines) > 99999:
+        raise HPackerExecutionError("Edited PDB exceeds five-digit atom serials. Select fewer chains.")
+    lines = [
+        _normalize_atom_line(line, serial) if _is_pdb_atom(line)
+        else f"{line[:6]:6}{serial:5d}{line[11:]}"
+        for serial, line in enumerate(atom_lines, 1)
+    ]
     lines.extend(_remap_conect_lines(original_lines, lines))
+    if phospho_groups:
+        from mdclaw.structure.phosphorylation import _phospho_conect
+
+        lines.extend(_phospho_conect(lines))
     lines.append("END")
     return lines
 
@@ -483,52 +610,32 @@ def _normalize_atom_line(line: str, serial: int) -> str:
     return f"{padded[:6]}{serial:5d}{padded[11:76]}{element:>2}{padded[78:80]}"
 
 
-def _normalize_pdb_lines(lines: list[str]) -> list[str]:
-    atom_serial_map: dict[int, int] = {}
-    out: list[str] = []
-    serial = 1
+def _renumber_pdb_lines(lines: list[str]) -> list[str]:
+    """Number a complete edited stream. New atoms have blank input serials."""
+    serial_map = {}
+    referenced = {
+        serial for line in lines if line.startswith("CONECT")
+        for serial in _conect_serials(line)
+    }
+    out = []
+    serial = 0
     for line in lines:
-        if _is_pdb_atom(line):
-            try:
-                old_serial = int(line[6:11].strip())
-            except ValueError:
-                old_serial = -serial
-            atom_serial_map[old_serial] = serial
-            out.append(_normalize_atom_line(line, serial))
+        if _is_pdb_atom(line) or line.startswith("TER"):
             serial += 1
-        elif line.startswith("CONECT"):
-            fields = line.split()
-            if len(fields) < 2:
-                continue
-            try:
-                src_old = int(fields[1])
-            except ValueError:
-                continue
-            if src_old not in atom_serial_map:
-                continue
-            targets: list[int] = []
-            for field in fields[2:]:
-                try:
-                    old_target = int(field)
-                except ValueError:
-                    continue
-                if old_target in atom_serial_map:
-                    targets.append(atom_serial_map[old_target])
-            if targets:
-                out.append(
-                    f"CONECT{atom_serial_map[src_old]:5d}"
-                    + "".join(f"{target:5d}" for target in targets)
-                )
-        elif line.startswith("END"):
+            if serial > 99999:
+                raise ValueError("Edited PDB exceeds five-digit atom serials. Select fewer chains.")
+            if _is_pdb_atom(line) and line[6:11].strip():
+                old = int(line[6:11])
+                if old in serial_map and old in referenced:
+                    raise ValueError(f"Ambiguous duplicate input atom serial {old}. Re-prepare the PDB.")
+                serial_map[old] = serial
+            line = f"{line[:6]:6}{serial:5d}{line[11:]}"
+        elif line.startswith(("CONECT", "END")):
             continue
-        else:
-            out.append(line)
+        out.append(line)
+    out.extend(_translated_conect(lines, serial_map))
     out.append("END")
     return out
-
-
-def _write_normalized_output(lines: list[str], output_path: Path) -> None:
-    output_path.write_text("\n".join(_normalize_pdb_lines(lines)) + "\n")
 
 
 def _merge_caps_into_protein(
@@ -728,6 +835,11 @@ def _validate_output(
                 f"Mutation target {res_id} expected {expected_resname}, "
                 f"found {output_resnames.get(res_id)}"
             )
+    try:
+        if _peptide_sequence(output_lines) != _peptide_sequence(input_lines, mutation_map):
+            errors.append("Peptide sequence or chain boundaries changed during HPacker merge")
+    except HPackerExecutionError as exc:
+        errors.append(str(exc))
     if _count_nonprotein_atoms(input_lines) != _count_nonprotein_atoms(output_lines):
         errors.append("Non-protein atom count changed during HPacker merge")
     return errors
@@ -749,7 +861,12 @@ def run_hpacker(
     output_path = Path(output_pdb).expanduser().resolve()
     output_path.parent.mkdir(parents=True, exist_ok=True)
     original_lines = input_path.read_text().splitlines()
-    residues = _protein_residues_from_lines(original_lines)
+    try:
+        _peptide_sequence(original_lines)
+        packing_lines, phospho_groups = _packing_proxies(original_lines)
+    except HPackerExecutionError as exc:
+        return HPackerRunResult(success=False, errors=[str(exc)], code="mutation_validation_failed")
+    residues = _protein_residues_from_lines(packing_lines)
     if not residues:
         return HPackerRunResult(
             success=False,
@@ -769,6 +886,8 @@ def run_hpacker(
                 raise ValueError("Provide either mutations or sequence/seq_file, not both")
             mutation_map = seq_map
             normalized_specs = seq_specs
+        if mutation_map.keys() & phospho_groups.keys():
+            raise ValueError("Cannot mutate a phosphorylated residue. Mutate the unmodified prep first.")
     except Exception as exc:
         return HPackerRunResult(
             success=False,
@@ -791,7 +910,7 @@ def run_hpacker(
         hpacker_output = tmp_dir / "hpacker_output.pdb"
         hydrogenated_output = tmp_dir / "hpacker_hydrogenated.pdb"
         capped_input = tmp_dir / "hpacker_with_caps.pdb"
-        _write_protein_input(original_lines, protein_input)
+        _write_protein_input(packing_lines, protein_input)
         try:
             hpacker = hpacker_cls(str(protein_input))
             hpacker.reconstruct_sidechains(
@@ -818,7 +937,7 @@ def run_hpacker(
         hydrogen_reference = protein_input
         if any(_is_terminal_cap_atom(line) for line in original_lines):
             try:
-                _merge_caps_into_protein(hpacker_output, original_lines, capped_input)
+                _merge_caps_into_protein(hpacker_output, packing_lines, capped_input)
             except Exception as exc:
                 return HPackerRunResult(
                     success=False,
@@ -892,8 +1011,11 @@ def run_hpacker(
                 ],
                 code="hpacker_hydrogen_rebuild_failed",
             )
-        merged_lines = _split_hpacker_and_nonprotein_lines(hydrogenated_output, original_lines)
-        _write_normalized_output(merged_lines, output_path)
+        try:
+            merged_lines = _split_hpacker_and_nonprotein_lines(hydrogenated_output, original_lines, phospho_groups)
+        except (ValueError, HPackerExecutionError) as exc:
+            return HPackerRunResult(success=False, errors=[str(exc)], code="mutation_validation_failed")
+        output_path.write_text("\n".join(merged_lines) + "\n")
         # _rebuild_protein_hydrogens loads via PDBFixer, which re-normalizes the
         # Amber/PTM names (ASH->ASP, HID->HIS, ...) the earlier restore at the
         # HPacker output had fixed. Re-apply the reference+mutation_map restore on
@@ -916,6 +1038,7 @@ def run_hpacker(
         )
     return HPackerRunResult(
         success=True,
+        mutation_ids=tuple(mutation_map),
         output_path=str(output_path),
         mutation_specs=normalized_specs,
         mutation_map={str(key): value for key, value in mutation_map.items()},

@@ -27,6 +27,7 @@ from mdclaw.amber.topology_validation import (  # noqa: E402
     _build_topology_validation_report,
     _unique_messages,
     ion_conservation_refusal,
+    validate_loader_conservation,
 )
 
 from mdclaw.openmm_system._base import (
@@ -708,13 +709,23 @@ def build_openmm_system(
 
     # Pablo, PDBFile and the residue-name overlay must all read the same
     # physical sites. The original file was validated before any selection.
-    with SolutePositions(pdb_path).path() as selected:
+    with SolutePositions(pdb_path, custom_xml=True).path() as selected:
         expected_ions = pdb_ion_inventory(selected, declared_ions=declared_ions)
+        # Different aliases can occur on unselected positions. Bind only
+        # declarations present in the selected input, before the loader.
+        declared_ions = {name: (symbol, charge) for name, symbol, charge in expected_ions
+                         if name in declared_ions}
         pablo_result = _topology_pablo.load_topology(
             selected,
             extra_smiles=extra_smiles_pairs,
             auto_download=pablo_auto_download,
         )
+        reference = PDBFile(str(selected))
+        input_conservation = validate_loader_conservation(
+            reference.topology, pablo_result.topology,
+            reference_positions=reference.positions, loaded_positions=pablo_result.positions,
+        )
+        del reference
         _stamped = stamp_source_resnames(pablo_result.topology, selected)
     result["warnings"].extend(pablo_result.warnings)
     demotable_warnings.extend(pablo_result.warnings)
@@ -723,6 +734,12 @@ def build_openmm_system(
     omm_positions = pablo_result.positions
     if refusal := ion_conservation_refusal(expected_ions, omm_topology):
         return _emit_failure({**result, **refusal})
+    if input_conservation["status"] != "passed":
+        result["code"] = "topology_validation_failed"
+        result["topology_validation"] = {"status": "failed", "input_conservation": input_conservation}
+        result["errors"].append("Topology loader changed prepared heavy atoms or water oxygen sites.")
+        result["next_action"] = "Inspect input_conservation and correct the prepared PDB before rebuilding."
+        return _emit_failure(result)
     if pablo_result.unrecognised_water:
         unknown = pablo_result.unrecognised_water
         shown = ", ".join(unknown[:8]) + (f", ... ({len(unknown)} total)" if len(unknown) > 8 else "")
@@ -1007,6 +1024,7 @@ def build_openmm_system(
         amber_variant_restore=None,
         non_authoritative_notes=result["topology_notes"],
     )
+    topology_validation["input_conservation"] = input_conservation
     result["topology_validation"] = topology_validation
     topology_validation_file.write_text(
         json.dumps(topology_validation, indent=2, default=str),
@@ -1043,6 +1061,10 @@ def build_openmm_system(
         # Extra particles change atom counts but preserve residue order.
         for residue, name in zip(modeller.topology.residues(), export_names, strict=True):
             residue.name = name
+            # The PDB is the only topology carried to restraints and CVs.
+            # Pablo or addExtraParticles may have lost the declaration.
+            if name in declared_ions and len(list(residue.atoms())) == 1:
+                next(residue.atoms()).formalCharge = declared_ions[name][1]
         topology_buffer = io.StringIO()
         PDBFile.writeFile(
             modeller.topology,

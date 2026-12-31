@@ -589,7 +589,7 @@ def _pdb_residue_blocks(lines: list[str]) -> list[list[int]]:
     blocks: list[list[int]] = []
     marker = None
     for index, line in enumerate(lines):
-        if line.startswith("TER"):
+        if line.startswith(("TER", "MODEL ", "ENDMDL")):
             marker = None
         if not line.startswith(("ATOM  ", "HETATM")):
             continue

@@ -349,17 +349,20 @@ def bare_ion_template_request(resname: str) -> str | None:
 ION_ELEMENTS = frozenset(ion_element_symbol(name) for name in BARE_ION_CHARGES)
 
 
-def is_bare_ion_residue(resname: str, atom_count: int, *, element: str = "") -> bool:
+def is_bare_ion_residue(resname: str, atom_count: int, *, element: str = "",
+                        formal_charge: int | None = None) -> bool:
     """Classify a complete residue using the same aliases as ion preparation.
 
     Only a single atom can be a bare ion. Charged names such as Cl- and
     valence aliases such as MG2 survive PDB export, while some aliases (CO2)
     can also be the names of multi-atom ligands. A custom XML may bind an
     arbitrary residue name (e.g. CHARMM CAL) by element and charge. The
-    exported topology retains the element even when the charge is absent.
+    exported topology carries the validated formal charge for custom ions.
+    Keep element-based recognition for older topologies lacking that field.
     """
     return atom_count == 1 and (
-        bare_ion_template_request(resname) is not None or element.capitalize() in ION_ELEMENTS
+        bool(formal_charge) or bare_ion_template_request(resname) is not None
+        or element.capitalize() in ION_ELEMENTS or element.capitalize() in METAL_ELEMENTS
     )
 
 

@@ -168,6 +168,25 @@ def job_solvent_route(job: Path, params: dict) -> tuple[str | None, dict]:
     return _solvent_regime(params, plan), plan
 
 
+def prep_solvent_route(planned: str | None, prepared: str | None) -> str | None:
+    """Resolve a prep branch, including a direct request to skip solvation.
+
+    A plan without a solv step cannot accept an explicit prep. In particular,
+    the latter can retain ions that the implicit topology must exclude.
+    Membrane and free-energy routes use explicit prep but retain their own
+    restrictions on crystal waters.
+    """
+    if prepared is None:
+        return planned
+    if prepared in ("implicit", "vacuum"):
+        return prepared
+    if prepared != "explicit":
+        raise ValueError(f"Unrecognized prep_solvent_type {prepared!r}.")
+    if planned in ("implicit", "vacuum"):
+        raise ValueError(f"The {planned} plan skips solvation and conflicts with --solvent-type explicit.")
+    return planned or prepared
+
+
 def list_study_plans(study_dir: str) -> dict:
     """List persisted study plans for a study directory."""
     result: dict[str, Any] = {

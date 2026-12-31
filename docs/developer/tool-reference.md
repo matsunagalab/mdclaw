@@ -92,12 +92,20 @@ signature, update the relevant section here and the matching skill examples.
   Splitting, metal-site protonation and water clash checks choose the
   same metal position by occupancy, B factor and altloc label. The
   comparison uses the deposited precision and the same missing-value
-  ordering as water selection. The disulfide check considers only retained metal positions when checking
+  ordering as water selection, including precision records on two-character
+  PDB chains. Ion aliases at one alternate site compete as a single group
+  before splitting, counting counterions or loading a topology. Select one
+  species if the retained alternatives disagree on element or charge.
+  Independent TER or mmCIF label partitions can reuse author numbering.
+  The disulfide check considers only retained metal positions when checking
   for a bridge between sulfurs. Detected bonds and thiolate assignments
   follow the protein label, residue number and insertion code through the
   merge. When an author-only SSBOND record matches multiple copies, prep
   uses their measured sulfur positions. A missing sulfur and an ambiguous
-  author ID alone cannot identify the bonded copy.
+  author ID alone cannot identify the bonded copy. For a declared pair,
+  keep the author `chain` and set `source_label_asym_id` on each ambiguous
+  endpoint, for example `{"chain":"A","resnum":5,"source_label_asym_id":"Axp_2"}`.
+  This also applies to pairs explicitly kept reduced.
   A recognized four-column PDB water name such as TIP3 keeps its fourth
   character in the residue name and the following column as the chain ID.
   Prep preserves the formal charge of each retained ion through splitting
@@ -153,7 +161,9 @@ signature, update the relevant section here and the matching skill examples.
   pending with `crystal_waters_route_unsupported`. Recovery checks the study
   route and both fixed prep conditions together. Omitted `--solvent-type`
   inherits an implicit or vacuum study regime and otherwise defaults to
-  explicit. For example, the correction in an implicit study is
+  explicit. Requesting explicit prep for an implicit or vacuum plan leaves
+  the node pending with `crystal_waters_route_unsupported`, even with
+  `--keep-waters none`. For example, the correction in an implicit study is
   `--solvent-type implicit --keep-waters none`, which also excludes explicit
   ions. The runtime, fixed conditions and receipt all treat `metal_site`
   as equivalent to `metal-site`. Creation rejects an invalid fixed
@@ -226,7 +236,7 @@ signature, update the relevant section here and the matching skill examples.
   without `select_chains` select only the chains they name
   (`select_chains_defaulted_to_range_chains`). Disulfide invariants: a declared
   `disulfide_pairs` list (including `[]`) that omits a pair the deposit shows
-  bonded is refused before the split (`detected_disulfides_suppressed`; keep a
+  bonded is refused after component selection (`detected_disulfides_suppressed`; keep a
   pair reduced only by naming it with `form_bond: false`), and after the merge
   a deposit disulfide on the delivered chains, or two sulfurs within 2.3 A
   that no metal bridges, left unformed fails the prep
@@ -279,13 +289,17 @@ signature, update the relevant section here and the matching skill examples.
   `chain_identity_map` / `*.chain_identity_map.json`; PDB chain IDs are short
   compatibility labels and may repeat in large assemblies.
 - `create_mutated_structure(...)`: HPacker side-chain mutation and nearby
-  repacking on a branched prep node.
+  repacking on a branched prep node. Residue identity includes the insertion
+  code. Untargeted SEP, TPO and PTR sites retain their original coordinates
+  and peptide links. Mutate a phosphorylation target before modifying it.
+  Unsupported or incomplete modified backbones fail with `mutation_validation_failed`.
 - `prepare_modified_nucleic(...)`: legacy/experimental modXNA file generation.
   The standard MD-ready topology path does not support modified DNA/RNA
   residues; `inspect_molecules` reports them as unsupported and
   `build_amber_system` stops with a structured code.
 - `phosphorylate_residues(...)`: restore or apply SEP/TPO/PTR sites for Amber
-  phosaa topology generation.
+  phosaa topology generation. The output assigns unique PDB serials, remaps
+  existing CONECT records and supplies bonds across modified residues.
 
 ## `genesis/`
 
@@ -708,8 +722,11 @@ signature, update the relevant section here and the matching skill examples.
   and builds without initial minimization. Sites move with their parents
   during imaging. Direct PDB inputs use the same ion position ranking as
   solvation. Custom names with alternate positions require a consistent
-  element and nonzero formal charge. Both builders compare ion counts and
-  elements after loading, then check the assigned particle charges. A
+  element and nonzero formal charge. Both builders compare the loaded
+  heavy atoms and ordered water oxygen positions with the effective PDB
+  before initial relaxation. They check ion counts and elements after
+  loading, then check the assigned particle charges, including explicit
+  charges on custom monatomic species. A
   mismatch returns `topology_validation_failed`. When exporting a PDB without
   a System, each water residue moves as one unit, including extra points.
   The builder checks each assigned template,
@@ -804,6 +821,8 @@ signature, update the relevant section here and the matching skill examples.
   A single-atom residue with an ion alias such as `Cl-` or `MG2` also
   triggers this check. Its element identifies custom ions such as CHARMM
   `CAL` even when the exported topology no longer carries a charge field.
+  This check also covers single-atom metals outside the ion catalog and
+  monatomic residues with a nonzero formal charge.
   Use `resid` for a unique topology index if reused PDB residue numbers
   would select ions. Multi-atom ligands remain eligible.
   Every minimization (this node and the ten-iteration relaxation inside both
@@ -1716,7 +1735,12 @@ optional DCD after connection. See [deployment](../agents/deployment.md#molstar-
   further releases unless a new submission explicitly registers its ID.
   `--abandon [--reason]` seals a never-run `pending` node without a
   SLURM job or live children as `failed` / `node_abandoned`
-  (`node_abandon_refused` otherwise).
+  (`node_abandon_refused` otherwise). Invalid legacy execution conditions
+  do not prevent recording abandonment or failure. A failed status write
+  reports the recording error and the status read back from disk.
+- `rebuild_progress_index(...)` refreshes the node index while preserving
+  the job's parameters and named study plan. If the original index remains
+  unreadable, restore it before retrying (`progress_unreadable`).
 - `manage_node_need(...)`: manage a node's open needs behind an `--action`
   selector (`add` / `clear` / `record_attempt`). Merges the former
   `add_node_need` / `clear_node_need` / `record_node_need_attempt` tools.
@@ -1753,7 +1777,10 @@ optional DCD after connection. See [deployment](../agents/deployment.md#molstar-
   and `next` use the same solvent choice as prep, including jobs added to
   an existing plan. Implicit and vacuum workflows go directly from prep
   to topo. The suggested implicit Amber command defaults to `ff14SB` with
-  `GBn2`. Membrane workflows use `embed_in_membrane` for solv.
+  `GBn2`. Derived prep nodes inherit the nearest recorded prep solvent
+  choice. An unreadable or inconsistent parent chain produces repair
+  guidance. A valid plan without a solvent setting can use an existing
+  solv node. Membrane workflows use `embed_in_membrane` for solv.
   Job DAGs own execution state.
 - `record_study_log(...)`: append study-level JSONL logs behind a
   `--record-type` selector (`decision` / `question` / `token_usage`). Merges the
@@ -1840,7 +1867,10 @@ unchanged. Design notes: `docs/research/weighted-ensemble-plan.md`.
   no per-node `explain_node` preflight — one node at a time cost 0.22 s per
   node on a 26k-node index, the bulk path 0.003 s). Returns at a round
   boundary on `max_rounds`, `max_aggregate_ns`, `max_wall_hours` or the
-  policy's `stop`; rerun to continue — the state is read from the DAG. Codes:
+  policy's `stop`; rerun to continue — the state is read from the DAG.
+  The driver retains ownership through policy result handling. If the
+  launcher exits with its policy node still running, the driver records
+  failure before releasing the node. Codes:
   `rounds_scheme_missing`, `rounds_job_dir_unreachable` (the job directory
   does not exist from this process — inside a container, not bound),
   `rounds_executor_invalid`, `rounds_round_in_progress`, `rounds_segment_refused`,

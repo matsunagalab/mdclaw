@@ -37,6 +37,7 @@ from mdclaw._envelope import (
     OUTPUT_MODES,
     _load_nodes,
     _load_nodes_strict,
+    _next_command_text,
     blocking_ancestor,
     brief_result,
     dag_context,
@@ -375,6 +376,22 @@ def _emit_result(
         context = dag_context(job_dir, node_id, _TOOLS) if job_dir else {}
         for key, value in context.items():
             payload.setdefault(key, value)
+        # Use the same DAG snapshot for every continuation hint. In particular
+        # a dry prep skips solv, and a pre-created child needs no sibling.
+        if context.get("node_status") == "completed":
+            step = payload.get("next") or {}
+            handoff = payload.get("dag_handoff")
+            if isinstance(handoff, dict):
+                handoff.pop("default_forward_branch", None)
+                if step.get("action") == "create" and step.get("create_command"):
+                    handoff["default_forward_branch"] = {
+                        "optional": True, "node_type": step["node_type"],
+                        "create_command": step["create_command"],
+                    }
+            if payload.get("code") == "node_terminal":
+                continuation = _next_command_text(payload)
+                if continuation:
+                    payload["next_action"] = continuation
         result_file = (_result_file_path(job_dir, node_id)
                        if requires_node and not _observes_existing_run(payload) else None)
         payload = order_envelope(
@@ -1333,11 +1350,6 @@ def _preflight_fix(code, *, tool_name, job_dir, node_id, expected_node_type,
                        f"(parent auto-resolved), then run {tool_name} on the returned node_id")
     if code == "node_terminal":
         sealed = _terminal_node_sealed_response(node_id, actual_status, node=node, job_dir=job_dir)
-        forward = CANONICAL_FORWARD_NODE_TYPE.get(expected_node_type)
-        if actual_status == "completed" and forward:
-            return sealed["hints"], (
-                f"This stage is done. Continue with mdclaw create_node --job-dir {shlex.quote(job_dir)} "
-                f"--node-type {forward} --parent-node-ids {shlex.quote(node_id)}")
         return sealed["hints"], sealed["next_action"]
     return [], None
 

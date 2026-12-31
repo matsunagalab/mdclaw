@@ -252,10 +252,17 @@ def record_node_failure(
             )
     except Exception as exc:  # noqa: BLE001
         manifest["node_recording_error"] = str(exc)
+        # The status write may have succeeded before a later index or
+        # event failure. Report the actual durable state when readable.
+        try:
+            manifest["node_status_after"] = read_node(str(jd), node_id).get("status")
+        except (OSError, ValueError):
+            manifest["node_status_after"] = None
         _atomic_write_json(manifest_path, manifest)
 
     return {
-        "success": True,
+        "success": "node_recording_error" not in manifest,
+        **({"node_recording_error": manifest["node_recording_error"]} if "node_recording_error" in manifest else {}),
         "job_dir": str(jd),
         "node_id": node_id,
         "failure_artifact": manifest_rel,

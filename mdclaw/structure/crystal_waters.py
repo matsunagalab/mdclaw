@@ -160,6 +160,7 @@ def resolve_keep_waters(requested: Optional[str], *, solvent_type: Optional[str]
     request for waters on such a route is refused instead.
     """
     from mdclaw.node.failure import preflight_recovery
+    from mdclaw.study.plans import prep_solvent_route
 
     mode = normalize_keep_waters(requested)
     if mode is not None and mode not in KEEP_WATERS_MODES:
@@ -193,9 +194,15 @@ def resolve_keep_waters(requested: Optional[str], *, solvent_type: Optional[str]
     # describe later stages and must never be used as --solvent-type.
     planned_solvent = planned if planned in dry else None
     solvent_type = solvent_type or planned_solvent or "explicit"
-    route = planned or (fixed_solvent if fixed_solvent in dry else None) or (
-        solvent_type if solvent_type in dry else None)
-    if route is None:
+    conflict = None
+    try:
+        route = prep_solvent_route(planned, solvent_type)
+    except ValueError as exc:
+        conflict = str(exc)
+        route = planned
+    if route == "explicit" and fixed_solvent in dry:
+        route = fixed_solvent
+    if route == "explicit":
         return {"mode": mode or DEFAULT_KEEP_WATERS, "source": "argument" if mode else "default",
                 "solvent_type": solvent_type, "note": None}
     from mdclaw.node.failure import condition_recovery
@@ -214,6 +221,14 @@ def resolve_keep_waters(requested: Optional[str], *, solvent_type: Optional[str]
         recovery = condition_recovery(
             job_dir, node_id, ("solvent_type", "keep_waters"), action,
             corrected={"solvent_type": solvent, "keep_waters": keep})
+    if conflict:
+        # Retention still resolves to none, but dropping waters alone cannot
+        # make the explicit preparation suitable for this plan.
+        return {"mode": "none", "refusal": {
+            "code": "crystal_waters_route_unsupported", "message": conflict, "errors": [conflict],
+            "context": {"field": "solvent_type", "requested": solvent_type, "route": route},
+            **recovery,
+        }}
     if recovery.get("retry_same_node") is False:
         message = (f"The fixed prep conditions conflict with {_ROUTE_NAMES[route]}, "
                    f"which requires --solvent-type {solvent} --keep-waters {keep}.")

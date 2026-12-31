@@ -378,7 +378,8 @@ def _is_water(residue) -> bool:
 def _is_ion(residue) -> bool:
     atoms = list(residue.atoms())
     symbol = atoms[0].element.symbol if len(atoms) == 1 and atoms[0].element else ""
-    return is_bare_ion_residue(residue.name, len(atoms), element=symbol)
+    charge = getattr(atoms[0], "formalCharge", None) if len(atoms) == 1 else None
+    return is_bare_ion_residue(residue.name, len(atoms), element=symbol, formal_charge=charge)
 
 
 def _is_legacy_solute_atom(atom) -> bool:

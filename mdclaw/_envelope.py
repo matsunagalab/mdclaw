@@ -336,6 +336,8 @@ def _next_command_text(payload: dict) -> Optional[str]:
     action = step.get("action")
     if action == "done":
         return "done"
+    if action == "repair":
+        return step.get("note")
     for key in {"create": ("create_command",), "run": ("run_command",),
                 "wait": ("chain_command", "wait_command"),
                 "branch": ("trace_command", "create_command")}.get(action, ()):
@@ -423,10 +425,10 @@ def _load_nodes_strict(job_dir: str, attempts: int = 5, delay: float = 0.4) -> t
 
 
 def _read_node(job_dir: str, node_id: str) -> Optional[dict]:
-    try:
-        return json.loads((Path(job_dir) / "nodes" / node_id / "node.json").read_text())
-    except (OSError, ValueError):
-        return None
+    from mdclaw.node.io import _read_node_json
+
+    node = _read_node_json(job_dir, node_id)
+    return node if isinstance(node, dict) else None
 
 
 def stage_tools_for(node_type: Optional[str], tools: dict, params: dict, *, alchemical: bool = False) -> list[str]:
@@ -603,6 +605,53 @@ def _solvent_args(tool: Optional[str], params: dict, conditions: Optional[dict] 
     return shlex.join(flags)
 
 
+def _branch_prep(job_dir: str, node: dict, nodes: dict, params: dict) -> tuple[Optional[dict], Optional[str]]:
+    """Return the immediate prep and its nearest recorded solvent choice.
+
+    A mutation or phosphorylation can inherit its parent's solvent choice.
+    Stop at a solv node: once a box exists the topo must not acquire GB flags.
+    """
+    from mdclaw.node.lifecycle import _job_has_study_context
+
+    prep = None
+    seen = set()
+    while True:
+        current = node.get("node_id")
+        node_type = node.get("node_type") or node.get("type")
+        entry = nodes.get(current)
+        parents = node.get("parent_node_ids")
+        if (not isinstance(entry, dict) or entry.get("type") != node_type
+                or not isinstance(parents, list) or parents != entry.get("parents")
+                or len(parents) > 1
+                or any(not isinstance(p, str) or p in seen for p in parents)
+                or (not parents and _job_has_study_context(Path(job_dir), params))):
+            raise ValueError(f"Cannot verify the parent of {current} against progress.json.")
+        if node_type == "prep":
+            prep = prep or node
+            meta = node.get("metadata", {})
+            if not isinstance(meta, dict):
+                raise ValueError(f"Invalid metadata on prep {node.get('node_id')}.")
+            if "prep_solvent_type" in meta:
+                if meta["prep_solvent_type"] not in ("implicit", "vacuum", "explicit"):
+                    raise ValueError(f"Invalid prep_solvent_type on {node.get('node_id')}.")
+                return prep, meta["prep_solvent_type"]
+        # Bare jobs allow parentless nodes for repair, just as create_node
+        # does. A study branch must remain connected to its source.
+        if not parents:
+            break
+        parent = parents[0]
+        seen.add(parent)
+        node = _read_node(job_dir, parent)
+        parent_type = (node or {}).get("node_type") or (node or {}).get("type")
+        parent_entry = nodes.get(parent)
+        if (not node or node.get("node_id") != parent or not parent_type
+                or not isinstance(parent_entry, dict) or parent_type != parent_entry.get("type")):
+            raise ValueError(f"Cannot verify {parent}/node.json against progress.json.")
+        if parent_type != "prep":
+            break
+    return prep, None
+
+
 def _forward_create_step(job_dir: str, parent_id: str, parent_type: Optional[str], forward: str,
                          tools: dict, params: dict, *, alchemical: bool = False,
                          dependency_job_ids: Optional[list[str]] = None) -> dict:
@@ -694,6 +743,9 @@ def next_step(job_dir: str, node_id: Optional[str], tools: dict,
     if not node_id:
         if nodes:
             return None
+        if any((Path(job_dir) / "nodes").glob("*/node.json")):
+            return {"action": "repair", "code": "progress_unreadable",
+                    "note": "Restore progress.json and its job parameters before continuing this existing job."}
         source_tool = (stage_tools_for("source", tools, params) or [None])[0]
         return _with_capture({
             "action": "create", "node_type": "source",
@@ -707,7 +759,11 @@ def next_step(job_dir: str, node_id: Optional[str], tools: dict,
         return None
     node_type = node.get("node_type") or node.get("type")
     status = node.get("status")
-    scheme = (node.get("metadata") or {}).get("scheme")
+    metadata = node.get("metadata", {})
+    if not isinstance(metadata, dict) or node.get("node_id") != node_id:
+        return {"action": "repair", "node_id": node_id, "node_type": node_type,
+                "code": "node_json_invalid", "note": f"Check the ID and metadata in {node_id}/node.json."}
+    scheme = metadata.get("scheme")
     if isinstance(scheme, dict) and scheme.get("scheme_id"):
         return _scheme_next(job_dir, node_id, node_type, str(scheme["scheme_id"]), params)
     if status in ("queued", "running"):
@@ -718,26 +774,34 @@ def next_step(job_dir: str, node_id: Optional[str], tools: dict,
     prep = None
     if ((node_type == "prep" and status == "completed")
             or (node_type in ("solv", "topo") and status == "pending")):
-        from mdclaw.study.plans import job_solvent_route
+        from mdclaw.study.plans import job_solvent_route, prep_solvent_route
 
+        if node_id not in nodes or not isinstance(params, dict):
+            return {"action": "repair", "node_id": node_id, "node_type": node_type,
+                    "code": "progress_unreadable",
+                    "note": f"Restore the progress.json entry for {node_id} and the job parameters before retrying."}
         try:
             regime, _ = job_solvent_route(Path(job_dir).resolve(), params)
         except ValueError as exc:
             return {"action": "repair", "node_id": node_id, "node_type": node_type,
                     "code": "study_plan_invalid", "note": str(exc)}
-        # A dry prep can also be requested directly, without a study default.
-        prep = node if node_type == "prep" else None
-        for parent in node.get("parent_node_ids") or []:
-            if node_type != "prep" and (nodes.get(parent) or {}).get("type") == "prep":
-                prep = _read_node(job_dir, parent)
-        prepared = ((prep or {}).get("metadata") or {}).get("prep_solvent_type")
-        if prepared in ("implicit", "vacuum"):
-            regime = prepared
+        try:
+            prep, prepared = _branch_prep(job_dir, node, nodes, params)
+        except ValueError as exc:
+            return {"action": "repair", "node_id": node_id, "node_type": node_type,
+                    "code": "node_json_invalid", "note": f"{exc} Check the parent records and retry."}
+        try:
+            regime = prep_solvent_route(regime, prepared)
+        except ValueError as exc:
+            return {"action": "repair", "node_id": node_id, "node_type": node_type,
+                    "code": "crystal_waters_route_unsupported",
+                    "note": f"{exc} Create a new prep from the source with the planned solvent."}
         if (node_type == "solv" and prep and prep.get("status") == "completed"
                 and regime in ("implicit", "vacuum") and _depth < 32):
             # A pre-created solv cannot supply the topology of a dry branch.
             return next_step(job_dir, prep["node_id"], tools, nodes, params, _depth=_depth + 1)
-        params = {**params, "solvent_regime": regime}
+        if regime is not None:
+            params = {**params, "solvent_regime": regime}
     if status in {"pending", "failed"}:
         blocker = blocking_ancestor(node, nodes) if status == "pending" else None
         if blocker and _depth < 32:

@@ -1135,12 +1135,15 @@ def _run_openmmforcefields_build(
 
     from openmm.app import PDBFile
     reference = PDBFile(str(sanitized_input))
-    input_conservation = validate_loader_conservation(reference.topology, omm_topology)
+    input_conservation = validate_loader_conservation(
+        reference.topology, omm_topology, reference_positions=reference.positions, loaded_positions=omm_positions,
+    )
     del reference
     if input_conservation["status"] != "passed":
         result["code"] = "topology_validation_failed"
         result["topology_validation"] = {"status": "failed", "input_conservation": input_conservation}
-        result["errors"].append("Topology loader changed prepared heavy-atom identities; inspect input_conservation.")
+        result["errors"].append("Topology loader changed prepared heavy atoms or water oxygen sites.")
+        result["next_action"] = "Inspect input_conservation and correct the prepared PDB before rebuilding."
         return result
 
     # Restore Amber HID/HIE/HIP residue names on the loaded topology so

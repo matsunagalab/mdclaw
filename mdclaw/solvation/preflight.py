@@ -97,12 +97,14 @@ class SolutePositions:
     the unselected alternate positions. Most inputs need no extra file.
     """
 
-    def __init__(self, source: Path):
-        from mdclaw.structure.source_io import select_pdb_ion_positions
+    def __init__(self, source: Path, *, custom_xml: bool = False):
+        from mdclaw.structure.source_io import select_pdb_ion_positions, select_pdb_water_positions
 
         self.source = source
         lines = source.read_text(errors="replace").splitlines(keepends=True)
-        self.selected = "".join(lines) if select_pdb_ion_positions(lines) else None
+        ions = select_pdb_ion_positions(lines, custom_xml=custom_xml)
+        waters = select_pdb_water_positions(lines)
+        self.selected = "".join(lines) if ions or waters else None
 
     @contextmanager
     def path(self):

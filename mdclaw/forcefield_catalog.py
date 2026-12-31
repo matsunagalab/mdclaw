@@ -806,7 +806,8 @@ def check_ion_coverage(ions: list[str], water_model: str, *, templates=None) -> 
         return None
     action = ("Choose a water model with exact templates for the retained ions, or supply "
               "a compatible custom force field. Check the oxidation states before renaming ions.")
-    ambiguous = [name for name in missing if standard_bare_ion_name(name) is None]
+    ambiguous = [name for name in missing if standard_bare_ion_name(name) is None
+                 and bare_ion_template_request(name) is not None]
     if ambiguous:
         alternatives = sorted(n for n in BARE_ION_CHARGES if n.upper() in {a.upper() for a in ambiguous})
         action = (f"Verify the oxidation state of {ambiguous} and prepare the source again with "

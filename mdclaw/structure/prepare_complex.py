@@ -871,7 +871,7 @@ def _source_site_in_component(site, component):
     identity = component.get("residue_identity")
     if identity is None:
         return True
-    return any(row["number"] == int(site["resnum"]) and row["icode"] == site.get("icode", "")
+    return any(row["number"] == int(site["resnum"]) and row["icode"] == (site.get("icode") or "")
                for row in identity["residues"])
 
 
@@ -932,8 +932,46 @@ def _drop_detections_outside_ranges(result, split_result, disulfide_bonds, metal
     return kept_bonds, kept_sites
 
 
-def _source_pair_key(pair):
-    """An unordered pair of (chain, resnum, icode) in source (author) ids; None if unreadable.
+def _bind_disulfide_sites(pairs, components):
+    """Bind author-numbered declarations to selected protein copies before measuring.
+
+    The caller owns a deep copy of the declarations. A range can disambiguate
+    a site, but two copies retaining it require a source label, even for a
+    deliberately reduced pair. Unobserved sites still undergo repair checks.
+    """
+    by_author = {}
+    for info in components:
+        author = str(info.get("author_chain") or info.get("chain_id") or "").strip()
+        by_author.setdefault(author, []).append(info)
+    for pair in pairs:
+        for end in ("cys1", "cys2"):
+            site = pair[end]
+            author = site["chain"].strip()
+            label = (site.get("source_label_asym_id") or "").strip()
+            number = int(site["resnum"])
+            icode = (site.get("icode") or "").strip()
+            candidates = set()
+            for info in by_author.get(author, []):
+                identity = info.get("residue_identity")
+                if identity is not None and not any(
+                    row["number"] == number and (site.get("icode") is None or row["icode"] == icode)
+                    for row in identity["residues"]
+                ):
+                    continue
+                candidates.add(info["chain_id"])
+            if (label and label not in candidates) or (by_author and not candidates):
+                raise ValueError(f"{author}:{number}{icode} is not selected in the requested copies {label}".rstrip())
+            if not label and len(candidates) > 1:
+                raise ValueError(f"Ambiguous disulfide site {author}:{number}{icode} in selected copies "
+                                 f"{', '.join(sorted(candidates))}")
+            if candidates:
+                site["source_label_asym_id"] = label or next(iter(candidates))
+                site["chain"] = author
+                site["resnum"] = number
+
+
+def _source_pair_key(pair, *, by_label=False):
+    """An unordered pair in the source coordinate frame, including copy IDs after binding.
 
     ``form_bond`` does not matter here: a pair named with ``form_bond: false``
     is still named.
@@ -943,7 +981,7 @@ def _source_pair_key(pair):
         for end in ("cys1", "cys2"):
             site = pair.get(end) or {}
             ends.append((str(site.get("chain") or "").strip(), int(site.get("resnum")),
-                         str(site.get("icode") or "").strip()))
+                         str(site.get("icode") or "").strip(), site.get("source_label_asym_id") if by_label else None))
     except (AttributeError, TypeError, ValueError):
         return None
     return frozenset(ends)
@@ -1018,10 +1056,10 @@ def _detected_disulfides_not_declared(structure_path, declared_pairs, select_cha
     and now a refusal. Returns the :func:`deposit_disulfides` pairs that the
     declared list neither names nor names with ``form_bond: false``.
     """
-    declared_keys = {_source_pair_key(pair) for pair in declared_pairs or []} - {None}
+    declared_keys = {_source_pair_key(pair, by_label=bool(components)) for pair in declared_pairs or []} - {None}
     detected = deposit_disulfides(structure_path, select_chains, range_windows, metal_labels=metal_labels,
                                   protein_labels=protein_labels, components=components)
-    return [pair for pair in detected if _source_pair_key(pair) not in declared_keys]
+    return [pair for pair in detected if _source_pair_key(pair, by_label=bool(components)) not in declared_keys]
 
 
 def _unformed_disulfides_in_merged(merged_pdb, disulfide_bonds, deposit_pairs=None,
@@ -1138,6 +1176,8 @@ def _public_pair(pair, form_bond=None) -> dict:
     for end in ("cys1", "cys2"):
         site = pair.get(end) or {}
         entry = {"chain": site.get("chain"), "resnum": site.get("resnum")}
+        if site.get("source_label_asym_id"):
+            entry["source_label_asym_id"] = site["source_label_asym_id"]
         if (site.get("icode") or "").strip():
             entry["icode"] = site["icode"].strip()
         out[end] = entry
@@ -2033,6 +2073,8 @@ def prepare_complex(
                        (``crystal_waters_route_unsupported``).
         solvent_type: Prep-stage solvent intent. Defaults to the study's
                       implicit or vacuum regime when specified, otherwise ``"explicit"``.
+                      An implicit or vacuum study cannot be changed to explicit
+                      at prep. Use a study with the intended solvent regime.
                       Pass ``"implicit"`` when building an implicit-solvent
                       topology downstream so explicit ion components are
                       excluded before merge and recorded in component_disposition.
@@ -2070,8 +2112,10 @@ def prepare_complex(
                            these settings are used instead of auto-detection.
         disulfide_pairs: Explicit disulfide bond list — complete replacement of
                         auto-detection. Each pair is ``{"cys1": {"chain", "resnum"},
-                        "cys2": {"chain", "resnum"}}``. Pass ``[]`` to disable
-                        disulfides entirely. Wins over ``structure_analysis``
+                        "cys2": {"chain", "resnum"}}``. Use author chains and
+                        add ``source_label_asym_id`` on endpoints shared by multiple
+                        selected copies. Use ``form_bond: false`` for a reduced pair.
+                        Wins over ``structure_analysis``
                         when both are provided.
         histidine_states: Explicit histidine protonation state overrides. Dict
                          mapping ``"<chain>:<resnum>"`` to ``"HID"`` / ``"HIE"``
@@ -2639,6 +2683,18 @@ def prepare_complex(
         components = split_result.get("chain_file_info") or []
         retained = set(result["retained_ion_files"])
         ions = {c["chain_id"]: c for c in components if c["file"] in retained}
+        for group in split_result.get("ion_altloc_groups", []):
+            selected = [site for site in group if site["chain_id"] in ions]
+            if len(selected) > 1:
+                names = [site["resname"] for site in selected]
+                location = f"{selected[0]['author_chain']}:{selected[0]['residue_id']}"
+                result["code"] = "unsupported_ion_for_water_model"
+                result["errors"].append(f"Conflicting ion alternatives {names} at site {location}.")
+                result["next_action"] = (
+                    "Choose one altloc with the intended element and oxidation state. "
+                    "Give independent ions distinct residue or chain IDs."
+                )
+                return _refused(result)
         # Coordinating metals may also belong to a selected cofactor.
         metal_labels = set(ions) | {c["chain_id"] for c in components if c.get("chain_type") != "ion"}
         protein_files = set(split_result.get("protein_files") or [])
@@ -2664,6 +2720,15 @@ def prepare_complex(
             import copy
 
             disulfide_bonds = copy.deepcopy(list(disulfide_pairs))
+            try:
+                _bind_disulfide_sites(disulfide_bonds, [c for c in components if c["file"] in protein_files])
+            except ValueError as exc:
+                result["errors"].append(str(exc))
+                result["code"] = "disulfide_site_not_selected"
+                result["next_action"] = (
+                    "Use inspect_molecules to identify selected copies. Keep the author chain and add "
+                    "source_label_asym_id to each ambiguous cysteine, or omit --disulfide-pairs for detection.")
+                return _refused(result)
             for b in disulfide_bonds:
                 b.setdefault("source", "user_override")
             logger.info(
@@ -2709,7 +2774,7 @@ def prepare_complex(
                 result["code"] = "detected_disulfides_suppressed"
                 result["context"] = {"suppressed_disulfides": [_spell_pair(b) for b in suppressed]}
                 result["next_action"] = _suppressed_disulfides_next_action(
-                    disulfide_pairs, suppressed)
+                    disulfide_bonds, suppressed)
                 return _refused(result)
             unbonded = [entry for entry, bond in zip(input_geometry, disulfide_bonds)
                         if entry.get("geometry") == "not_formed"
@@ -3073,7 +3138,7 @@ def prepare_complex(
                 # Convert user's nested cys1/cys2 schema into the flat shape
                 # clean_protein expects. An empty list intentionally disables
                 # disulfide formation in cleaning too.
-                sa_disulfide_pairs = flatten_disulfide_pairs(disulfide_pairs)
+                sa_disulfide_pairs = flatten_disulfide_pairs(disulfide_bonds)
                 logger.info(f"User override: {len(sa_disulfide_pairs)} disulfide pair(s)")
 
             if structure_analysis:
@@ -3179,6 +3244,17 @@ def prepare_complex(
                     "errors": []
                 }
 
+                # A single-chain repair can only apply bonds whose two
+                # endpoints it contains. Leave cross-copy bonds to the
+                # merged-frame check, even if both copies use chain A.
+                local_pairs = sa_disulfide_pairs
+                if disulfide_pairs is not None:
+                    local_pairs = flatten_disulfide_pairs([
+                        pair for pair in disulfide_bonds
+                        if all(not pair[end].get("source_label_asym_id")
+                               or _source_site_in_component(pair[end], component_info)
+                               for end in ("cys1", "cys2"))
+                    ])
                 try:
                     clean_result = clean_protein(
                         pdb_file=repaired_by_file.get(protein_file, protein_file),
@@ -3196,7 +3272,7 @@ def prepare_complex(
                         build_window=_window_for_component(
                             split_result, component_info
                         ),
-                        disulfide_pairs=sa_disulfide_pairs,
+                        disulfide_pairs=local_pairs,
                         protonation_method=protonation_method,
                         preserve_input_protonation=preserve_input_protonation,
                         strip_input_caps=strip_input_caps,
@@ -3653,9 +3729,13 @@ def prepare_complex(
                     # that never formed reaches the topology unnoticed.
                     # Defined only on the protein path; a nucleic- or
                     # glycan-only structure reaches the merge without it.
+                    label_map = _build_source_to_merged_chain_map(
+                        split_result.get("chain_file_info", []), result.get("proteins", []),
+                        merge_result.get("chain_mapping", {}), by_label=True)
                     merged_pairs, unmapped = _disulfide_pairs_in_merged_frame(
-                        sa_disulfide_pairs,
-                        merge_result.get("chain_mapping_entries") or [],
+                        disulfide_bonds if disulfide_pairs is not None and sa_disulfide_pairs is not None
+                        else sa_disulfide_pairs,
+                        merge_result.get("chain_mapping_entries") or [], label_map=label_map,
                     )
                     merged_disulfides = _validate_declared_disulfides(
                         Path(merge_result["output_file"]),
@@ -3841,9 +3921,6 @@ def prepare_complex(
                     # select a chain for site-keyed PTM edits. The topology
                     # chain index never collides — carry it alongside so
                     # phosphorylate_residues targets the right chain block.
-                    label_map = _build_source_to_merged_chain_map(
-                        split_result.get("chain_file_info", []), result.get("proteins", []),
-                        merge_result.get("chain_mapping", {}), by_label=True)
                     chain_index_map = _build_source_to_topology_index_map(
                         chain_file_info=split_result.get("chain_file_info", []),
                         proteins=result.get("proteins", []),

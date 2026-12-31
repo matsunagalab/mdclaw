@@ -1516,12 +1516,17 @@ def _abandon_node(job_dir: str, node_id: str, reason: Optional[str]) -> dict:
             "message": message, "errors": [message], "warnings": [], "recoverable": True,
         }
     message = "Abandoned before running" + (f": {reason}" if reason else ".")
-    record_node_failure(
+    recorded = record_node_failure(
         job_dir, node_id,
         {"success": False, "error_type": "NodeAbandoned", "code": "node_abandoned",
          "message": message, "errors": [message], "warnings": []},
         tool="update_workflow_state",
     )
+    if not recorded.get("success") or recorded.get("node_status") != "failed":
+        reason = recorded.get("node_recording_error") or "could not confirm the failed status"
+        return {"success": False, "code": "node_abandon_refused", "node_id": node_id,
+                "errors": [f"Could not abandon {node_id}: {reason}"],
+                "next_action": "Inspect the node and its failure record before retrying abandonment."}
     return {"success": True, "node_id": node_id, "status": "failed", "code": "node_abandoned"}
 
 
@@ -1851,7 +1856,6 @@ def complete_node(
     write_event(job_dir, node_id, "tool_completed", success=True)
 
 
-@reserve_during_validation
 def _finalize_failed_node(
     job_dir: str,
     node_id: str,
@@ -1876,19 +1880,22 @@ def _finalize_failed_node(
     if failure_artifact:
         payload["artifacts"] = {"failure": failure_artifact}
 
-    _apply_status(
-        job_dir,
-        node_id,
-        "failed",
-        payload=payload,
-        clear_metadata_keys=list(OPERATIONAL_METADATA_KEYS),
-    )
-    write_event(job_dir, node_id, "tool_failed", success=False,
-                details={
-                    "errors": errors or [],
-                    "code": code,
-                    "failure_artifact": failure_artifact,
-                })
+    # Failure is a guarded state transition, not an attempt to execute
+    # the stage. Invalid fixed arguments can be the reason for the failure.
+    with _node_reservation(job_dir, node_id):
+        _apply_status(
+            job_dir,
+            node_id,
+            "failed",
+            payload=payload,
+            clear_metadata_keys=list(OPERATIONAL_METADATA_KEYS),
+        )
+        write_event(job_dir, node_id, "tool_failed", success=False,
+                    details={
+                        "errors": errors or [],
+                        "code": code,
+                        "failure_artifact": failure_artifact,
+                    })
 
 
 def fail_node(

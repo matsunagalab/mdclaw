@@ -49,12 +49,14 @@ from mdclaw.chemistry_constants import (  # noqa: E402
     PDB_ION_ALIASES,
     pdb_formal_charge,
     bare_ion_template_request,
-    is_standard_bare_ion_resname,
     ion_element_symbol as _ion_element_symbol,
     standard_bare_ion_name,
 )
 from mdclaw.forcefield_catalog import DNA_XML, RNA_XML  # noqa: E402
 from mdclaw.forcefield_templates import nucleic_residue_name_map  # noqa: E402
+from mdclaw.structure.source_io import (  # noqa: E402
+    ambiguous_ion_altlocs, pdb_ion_element, pdb_ion_identity, pdb_monatomic_sites, pdb_residue_name,
+)
 
 # Default output location, created when a tool writes there, not at import.
 WORKING_DIR = Path("outputs").resolve()
@@ -162,23 +164,13 @@ def _rewrite_pablo_ion_pdb_line(line: str) -> tuple[str, bool]:
     return rewritten, rewritten != line
 
 
-def _monoatomic_records(path: Path):
-    from mdclaw.structure.pdb_utils import _pdb_residue_blocks
-    from mdclaw.structure.source_io import ambiguous_ion_altlocs
-
+def _monoatomic_blocks(path: Path):
     try:
         lines = path.read_text().splitlines()
     except OSError:
         return
-    for block in _pdb_residue_blocks(lines):
-        # Distinct alternate positions can represent one atom. A repeated
-        # position label (including blank) is ambiguous even if the charges
-        # match. Readers may silently discard one of those records.
-        if len({lines[i][12:16].strip() for i in block}) != 1:
-            continue
-        repeated = ambiguous_ion_altlocs(tuple(lines[i][16:17] for i in block))
-        for i in block:
-            yield lines[i], repeated
+    for block in pdb_monatomic_sites(lines):
+        yield [lines[i] for i in block]
 
 
 def validate_pdb_ion_identities(path: Path, *, xml_requests: Optional[dict] = None) -> Optional[dict]:
@@ -191,84 +183,72 @@ def validate_pdb_ion_identities(path: Path, *, xml_requests: Optional[dict] = No
     outside the Amber catalog for validation against their own templates.
     """
     from mdclaw._common import create_validation_error
-    from mdclaw.structure.source_io import pdb_ion_element
 
-    for line, repeated in _monoatomic_records(path):
-        name = line[17:21].strip()
-        element = line[76:78].strip().capitalize()
-        charge_field = line[78:80].strip()
-        if name in STANDARD_PROTEIN_RESIDUES:
-            continue
-        known_ion = bare_ion_template_request(name) is not None or element in ION_ELEMENTS
-        if repeated and (known_ion or (not element and charge_field)):
-            action = ("Give distinct ions separate residue or chain IDs. For alternate positions "
-                      "of one ion, use distinct altloc labels.")
-            return {
-                **create_validation_error("pdb_file", f"Duplicate atom record for ion {name!r}.",
-                                          actual=line, hints=[action], code="unsupported_ion_for_water_model"),
-                "next_action": action,
-            }
-        try:
-            charge = pdb_formal_charge(charge_field)
-        except ValueError as exc:
-            if not known_ion and element:
-                continue
-            action = "Verify the ion oxidation state and correct columns 79–80 in the PDB."
-            return {
-                **create_validation_error("pdb_file", str(exc), actual=line, hints=[action],
-                                          code="unsupported_ion_for_water_model"),
-                "next_action": action,
-            }
-        canonical = standard_bare_ion_name(name)
-        if canonical:
-            element = pdb_ion_element(line)
-            symbol = _ion_element_symbol(canonical)
-            if (not element or element == symbol) and (charge is None or charge == BARE_ION_CHARGES[canonical]):
-                continue
-        elif not is_standard_bare_ion_resname(name):
-            # Only names outside the catalog can be custom. A recognized
-            # spelling with no unique canonical form (ag vs AG/Ag) must
-            # be resolved before prep decides whether it is a metal site.
-            if line[16:17].strip() and element in ION_ELEMENTS and not charge:
-                action = ("Provide the element and formal charge on every alternate position "
-                          "of this non-standard ion, or use the exact standard ion name.")
-                return {
-                    **create_validation_error(
-                        "pdb_file", f"Missing ion identity for alternate position of {name!r}.",
-                        actual=line, hints=[action], code="unsupported_ion_for_water_model",
-                    ),
-                    "next_action": action,
-                }
-            if charge is None or (element and element not in ION_ELEMENTS):
-                continue
-            if element and xml_requests is not None:
-                identity = (element, charge)
-                if xml_requests.setdefault(name, identity) == identity:
-                    continue
-        candidates = sorted(k for k, q in BARE_ION_CHARGES.items()
-                            if _ion_element_symbol(k) == element and (charge is None or q == charge))
-        action = ("Verify the ion element and oxidation state, then prepare the source again "
-                  "with a matching bare-ion residue name.")
-        if candidates:
-            action += f" Matching template names: {candidates}."
+    def refusal(message, line, action):
         return {
-            **create_validation_error(
-                "pdb_file", f"Cannot reconcile ion {name!r} with PDB element {element!r} "
-                f"and formal charge {charge_field!r}.",
-                expected="The ion template must agree with the PDB element and formal charge.",
-                actual=line, hints=[action], code="unsupported_ion_for_water_model",
-            ),
+            **create_validation_error("pdb_file", message, actual=line, hints=[action],
+                                      code="unsupported_ion_for_water_model"),
             "next_action": action,
         }
+
+    for records in _monoatomic_blocks(path):
+        labels = tuple(row[16:17] for row in records)
+        repeated = ambiguous_ion_altlocs(labels)
+        identities = set()
+        for line in records:
+            name = pdb_residue_name(line)
+            if name in STANDARD_PROTEIN_RESIDUES:
+                continue
+            element = line[76:78].strip().capitalize()
+            field = line[78:80].strip()
+            standard = bare_ion_template_request(name) is not None
+            labelled = bool(line[16:17].strip())
+            if not (standard or element in ION_ELEMENTS or field or labelled):
+                continue
+            if repeated:
+                return refusal(f"Duplicate atom record for ion {name!r}.", line,
+                               "Give distinct ions separate residue or chain IDs. For alternate "
+                               "positions of one ion, use distinct altloc labels.")
+            try:
+                charge = pdb_formal_charge(field)
+            except ValueError as exc:
+                return refusal(str(exc), line,
+                               "Verify the ion oxidation state and correct columns 79–80 in the PDB.")
+            if not standard and not field and not labelled:
+                continue
+            if not standard and labelled and not (element and charge):
+                return refusal(f"Missing ion identity for alternate position of {name!r}.", line,
+                               "Provide the element and formal charge on every alternate position "
+                               "of this non-standard ion, or use the exact standard ion name.")
+
+            identity = pdb_ion_identity(line, custom_xml=xml_requests is not None)
+            if identity and (standard or (xml_requests is not None
+                                          and xml_requests.setdefault(name, identity) == identity)):
+                identities.add(identity)
+                continue
+            if standard:
+                element = pdb_ion_element(line)
+            candidates = sorted(k for k, q in BARE_ION_CHARGES.items()
+                                if _ion_element_symbol(k) == element and (charge is None or q == charge))
+            action = ("Verify the ion element and oxidation state, then prepare the source again "
+                      "with a matching bare-ion residue name.")
+            if candidates:
+                action += f" Matching template names: {candidates}."
+            return refusal(f"Cannot reconcile ion {name!r} with PDB element {element!r} "
+                           f"and formal charge {field!r}.", line, action)
+        if len(identities) > 1:
+            return refusal(f"Conflicting ion identities {sorted(identities)} at site {records[0][20:27]!r}.",
+                           records[0], "Choose one altloc with the intended element and oxidation state. "
+                           "Give independent ions distinct residue or chain IDs.")
     return None
 
 
 def _scan_pdb_ion_residue_names(path: Path, *, heterogens_only: bool = True) -> list[str]:
     """Collect canonical monoatomic ions, respecting TER and repeated residue ids."""
     return sorted({
-        name for line, _ in _monoatomic_records(path)
+        name for records in _monoatomic_blocks(path) for line in records
         if (not heterogens_only or line.startswith("HETATM"))
-        and (name := bare_ion_template_request(line[17:21]))
+        and (name := bare_ion_template_request(pdb_residue_name(line)))
     })
 
 
@@ -281,14 +261,15 @@ def pdb_ion_inventory(path: Path, *, declared_ions: Optional[dict] = None) -> Co
     """
     declared_ions = declared_ions or {}
     expected = Counter()
-    for line, _ in _monoatomic_records(path):
-        raw = line[17:21].strip()
-        name = standard_bare_ion_name(raw)
-        if name:
-            expected[name, _ion_element_symbol(name), BARE_ION_CHARGES[name]] += 1
-        elif raw in declared_ions:
-            symbol, charge = declared_ions[raw]
-            expected[raw, symbol, charge] += 1
+    for records in _monoatomic_blocks(path):
+        for line in records:
+            raw = pdb_residue_name(line)
+            name = standard_bare_ion_name(raw)
+            if name:
+                expected[name, _ion_element_symbol(name), BARE_ION_CHARGES[name]] += 1
+            elif raw in declared_ions:
+                symbol, charge = declared_ions[raw]
+                expected[raw, symbol, charge] += 1
     return expected
 
 
@@ -559,6 +540,9 @@ def detect_water_type(pdb_path: Path) -> dict:
 
     try:
         lines = pdb_path.read_text().splitlines()
+        from mdclaw.structure.source_io import select_pdb_water_positions
+
+        select_pdb_water_positions(lines)
         water_residues = [block for block in _pdb_residue_blocks(lines) if is_water_block(lines, block)]
         water_atoms_count = sum(map(len, water_residues))
     except Exception as e:

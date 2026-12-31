@@ -1825,7 +1825,10 @@ def split_molecules(
         logger.info(f"Reading structure with gemmi ({suffix})...")
         from mdclaw.source_bundle import mark_pdb_charge_declarations, restore_pdb_fields
 
-        structure, block = read_source_structure(structure_path)
+        ion_altloc_groups = []
+        structure, block = read_source_structure(structure_path, ion_altloc_groups=ion_altloc_groups)
+        if ion_altloc_groups:
+            result["ion_altloc_groups"] = ion_altloc_groups
         if block is None:
             mark_pdb_charge_declarations(structure_path, structure[0])
         

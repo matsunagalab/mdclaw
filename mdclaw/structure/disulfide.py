@@ -72,6 +72,9 @@ def validate_declared_disulfide_pairs(pairs) -> list[str]:
             chain = site.get("chain")
             if not isinstance(chain, str) or not chain.strip():
                 problems.append(f"{where}.{end}.chain: expected a chain id, got {chain!r}")
+            label = site.get("source_label_asym_id")
+            if label is not None and (not isinstance(label, str) or not label.strip()):
+                problems.append(f"{where}.{end}.source_label_asym_id: expected a nonempty label, got {label!r}")
             resnum = site.get("resnum")
             if isinstance(resnum, bool) or not (
                 isinstance(resnum, int) or (isinstance(resnum, str) and resnum.strip().lstrip("-").isdigit())
@@ -107,13 +110,20 @@ def measure_disulfide_pairs(structure_path, pairs) -> List[dict]:
         logger.warning(f"Could not read {path.name} to measure disulfides: {exc}")
         return []
     model = st[0]
-    sg: Dict[tuple, object] = {}
+    sg: dict[tuple, list] = {}
     for chain in model:
         for res in chain:
             if res.name in ("CYS", "CYX", "CYM"):
                 atom = _selected_atom(res, "SG")
-                if atom:
-                    sg[(chain.name, res.seqid.num, (res.seqid.icode or "").strip())] = atom.pos
+                # Include unobserved sulfurs. A missing atom in one copy
+                # cannot make a different copy's position unambiguous.
+                key = (chain.name, res.seqid.num, (res.seqid.icode or "").strip())
+                sg.setdefault(key, []).append((res.subchain, atom.pos if atom else None))
+
+    def position(site, label):
+        matches = [pos for source, pos in sg.get(site, ()) if not label or source == label]
+        return matches[0] if len(matches) == 1 else None
+
     out = []
     unreadable = {"chain1": None, "resnum1": None, "icode1": None, "chain2": None,
                   "resnum2": None, "icode2": None, "sg_sg_angstrom": None, "geometry": None}
@@ -124,9 +134,11 @@ def measure_disulfide_pairs(structure_path, pairs) -> List[dict]:
         try:
             if isinstance(pair, dict) and "cys1" in pair and "cys2" in pair:
                 ends = [pair["cys1"], pair["cys2"]]
+                labels = [e.get("source_label_asym_id") for e in ends]
                 sites = [(str(e.get("chain", "")), int(e["resnum"]), str(e.get("icode") or "").strip())
                          for e in ends]
             elif isinstance(pair, dict) and "chain1" in pair and "chain2" in pair:
+                labels = [None, None]
                 sites = [(str(pair["chain1"]), int(pair["resnum1"]), str(pair.get("icode1") or "").strip()),
                          (str(pair["chain2"]), int(pair["resnum2"]), str(pair.get("icode2") or "").strip())]
             else:
@@ -134,7 +146,7 @@ def measure_disulfide_pairs(structure_path, pairs) -> List[dict]:
         except (TypeError, ValueError, KeyError, AttributeError) as exc:
             out.append({**unreadable, "error": str(exc)})
             continue
-        one, two = sg.get(sites[0]), sg.get(sites[1])
+        one, two = (position(site, label) for site, label in zip(sites, labels))
         distance = round(one.dist(two), 3) if one is not None and two is not None else None
         out.append({
             "chain1": sites[0][0], "resnum1": sites[0][1], "icode1": sites[0][2],

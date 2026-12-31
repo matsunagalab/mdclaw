@@ -709,10 +709,13 @@ class _Driver:
         command = [str(launcher), "--output", "brief", "--job-dir", self.job_dir, "--node-id", node_id,
                    self.scheme["policy"]]
         logger.info("rounds: policy %s <- %s", node_id, " ".join(shlex.quote(c) for c in command))
-        # The driver owns the policy node while the launcher runs it, so a
-        # driver killed mid-policy leaves a stale node, not an unowned one.
-        with self._own_pending(node_id, "policy"):
-            proc = subprocess.run(command, capture_output=True, text=True)
+        # The launcher and in-process policy share the same claim through
+        # result handling and failure recording, even when the child dies.
+        return self._run_owned(node_id, "policy", self._launch_policy, {"command": command})
+
+    @staticmethod
+    def _launch_policy(command: list[str]) -> dict:
+        proc = subprocess.run(command, capture_output=True, text=True)
         try:
             result = json.loads(proc.stdout) if proc.stdout.strip() else {}
         except ValueError:
@@ -722,11 +725,6 @@ class _Driver:
         if proc.returncode != 0 and not result:
             result = {"success": False, "code": "unhandled_exception",
                       "message": (proc.stderr or "")[-2000:] or f"launcher exit {proc.returncode}"}
-        if self._node_status(node_id) == "running":
-            from mdclaw._node import fail_node
-
-            fail_node(self.job_dir, node_id, errors=[result.get("message") or "policy exited without sealing"],
-                      code=result.get("code"))
         return result
 
     # ----------------------------------------------------------------- policy

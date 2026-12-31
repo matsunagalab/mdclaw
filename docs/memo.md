@@ -14,6 +14,74 @@ add the correction and say what it overturns.
 ---
 
 
+## 2026-12-31 — Resolve the fourteenth crystal-water review and three existing defects
+
+We reproduced all 14 review findings and three related defects using the
+same six test modules on `be18b987` and the updated checkout. The baseline
+failed 106 cases across all 17 findings and passed the 16 controls. All
+122 cases passed after the changes.
+
+- Alternate monatomic sites are identified before component splitting and
+  ion counting. The selected identities, effective heavy atoms and water
+  oxygen sites are checked across topology loading. We now check assigned
+  charges and exclude custom monatomic ions from distance selections.
+  Two-character assembly chains retain the deposited precision. Both
+  copies selected the higher-occupancy Zn and retained one water each.
+- Declared disulfides bind to the selected source copy, including explicit
+  reductions. Selecting either BPTI copy with a perturbed excluded partner
+  gave a 2.005 Å distance for the 5–55 pair. Ambiguous requests now require
+  the source label.
+- Insertion codes distinguish mutation targets from neighboring variants.
+  In a real HPacker run the unmodified CYM retained its sulfur at 2.6852 Å
+  from Zn. Phosphorylated residues stay in peptide order through packing.
+  Both the parent and the mutated five-residue peptide retained all four
+  peptide bonds in their Amber System XML. The bond check used ff19SB
+  and OPC without initial minimization. A water sharing a residue address
+  no longer receives a peptide bond during CONECT translation.
+- The CLI follows the branch's recorded solvent choice through derived
+  preps. Inconsistent parent records block unsafe topology advice. A
+  missing solvent field remains valid in a custom plan. Index rebuilds
+  retain named plan parameters. Requiring a parent unconditionally broke
+  five existing recovery cases in bare jobs. Applying the same study
+  context rule as node creation restored all five.
+- A launched policy remains owned until result handling and failure
+  recording finish. Failure recording accepts invalid legacy execution
+  conditions and reports unsuccessful writes. We tested local launcher
+  exits and simulated scheduler recovery without submitting remote jobs.
+
+All 228 test modules were included in the non-slow run. There were 4,318
+passes, 18 skips, one failure and one collection error. The macOS mount
+path assertion and the missing optional MCP import both reproduced on
+`main` at `b39c7d68`. The package version test passed. Ruff and all 16
+deployment tests passed, CLI discovery found 100 tools, and regenerating
+the 541 guardrail codes produced no change.
+
+Seven selected slow tests passed, covering OPC retention, FEP water
+removal, Packmol counterion counts, ABFE endpoints and charge-changing
+FEP. The remaining slow tests were outside this run.
+
+For 8FNS, PDB and mmCIF preparation agreed on water IDs, alternate
+locations and oxygen coordinates for all eight default waters and all
+167 waters with `--keep-waters all`. An independent tester ran three
+local OpenCL builds, each with default preparation and OPC solvation
+followed by Amber 12-6 and 12-6-4 branches. Each branch included topology
+relaxation, minimization and 10,000 steps each of NVT and NPT at 4 fs.
+A separate reader compared the saved coordinates to the 3.2 Å shell.
+
+The final run matched the deposited donors at all 36 site observations.
+Protein plus water oxygen counts at Nd201–204 remained 7+2, 7+2, 7+2 and
+8+2 through both equilibrations. The final Nd204–Thr114 backbone oxygen
+distances were 3.06722 Å and 2.72757 Å for 12-6 and 12-6-4 respectively.
+
+All three runs retained the same two crystal waters per ion. The first
+two runs each matched 35 of 36 site observations. Thr114 moved outside
+the cutoff at the end of 12-6-4 equilibration in the first run (3.30313 Å)
+and 12-6 equilibration in the second (3.21480 Å). Both deviations triggered
+the expected coordination warning. The System XML for each model was
+identical across the three runs. A single endpoint can cross this cutoff
+even while the coordinating waters remain in place.
+
+
 ## 2026-12-31 — Resolve the thirteen findings from the thirteenth crystal-water review
 
 The same 130 regression cases ran against `dc720f93` and the updated

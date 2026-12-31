@@ -126,7 +126,6 @@ def _restore_variants(path: Path, original: dict) -> dict:
     from mdclaw.structure.protonation import _PROTONATION_STATE_SPECS
 
     removed: dict = {}
-    dropped_serials: set = set()
     seen: set = set()
     lines = []
     for line in path.read_text().splitlines(keepends=True):
@@ -138,21 +137,25 @@ def _restore_variants(path: Path, original: dict) -> dict:
                 forbidden = _PROTONATION_STATE_SPECS.get(name, {}).get("absent", set())
                 if line[12:16].strip() in forbidden:
                     removed[name] = removed.get(name, 0) + 1
-                    dropped_serials.add(line[6:11].strip())
                     continue
                 line = line[:17] + f"{name:>3}" + line[20:]
         lines.append(line)
 
     # A CONECT naming an atom that is no longer there points at nothing, and the
     # packer deliberately carries CONECT across, so the records follow the atoms.
-    if dropped_serials:
+    if removed:
+        from mdclaw.sidechain_packer import _translated_conect
+
+        retained = {
+            int(line[6:11]): int(line[6:11])
+            for line in lines if line.startswith(("ATOM", "HETATM"))
+        }
         kept = []
         for line in lines:
             if line.startswith("CONECT"):
-                fields = [line[6 + 5 * i:11 + 5 * i].strip() for i in range(5)]
-                if any(field in dropped_serials for field in fields if field):
-                    continue
-            kept.append(line)
+                kept.extend(record + "\n" for record in _translated_conect([line], retained))
+            else:
+                kept.append(line)
         lines = kept
 
     missing = set(original) - seen
@@ -393,6 +396,8 @@ def create_mutated_structure(
     result["warnings"].extend(hpacker_result.warnings)
     result["errors"].extend(hpacker_result.errors)
     result["code"] = hpacker_result.code
+    if hpacker_result.code == "mutation_validation_failed":
+        result["next_action"] = "Resolve the reported peptide sites in the parent prep before retrying."
     result["mutation_specs"] = hpacker_result.mutation_specs
     result["mutation_count"] = len(hpacker_result.mutation_specs)
     result["hpacker_version"] = hpacker_result.hpacker_version
@@ -400,15 +405,8 @@ def create_mutated_structure(
     if hpacker_result.success and output_path.is_file():
         # A residue the mutation itself replaced is not the variant it was:
         # a CYM sent in as CYS and packed to ALA must not be renamed CYM again.
-        for spec in hpacker_result.mutation_specs or []:
-            match = re.match(r"^(?:([^:]+):)?[A-Za-z](-?\d+)([A-Za-z]?)[A-Za-z]$",
-                             str(spec).strip())
-            if not match:
-                continue
-            chain = (match.group(1) or " ").strip() or " "
-            key_number = f"{match.group(2):>4}"
-            for icode in {" ", (match.group(3) or " ")}:
-                variant_names.pop((chain, key_number, icode), None)
+        for chain, resseq, icode in hpacker_result.mutation_ids:
+            variant_names.pop((chain, f"{resseq:4d}", icode), None)
         stripped = _restore_variants(output_path, variant_names)
         if stripped:
             result["warnings"].append(
