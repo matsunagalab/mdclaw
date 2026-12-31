@@ -22,6 +22,7 @@ from __future__ import annotations
 import math
 import shlex
 import tempfile
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Optional
 
@@ -86,6 +87,32 @@ def checked_solute_record(pdb_path: Path, job_dir: Optional[str], node_id: Optio
     if "refusal" not in record and (refusal := validate_pdb_ion_identities(pdb_path)):
         return {"refusal": refusal}
     return record
+
+
+class SolutePositions:
+    """One geometry for charge estimates, packing and identity restoration.
+
+    Construct only after checked_solute_record has checked every declared
+    charge and rejected ambiguous atoms. Input copies can then safely lose
+    the unselected alternate positions. Most inputs need no extra file.
+    """
+
+    def __init__(self, source: Path):
+        from mdclaw.structure.source_io import select_pdb_ion_positions
+
+        self.source = source
+        lines = source.read_text(errors="replace").splitlines(keepends=True)
+        self.selected = "".join(lines) if select_pdb_ion_positions(lines) else None
+
+    @contextmanager
+    def path(self):
+        if self.selected is None:
+            yield self.source
+            return
+        with tempfile.TemporaryDirectory(prefix="mdclaw_solute_") as directory:
+            path = Path(directory) / self.source.name
+            path.write_text(self.selected)
+            yield path
 
 
 def declared_water_model(job_dir: Optional[str], node_id: Optional[str]) -> Optional[str]:

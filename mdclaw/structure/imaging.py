@@ -20,6 +20,8 @@ from __future__ import annotations
 
 from typing import Any, List, Sequence
 
+from mdclaw.chemistry_constants import is_water_residue
+
 __all__ = ["center_solute_and_wrap_solvent", "image_periodic_context", "image_positions"]
 
 # A molecule with an atom this close to the solute's own extent is taken to
@@ -36,8 +38,32 @@ _SMALL_MOLECULE_ATOMS = 6
 _SCREEN_NM = 5.0
 
 
-def _connected_molecules(topology: Any) -> List[List[int]]:
-    """Group atom indices into molecules via bond connectivity (union-find)."""
+def _site_links(topology: Any, system: Any):
+    """Edges absent from the topology's chemical bonds, for imaging only."""
+    if system is not None:
+        for index in range(system.getNumParticles()):
+            if system.isVirtualSite(index):
+                site = system.getVirtualSite(index)
+                for i in range(site.getNumParticles()):
+                    yield index, site.getParticle(i)
+        return
+
+    # A PDB + State export has no System. Keep the complete water residue
+    # together even if PDBFile restored only its O-H bonds. Do not infer
+    # bonds for arbitrary ligands from the presence of an extra particle.
+    if not hasattr(topology, "residues"):
+        return  # plain bond graph without residue annotations
+    for residue in topology.residues():
+        atoms = list(residue.atoms())
+        if len(atoms) > 1 and is_water_residue(residue.name, (
+            atom.element.symbol if atom.element else "" for atom in atoms
+        )):
+            for atom in atoms[1:]:
+                yield atoms[0].index, atom.index
+
+
+def _connected_molecules(topology: Any, system: Any = None) -> List[List[int]]:
+    """Union chemical bonds and the dependency graph of extra particles."""
     n = topology.getNumAtoms()
     parent = list(range(n))
 
@@ -47,10 +73,15 @@ def _connected_molecules(topology: Any) -> List[List[int]]:
             x = parent[x]
         return x
 
-    for a1, a2 in topology.bonds():
-        ra, rb = find(a1.index), find(a2.index)
+    def join(a: int, b: int) -> None:
+        ra, rb = find(a), find(b)
         if ra != rb:
             parent[ra] = rb
+
+    for a1, a2 in topology.bonds():
+        join(a1.index, a2.index)
+    for a, b in _site_links(topology, system):
+        join(a, b)
 
     groups: dict[int, List[int]] = {}
     for i in range(n):
@@ -58,7 +89,7 @@ def _connected_molecules(topology: Any) -> List[List[int]]:
     return list(groups.values())
 
 
-def image_positions(topology: Any, positions: Any, box_vectors: Any) -> Any:
+def image_positions(topology: Any, positions: Any, box_vectors: Any, *, system: Any = None) -> Any:
     """Image an orthorhombic OpenMM frame, preserving all other frames as given.
 
     The full cell belongs to this frame. Dropping off-diagonal entries from a
@@ -74,7 +105,7 @@ def image_positions(topology: Any, positions: Any, box_vectors: Any) -> Any:
     if not np.all(lengths > 0) or not np.array_equal(vectors, np.diag(lengths)):
         return positions
     raw = positions.value_in_unit(unit.nanometer) if unit.is_quantity(positions) else positions
-    imaged = center_solute_and_wrap_solvent(topology, raw, lengths)
+    imaged = center_solute_and_wrap_solvent(topology, raw, lengths, system=system)
     return unit.Quantity(imaged, unit.nanometer)
 
 
@@ -82,23 +113,31 @@ def image_periodic_context(topology: Any, context: Any) -> None:
     """Give both builders and run-side PDB exports the same imaging rules."""
     state = context.getState(getPositions=True, enforcePeriodicBox=False)
     positions = state.getPositions(asNumpy=True)
-    imaged = image_positions(topology, positions, state.getPeriodicBoxVectors(asNumpy=True))
+    imaged = image_positions(
+        topology, positions, state.getPeriodicBoxVectors(asNumpy=True), system=context.getSystem()
+    )
     if imaged is not positions:
         context.setPositions(imaged)
+        # setPositions does not update extra points. Recompute before the
+        # builders read back positions, forces and energy for serialization.
+        context.computeVirtualSites()
 
 
 def center_solute_and_wrap_solvent(
     topology: Any,
     positions_nm: Any,
     box_lengths_nm: Sequence[float],
+    *,
+    system: Any = None,
 ) -> Any:
     """Center the solute anchor and whole-molecule-wrap everything else.
 
     Args:
-        topology: OpenMM ``Topology`` (used only for bond connectivity).
+        topology: OpenMM ``Topology`` with bonds and residue identities.
         positions_nm: ``(N, 3)`` array-like of positions in nanometers, with
             molecules already contiguous (i.e. *not* per-atom wrapped).
         box_lengths_nm: Orthorhombic box edge lengths ``(Lx, Ly, Lz)`` in nm.
+        system: Optional OpenMM System supplying virtual-site dependencies.
 
     Returns:
         A ``(N, 3)`` ``numpy.ndarray`` of imaged positions in nanometers, in the
@@ -115,7 +154,7 @@ def center_solute_and_wrap_solvent(
     if not np.all(box > 0):
         return pos
 
-    molecules = _connected_molecules(topology)
+    molecules = _connected_molecules(topology, system)
     if not molecules:
         return pos
 

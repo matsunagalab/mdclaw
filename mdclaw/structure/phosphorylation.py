@@ -206,6 +206,7 @@ def _build_source_to_topology_index_map(
     chain_file_info: list[dict],
     proteins: list[dict],
     chain_mapping_entries: list[dict],
+    *, by_label: bool = False,
 ) -> dict:
     """Build ``source_author_chain -> topology_chain_index``.
 
@@ -243,7 +244,7 @@ def _build_source_to_topology_index_map(
                 or source_info.get("residue_ranges")
                 or [p.get("residue_range") or source_info.get("residue_range")]
             )
-            grouped.setdefault(author, []).extend(
+            grouped.setdefault(cid if by_label else author, []).extend(
                 (residue_range, topo) for residue_range in residue_ranges
             )
     return _collapse_piece_mappings(grouped)
@@ -317,8 +318,9 @@ def _remap_detected_ptm_chains(
     composite_chain_map: dict,
     chain_index_map: Optional[dict] = None,
 ) -> tuple[list[dict], list[dict]]:
-    """Apply a pre-built ``source_author_chain -> merged_chain`` map to PTM
-    detection results.
+    """Map PTM detections using the same source label for both output ids.
+
+    Legacy records without a subchain label use author-keyed maps.
 
     The composite map is built by :func:`_build_source_to_merged_chain_map`
     inside ``prepare_complex`` because the join needs three sources of
@@ -355,8 +357,9 @@ def _remap_detected_ptm_chains(
     dropped: list[dict] = []
     for ptm in detected_ptm_residues or []:
         original = ptm["chain"]
+        source = ptm.get("source_label_asym_id") or original
         merged_chain = _resolve_source_site_mapping(
-            composite_chain_map, original, ptm.get("resnum"), ptm.get("icode")
+            composite_chain_map, source, ptm.get("resnum"), ptm.get("icode")
         )
         if merged_chain is None:
             dropped.append(dict(ptm))
@@ -367,10 +370,12 @@ def _remap_detected_ptm_chains(
             "resnum": ptm["resnum"],
             "name": ptm["name"],
         }
+        if "source_label_asym_id" in ptm:
+            entry["source_label_asym_id"] = source
         if "icode" in ptm:
             entry["icode"] = ptm["icode"]
         topo_idx = _resolve_source_site_mapping(
-            chain_index_map, original, ptm.get("resnum"), ptm.get("icode")
+            chain_index_map, source, ptm.get("resnum"), ptm.get("icode")
         )
         if topo_idx is not None:
             entry["topology_chain_index"] = int(topo_idx)
@@ -499,20 +504,23 @@ def _apply_phosphorylation_to_pdb(
                 blocks.append(c)
                 _prev_c = c
 
-    site_map: dict[tuple, str] = {}        # (block_index, resnum) -> target
-    site_by_key: dict[tuple, dict] = {}    # (block_index, resnum) -> report dict
+    site_map: dict[tuple, str] = {}        # (block_index, resnum, icode) -> target
+    site_by_key: dict[tuple, dict] = {}    # (block_index, resnum, icode) -> report dict
     not_found: list[dict] = []
     ambiguous: list[dict] = []
     for s in sites:
         resnum_s = int(s["resnum"])
         report = {"chain": s["chain"], "resnum": resnum_s, "target": s["target"]}
+        icode = str(s.get("icode") or "").strip()
+        if icode:
+            report["icode"] = icode
         ti = s.get("topology_chain_index")
         if ti is not None and 0 <= int(ti) < len(blocks):
-            key = (int(ti), resnum_s)
+            key = (int(ti), resnum_s, icode)
         else:
             idxs = [i for i, c in enumerate(blocks) if c == s["chain"]]
             if len(idxs) == 1:
-                key = (idxs[0], resnum_s)
+                key = (idxs[0], resnum_s, icode)
             elif not idxs:
                 not_found.append(report)
                 continue
@@ -539,7 +547,7 @@ def _apply_phosphorylation_to_pdb(
                 resnum = int(line[22:26].strip())
             except ValueError:
                 continue
-            key = (blk, resnum)
+            key = (blk, resnum, line[26:27].strip())
             if key not in site_map:
                 continue
             spec = _PHOSPHO_TARGETS.get(site_map[key])
@@ -623,7 +631,7 @@ def _apply_phosphorylation_to_pdb(
                 except ValueError:
                     pass
                 atom_name = line[12:16].strip()
-                key = (blk, resnum)
+                key = (blk, resnum, line[26:27].strip())
 
                 if current_residue_key is not None and current_residue_key != key:
                     for pl in pending_phospho_lines:
@@ -684,6 +692,7 @@ def _apply_phosphorylation_to_pdb(
         applied.append({
             "chain": rep.get("chain"),
             "resnum": rep.get("resnum", key[1]),
+            **({"icode": key[2]} if key[2] else {}),
             "target": target,
             "source": _PHOSPHO_TARGETS[target]["source"],
         })
@@ -839,6 +848,7 @@ def phosphorylate_residues(
                 "chain": d["chain"],
                 "resnum": int(d["resnum"]),
                 "target": d["name"],
+                **({"icode": d["icode"]} if d.get("icode") else {}),
             }
             # topology_chain_index disambiguates reused merged chain ids on
             # >62-chain assemblies (set by prepare_complex's PTM remap).
@@ -858,6 +868,7 @@ def phosphorylate_residues(
                     "chain": s["chain"],
                     "resnum": int(s["resnum"]),
                     "target": s.get("target", s.get("name", "")).upper(),
+                    **({"icode": s["icode"]} if s.get("icode") else {}),
                 }
                 if s.get("topology_chain_index") is not None:
                     site["topology_chain_index"] = int(s["topology_chain_index"])

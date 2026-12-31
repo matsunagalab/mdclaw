@@ -364,3 +364,49 @@ def test_distance_analysis_recognizes_the_same_water_as_the_restraint():
     _reject_solvent(analysis, ligand, "ligand")
     with pytest.raises(CVError, match="1 water"):
         _reject_solvent(analysis, water, "water")
+
+
+@pytest.mark.parametrize("resname, metal", [
+    ("Cl-", element.chlorine), ("Na+", element.sodium), ("MG2", element.magnesium),
+    ("ZN2", element.zinc), ("CU2", element.copper), ("MG", element.magnesium),
+])
+@pytest.mark.parametrize("consumer", ["restraint", "cv", "solute_heavy"])
+def test_single_atom_aliases_cannot_leak_into_solute_groups(resname, metal, consumer):
+    import mdtraj as md
+
+    from mdclaw.analyze.cv import CVError, compile_cvs
+
+    topology, system, restraints = _distance_restraint_fixture()
+    # A counter-ion can reuse the residue number of the second amino acid.
+    residue = topology.addResidue(resname, topology.addChain(), id="2")
+    topology.addAtom(metal.symbol, metal, residue)
+    system.addParticle(metal.mass)
+    selection = dict(name="d", selection_group1="resSeq 2 and not water", selection_group2="resid 0")
+    if consumer == "restraint":
+        restraints[0].update(selection, target_distance_nm=0.4)
+        with pytest.raises(DistanceRestraintError, match="1 bare-ion"):
+            load_distance_restraints(system=system, topology=topology, distance_restraints=restraints,
+                                     is_periodic=True)
+    elif consumer == "cv":
+        analysis = md.Topology.from_openmm(topology)
+        assert list(analysis.select(selection["selection_group1"])) == [2, 3, 4]
+        with pytest.raises(CVError, match="1 bare-ion"):
+            compile_cvs([dict(selection, type="distance")], analysis)
+    else:
+        assert select_restraint_atoms(topology, consumer)["atom_indices"] == [0, 3]
+
+
+def test_ion_alias_with_multiple_atoms_is_still_a_ligand():
+    import mdtraj as md
+
+    from mdclaw.analyze.cv import compile_cvs
+
+    topology, _, restraints = _distance_restraint_fixture()
+    ligand = _add_component(topology, "CO2", [("C", element.carbon), ("O1", element.oxygen),
+                                              ("O2", element.oxygen)])
+    spec = dict(name="d", selection_group1="resid 2", selection_group2="resid 0")
+    restraints[0].update(spec)
+    resolve_centroid_groups(topology, restraints)
+    cv, = compile_cvs([dict(spec, type="distance")], md.Topology.from_openmm(topology))
+    assert list(cv.g1) == ligand
+    assert select_restraint_atoms(topology, "solute_heavy")["atom_indices"] == [0, 3, *ligand]

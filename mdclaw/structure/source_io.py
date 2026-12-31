@@ -1,9 +1,12 @@
 """Shared format detection and coordinate input for source consumers."""
 
+import math
 import re
 from pathlib import Path
 
-from mdclaw.chemistry_constants import bare_ion_template_request
+from mdclaw.chemistry_constants import (
+    BARE_ION_CHARGES, bare_ion_template_request, ion_element_symbol, pdb_formal_charge,
+)
 
 
 def source_format(path: Path) -> str:
@@ -46,13 +49,16 @@ def distinguish_source_partitions(structure) -> None:
         structure.setup_entities()
 
 
-def read_source_structure(path: Path, *, preserve_partitions: bool = False, index_rows: bool = False):
+def read_source_structure(path: Path, *, preserve_partitions: bool = False, index_rows: bool = False,
+                          preserve_ion_positions: bool = False):
     """Return a structure and its optional CIF block for sequence and charge lookup.
 
     Build residues within TER and label partitions first. Gemmi can merge
     equal author residue IDs into a single residue if it sees the author
     chain first. Use index_rows to keep the one-based CIF row as the atom
     serial for transformations that must recover the original fields.
+    Source conversion preserves alternatives. All physical consumers use
+    the same ion positions before identifying components and contacts.
     """
     import gemmi
 
@@ -60,10 +66,10 @@ def read_source_structure(path: Path, *, preserve_partitions: bool = False, inde
 
     if source_format(path) == "cif":
         block = gemmi.cif.read(str(path))[0]
-        structure = read_source_cif(block, index_rows=index_rows)
+        structure = read_source_cif(block, index_rows=index_rows, preserve_ion_positions=preserve_ion_positions)
     else:
         block = None
-        structure = read_source_pdb(path, split_chain_on_ter=True)
+        structure = read_source_pdb(path, split_chain_on_ter=True, preserve_ion_positions=preserve_ion_positions)
     if not preserve_partitions:
         distinguish_source_partitions(structure)
         structure.merge_chain_parts()
@@ -104,7 +110,7 @@ def _cif_charge_fields(block) -> tuple[dict[int, str], dict[int, str]]:
     return edits, flags
 
 
-def _make_cif_structure(block, *, index_rows: bool):
+def _make_cif_structure(block, *, index_rows: bool, preserve_ion_positions: bool):
     """Preserve charge flags on individual atoms, including across model selection."""
     import gemmi
 
@@ -118,7 +124,9 @@ def _make_cif_structure(block, *, index_rows: bool):
             charges[i - 1] = value
         if not index_rows:
             structure = gemmi.make_structure_from_block(block)
-            if not flags:
+            if not flags and (preserve_ion_positions or not any(
+                len(res) > 1 and is_ion_site(res) for model in structure for chain in model for res in chain
+            )):
                 return structure
         # The input can reuse atom IDs, and Gemmi may reorder sites. A
         # parallel read with row numbers gives an unambiguous assignment.
@@ -136,16 +144,17 @@ def _make_cif_structure(block, *, index_rows: bool):
             charges[i - 1] = value
     if index_rows:
         structure = rows
-        if not flags:
-            return structure
-    for model, row_model in zip(structure, rows, strict=True):
-        for site, row in zip(model.all(), row_model.all(), strict=True):
-            if row.atom.serial in flags:
-                site.atom.flag = flags[row.atom.serial]
+    if flags:
+        for model, row_model in zip(structure, rows, strict=True):
+            for site, row in zip(model.all(), row_model.all(), strict=True):
+                if row.atom.serial in flags:
+                    site.atom.flag = flags[row.atom.serial]
+    if not preserve_ion_positions:
+        _select_cif_ion_positions(structure, rows, block)
     return structure
 
 
-def read_source_cif(block, *, index_rows: bool = False):
+def read_source_cif(block, *, index_rows: bool = False, preserve_ion_positions: bool = False):
     """Partition by both chain IDs so Gemmi cannot pool distinct label sites."""
     import gemmi
 
@@ -160,7 +169,7 @@ def read_source_cif(block, *, index_rows: bool = False):
             chains[key] = str(len(chains))
         authors[row] = chains[key]
     try:
-        structure = _make_cif_structure(block, index_rows=index_rows)
+        structure = _make_cif_structure(block, index_rows=index_rows, preserve_ion_positions=preserve_ion_positions)
     finally:
         for row, author in enumerate(original):
             authors[row] = author
@@ -187,7 +196,7 @@ def is_ion_site(residue) -> bool:
     """Multiple positions of one monatomic ion remain one site for validation."""
     # Some aliases also name molecules (e.g. CO2). Resolve the template
     # only after checking that the entire residue represents a single atom.
-    return len({atom.name for atom in residue}) == 1 and bare_ion_template_request(residue.name) is not None
+    return bare_ion_template_request(residue.name) is not None and len({atom.name for atom in residue}) == 1
 
 
 def ambiguous_ion_altlocs(labels: tuple[str, ...]) -> bool:
@@ -195,14 +204,116 @@ def ambiguous_ion_altlocs(labels: tuple[str, ...]) -> bool:
     return len(labels) > 1 and (len(labels) != len(set(labels)) or any(not s.strip("\0 ") for s in labels))
 
 
+def cif_quality_value(column, row: int) -> float | None:
+    """Read the deposited number, without inventing a value for unknown quality."""
+    import gemmi
+
+    if not column:
+        return None
+    # CIF permits a parenthesized standard uncertainty after the number.
+    value = gemmi.cif.as_string(column[row - 1]).partition("(")[0]
+    if not value:
+        return None
+    number = float(value)
+    return number if math.isfinite(number) else None
+
+
+def position_quality(occ: float | None, b: float | None) -> tuple[float, float]:
+    """Known positive occupancy wins. At equal occupancy prefer measured, lower B."""
+    return (-occ if occ is not None else 0.0, b if b is not None else math.inf)
+
+
+def _conflicting_ion_records(residue) -> bool:
+    """A positional choice cannot decide an atom's element or oxidation state."""
+    expected = BARE_ION_CHARGES.get(bare_ion_template_request(residue.name))
+    return (len({atom.element.name for atom in residue}) > 1
+            or any(atom.flag in {"!", "0"} or atom.charge not in (0, expected) for atom in residue))
+
+
+def pdb_ion_element(line: str) -> str:
+    """For a monatomic ion, a missing element can be supplied by its atom name."""
+    declared = line[76:78].strip().capitalize()
+    if declared:
+        return declared
+    name = bare_ion_template_request(line[12:16])
+    return ion_element_symbol(name) if name else ""
+
+
+def select_pdb_ion_positions(lines: list[str], *, clear_altloc: bool = True) -> bool:
+    """Keep one position per ion, leaving ambiguous input visible to validation."""
+    from mdclaw.structure.pdb_utils import _pdb_residue_blocks
+
+    def quality(i):
+        line = lines[i]
+        occ, b = line[54:60].strip(), line[60:66].strip()
+        return (*position_quality(float(occ) if occ else None, float(b) if b else None), line[16])
+
+    if not any(line.startswith(("ATOM  ", "HETATM")) and line[16:17].strip() for line in lines):
+        return False
+    changed = False
+    # A model boundary also ends a site, even with no TER between models.
+    records = ["TER" if line.startswith(("MODEL ", "ENDMDL")) else line for line in lines]
+    for block in _pdb_residue_blocks(records):
+        name = bare_ion_template_request(lines[block[0]][17:21])
+        if not name:
+            continue
+        if len({lines[i][12:16].strip() for i in block}) != 1:
+            continue
+        labels = tuple(lines[i][16:17] for i in block)
+        if ambiguous_ion_altlocs(labels) or not any(label.strip() for label in labels):
+            continue
+        if any(pdb_ion_element(lines[i]) not in ("", ion_element_symbol(name)) for i in block):
+            continue
+        try:
+            if any(pdb_formal_charge(lines[i][78:80]) not in (None, BARE_ION_CHARGES.get(name)) for i in block):
+                continue
+            best = min(block, key=quality)
+        except ValueError:
+            continue  # Do not remove a malformed declaration before validation.
+        for i in block:
+            if i != best:
+                lines[i] = ""
+            elif clear_altloc:
+                line = lines[i][:16] + " " + lines[i][17:]
+                # Without the element columns OpenMM can read CU as carbon.
+                if not line[76:78].strip() and (symbol := pdb_ion_element(line)):
+                    body = line.rstrip("\r\n")
+                    line = f"{body[:76]:<76}{symbol.upper():>2}{body[78:]}{line[len(body):]}"
+                lines[i] = line
+        changed = True
+    return changed
+
+
+def _select_cif_ion_positions(structure, rows, block) -> None:
+    """Rank alternate positions before Gemmi's rounded occupancies enter prep."""
+    occupancy = block.find_values("_atom_site.occupancy")
+    b_iso = block.find_values("_atom_site.B_iso_or_equiv")
+    for model, row_model in zip(structure, rows, strict=True):
+        for chain, row_chain in zip(model, row_model, strict=True):
+            for residue, row_residue in zip(chain, row_chain, strict=True):
+                if len(residue) < 2 or not is_ion_site(residue):
+                    continue
+                labels = tuple(atom.altloc for atom in residue)
+                if ambiguous_ion_altlocs(labels) or _conflicting_ion_records(residue):
+                    continue  # All records must reach the duplicate check.
+                best = min(
+                    row_residue,
+                    key=lambda a: (*position_quality(cif_quality_value(occupancy, a.serial),
+                                                     cif_quality_value(b_iso, a.serial)), a.altloc),
+                ).altloc
+                for i in reversed(range(len(residue))):
+                    if labels[i] != best:
+                        del residue[i]
+
+
 def solute_altlocs(residue) -> tuple[str, ...]:
     """Use the same solute positions during splitting and water clash checks."""
     if not is_ion_site(residue):
         return ("\0", " ", "", "A")
     labels = tuple(atom.altloc for atom in residue)
-    if ambiguous_ion_altlocs(labels):
+    if ambiguous_ion_altlocs(labels) or _conflicting_ion_records(residue):
         # Do not hide duplicate records by selecting one as a conformer.
         # The ion validator will refuse them if this component is retained.
         return labels
-    best = min(residue, key=lambda atom: (-atom.occ, atom.b_iso, atom.altloc))
+    best = min(residue, key=lambda atom: (*position_quality(atom.occ, atom.b_iso), atom.altloc))
     return (best.altloc,)

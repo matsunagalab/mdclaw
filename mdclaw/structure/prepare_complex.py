@@ -70,7 +70,7 @@ from mdclaw.structure.clean_protein import (  # noqa: E402
 from mdclaw.structure.disulfide import _merge_disulfide_pairs, _reconcile_cyx_cys_in_pdb  # noqa: E402
 from mdclaw.structure.merge import _build_nucleic_residue_mapping, _build_residue_mapping_for_type, _enrich_chain_identity_map, _index_prepared_component_sources, merge_structures  # noqa: E402
 from mdclaw.structure.pdb_utils import _apply_component_disposition_to_split_result, _component_disposition_payload, _normalize_prepare_solvent_type  # noqa: E402
-from mdclaw.structure.phosphorylation import _build_source_to_merged_chain_map, _build_source_to_topology_index_map, _remap_detected_ptm_chains, _remap_disulfide_chains, _remap_histidine_state_chains, _remap_protonation_state_chains, _resolve_source_site_mapping  # noqa: E402
+from mdclaw.structure.phosphorylation import _build_source_to_merged_chain_map, _build_source_to_topology_index_map, _remap_detected_ptm_chains, _remap_disulfide_chains, _remap_histidine_state_chains, _resolve_source_site_mapping  # noqa: E402
 from mdclaw.structure.protonation import _normalize_protonation_state_overrides  # noqa: E402
 from mdclaw.structure.source_io import read_source_structure  # noqa: E402
 from mdclaw.structure.split import _inspect_molecules_impl, _split_listed_ids, split_molecules  # noqa: E402
@@ -860,18 +860,18 @@ def _prepare_complex_initial_result(job_id: str, structure_file: Optional[str]) 
     }
 
 
-def _metal_donor_in_component(donor, component):
-    """Match an observed donor to its split label and exact selected residue.
+def _source_site_in_component(site, component):
+    """Match an observed site to its split label and exact selected residue.
 
     Split records the selected polymer rows for cropped components, so this
     also handles insertion codes and residues out of author-number order.
     """
-    if donor["source_label_asym_id"] != component["chain_id"]:
+    if site["source_label_asym_id"] != component["chain_id"]:
         return False
     identity = component.get("residue_identity")
     if identity is None:
         return True
-    return any(row["number"] == int(donor["resnum"]) and row["icode"] == donor["icode"]
+    return any(row["number"] == int(site["resnum"]) and row["icode"] == site.get("icode", "")
                for row in identity["residues"])
 
 
@@ -928,7 +928,7 @@ def _drop_detections_outside_ranges(result, split_result, disulfide_bonds, metal
     components = split_result.get("chain_file_info") or []
     for site in metal_sites:
         outside = [item for item in site["ligands"]
-                   if not any(_metal_donor_in_component(item, info) for info in components)]
+                   if not any(_source_site_in_component(item, info) for info in components)]
         if not outside:
             kept_sites.append(site)
         else:
@@ -1556,33 +1556,119 @@ def _window_for_component(split_result, chain_info):
 
 
 def _states_for_chain(states, author_chain, chain_id, window=None):
-    """The protonation records that belong to one split protein file.
+    """Select full source ids inside the requested build windows, including gaps."""
+    names = {str(value).strip() for value in (author_chain, chain_id) if value}
+    return [site for site in states or []
+            if site["chain"] in names and (window is None or any(
+                lo <= int(site["resnum"]) <= hi for lo, hi in window))] or None
 
-    Cleaning runs per chain, on a file containing only that chain, and
-    ``_apply_protonation_states_with_modeller`` fails the whole node when a
-    record names a residue the file does not hold.  Passing the whole list to
-    every chain therefore turns any multi-chain assignment into a failure -- and
-    metal-site assignment produces one whenever a homo-oligomer has a site in
-    each copy.  Records whose chain does not match are dropped rather than
-    failed: they could never have applied to this file.
+
+def _requested_protonation_sites(protonation_states, histidine_states, analysis):
+    """Resolve direct and legacy inputs before reserving any specific residues."""
+    if not protonation_states and not histidine_states and analysis:
+        protonation_states = analysis.get("protonation_states")
+        if not protonation_states:
+            protonation_states = [
+                site for site in analysis.get("histidine_states") or []
+                if site.get("chain") and site.get("resnum") is not None and site.get("state")
+            ]
+    return _normalize_protonation_state_overrides(
+        protonation_states=protonation_states,
+        histidine_states=dict(histidine_states) if histidine_states else None,
+    )
+
+
+def _split_chain_id(info):
+    """The on-disk chain of one already selected split component."""
+    return (info.get("author_chain", info.get("chain_id")) or "A")[:1]
+
+
+def _route_protonation_sites(sites, split_result):
+    """Resolve each override once, before any one-character PDB conversion.
+
+    An exact author or label id takes precedence over a shortened author id.
+    An ambiguous key must never suppress metal coordination in another copy.
     """
-    if not states:
-        return states
-    wanted = {str(value).strip() for value in (author_chain, chain_id) if value}
-    # The split writes PDB, whose chain column is one character wide, so a
-    # multi-letter author chain (7QVK's "BBB") reaches the file as "B". A record
-    # written in author space would then match nothing and fail the whole chain
-    # on "target not found", so the truncation is accepted here too.
-    wanted |= {name[:1] for name in wanted if name}
-    matching = [state for state in states
-                if str(state.get("chain", "")).strip() in wanted
-                or str(state.get("chain", "")).strip()[:1] in wanted]
-    # Separate ranges may retain the same chain name. Route by the declared
-    # build window, not observed atoms: missing residues can still be rebuilt.
-    if window is not None:
-        matching = [state for state in matching if any(
-            start <= int(state["resnum"]) <= end for start, end in window)]
-    return matching or None
+    routed = {path: [] for path in split_result.get("protein_files") or []}
+    if not sites:
+        return routed
+    infos = {info["file"]: info for info in split_result.get("chain_file_info") or []
+             if info.get("file") in routed}
+    windows = {path: _window_for_component(split_result, info) for path, info in infos.items()}
+    names = {}
+    short_names = {}
+    for path, info in infos.items():
+        for name in {info.get("author_chain"), info.get("chain_id")}:
+            if name:
+                names.setdefault(name, []).append(path)
+        short_names.setdefault(_split_chain_id(info), []).append(path)
+    for site in sites:
+        name = site["chain"]
+        # A known name outside its selected range must not fall through to a
+        # different copy with the same PDB prefix.
+        candidates = names.get(name, short_names.get(name, []))
+        matches = [path for path in candidates if _states_for_chain(
+            [site], name, None, windows[path])]
+        if len(matches) != 1:
+            held = []
+            for path in matches or infos:
+                info = infos[path]
+                author, label = info.get("author_chain"), info.get("chain_id")
+                window = windows[path]
+                held.append(f"{author or label}" + (f" (label {label})" if label and label != author else "")
+                            + (" " + ",".join(f"{lo}-{hi}" for lo, hi in window) if window else ""))
+            issue = "ambiguous" if matches else "not in any selected protein component"
+            raise ValueError(
+                f"Protonation target {issue}: {site['chain']}:{site['resnum']}{site['icode']}"
+                f"; the selected protein components are {', '.join(held) or 'none'}")
+        path = matches[0]
+        routed[path].append({**site, "chain": _split_chain_id(infos[path])})
+    # A caller may name the same site via both the label and the author id.
+    return {path: _normalize_protonation_state_overrides(entries) for path, entries in routed.items()}
+
+
+def _merged_protonation_records(proteins, merge_result, metal_by_file):
+    """Attach each clean result to its own merged chain before aggregation.
+
+    The split PDB chain and author chain may both be shared by other copies.
+    Only the cleaned file identifies the exact component that supplied a state.
+    """
+    merged = merge_result.get("chain_mapping") or {}
+    topology_indices = {entry["source_file"]: entry["topology_chain_index"]
+                        for entry in merge_result.get("chain_mapping_entries") or []
+                        if entry.get("source_file") and entry.get("topology_chain_index") is not None}
+    for protein in proteins:
+        output = protein.get("output_file")
+        chain = next(iter((merged.get(output) or {}).values()), None)
+        author = protein.get("author_chain")
+        label = protein.get("chain_id")
+        identity = {"source_label_asym_id": label}
+        if chain:
+            identity["chain"] = chain
+            if author != chain:
+                identity["original_chain"] = author
+            if output in topology_indices:
+                identity["topology_chain_index"] = topology_indices[output]
+        auto = set()
+        for site in metal_by_file.get(protein.get("input_file"), []):
+            site.update(identity, source="auto_detected", override_origin="metal_site")
+            auto.add((site["resnum"], site["icode"], site["state"]))
+        prov = protein.get("provenance") or {}
+        states = protein.get("protonation_states") or prov.get("protonation_states")
+        if states:
+            records = []
+            for record in states:
+                entry = {**record, **identity}
+                if (str(entry["resnum"]), entry.get("icode") or "", entry["state"]) in auto:
+                    entry.update(source="auto_detected", override_origin="metal_site")
+                records.append(entry)
+            protein["protonation_states"] = prov["protonation_states"] = records
+        his = protein.get("histidine_states") or prov.get("histidine_states")
+        if chain and his:
+            mapped = _remap_histidine_state_chains(his, {_split_chain_id(protein): chain})
+            protein["histidine_states"] = prov["histidine_states"] = mapped
+        protein["provenance"] = prov
+
 
 def _node_relative_artifact(path, artifacts_dir, fallback_rel: str) -> str:
     """``artifacts/<...>`` for a file under the node's artifacts directory.
@@ -2286,7 +2372,7 @@ def prepare_complex(
         # whether to add the matching ``amber/phosaa*.xml`` to the
         # ``openmmforcefields.SystemGenerator`` bundle.
         from mdclaw.research.inspection import detect_ptm_sites
-        detected_ptm_residues = detect_ptm_sites(str(structure_file))
+        detected_ptm_residues = detect_ptm_sites(str(structure_file), include_labels=True)
 
         # Token optimization: Store only essential inspection info (not full chains/entities)
         result["inspection"] = {
@@ -2395,10 +2481,8 @@ def prepare_complex(
         # anything else) is refused here, with the node still pending, rather
         # than after the split.
         try:
-            _normalize_protonation_state_overrides(
-                protonation_states=protonation_states,
-                histidine_states=dict(histidine_states) if histidine_states else None,
-            )
+            requested_sites = _requested_protonation_sites(
+                protonation_states, histidine_states, structure_analysis if process_proteins else None)
         except (TypeError, ValueError) as exc:
             result["errors"].append(str(exc))
             result["code"] = "invalid_protonation_state"
@@ -2763,46 +2847,17 @@ def prepare_complex(
                     lone, reason="is selected as a one-residue protein chain")
                 return _refused(result)
 
-        # A protonation state for a residue no selected protein component
-        # holds is refused by the per-component routing after the split; the
-        # routing is decided by the split alone, so it is decided here
-        # (021_antibody_3eoa, campaign v2: "B:6" on a selection that held no
-        # chain B sealed a prep node).
-        if protonation_states or histidine_states:
-            try:
-                requested_sites = _normalize_protonation_state_overrides(
-                    protonation_states=protonation_states,
-                    histidine_states=dict(histidine_states) if histidine_states else None,
-                )
-            except (TypeError, ValueError):
-                requested_sites = []          # refused above, before the split
-            infos = {info.get("file"): info for info in split_result.get("chain_file_info", []) or []}
-            routed = [
-                _states_for_chain(requested_sites, infos.get(path, {}).get("author_chain"),
-                                  infos.get(path, {}).get("chain_id"),
-                                  _window_for_component(split_result, infos.get(path, {}))) or []
-                for path in split_result.get("protein_files", []) or []
-            ]
-            outside = [site for site in requested_sites
-                       if not any(site in states for states in routed)]
-            if outside:
-                held = []
-                for path in split_result.get("protein_files", []) or []:
-                    info = infos.get(path, {})
-                    author, label = info.get("author_chain"), info.get("chain_id")
-                    window = _window_for_component(split_result, info)
-                    held.append(f"{author}" + (f" (label {label})" if label and label != author else "")
-                                + (" " + ",".join(f"{lo}-{hi}" for lo, hi in window) if window else ""))
-                result["errors"].append(
-                    "Protonation target not in any selected protein component: "
-                    + ", ".join(f"{s['chain']}:{s['resnum']}{s['icode'] or ''}" for s in outside)
-                    + f"; the selected protein components are {', '.join(held) or 'none'}")
-                result["code"] = "invalid_protonation_state"
-                result["hints"] = [
-                    "Key protonation states by <chain>:<resnum> of a selected protein chain "
-                    "inside its requested range, or drop the entry.",
-                ]
-                return _refused(result)
+        # Refuse unknown or ambiguous sites before the node begins. Reuse the
+        # very same component assignments when applying metal and caller states.
+        try:
+            explicit_by_file = _route_protonation_sites(requested_sites, split_result)
+        except ValueError as exc:
+            result["errors"].append(str(exc))
+            result["code"] = "invalid_protonation_state"
+            result["next_action"] = (
+                "Use a unique full chain label and residue number inside the selected "
+                "protein range, or drop the entry and retry this prep node.")
+            return _refused(result)
 
         # A cap stands in for the rest of a chain; on the polymer's own end
         # there is no rest, so a cap there changes the molecule.
@@ -2989,16 +3044,11 @@ def prepare_complex(
         # Declared before the protein branch: the merge below verifies these
         # whether or not this structure has any protein at all.
         sa_disulfide_pairs = None
+        metal_by_file = {}
 
         # Step 3: Process proteins
         if process_proteins and split_result.get("protein_files"):
             logger.info(f"Step 3: Processing {len(split_result['protein_files'])} protein(s)...")
-
-            # Assemble the disulfide + histidine override lists that the
-            # per-chain clean_protein step actually consumes. Precedence is
-            # direct CLI args > structure_analysis > auto-detect.
-            sa_histidine_states = None
-            sa_protonation_states = None
 
             if disulfide_pairs is not None:
                 # Convert user's nested cys1/cys2 schema into the flat shape
@@ -3006,27 +3056,6 @@ def prepare_complex(
                 # disulfide formation in cleaning too.
                 sa_disulfide_pairs = flatten_disulfide_pairs(disulfide_pairs)
                 logger.info(f"User override: {len(sa_disulfide_pairs)} disulfide pair(s)")
-
-            if histidine_states:
-                sa_histidine_states = dict(histidine_states)
-                logger.info(f"User override: {len(sa_histidine_states)} histidine state(s)")
-
-            if protonation_states:
-                try:
-                    sa_protonation_states = _normalize_protonation_state_overrides(
-                        protonation_states=protonation_states,
-                        histidine_states=sa_histidine_states,
-                    )
-                    # The generic protonation list subsumes legacy HIS overrides.
-                    sa_histidine_states = None
-                except ValueError as exc:
-                    result["errors"].append(str(exc))
-                    result["code"] = "invalid_protonation_state"
-                    result["overall_status"] = "failed"
-                    return result
-                logger.info(
-                    f"User override: {len(sa_protonation_states)} residue protonation state(s)"
-                )
 
             if structure_analysis:
                 # Extract disulfide bonds only if no direct override
@@ -3047,70 +3076,21 @@ def prepare_complex(
                         ]
                         logger.info(f"Using {len(sa_disulfide_pairs)} pre-defined disulfide pair(s)")
 
-                # Extract generic protonation states if no direct override.
-                if (
-                    sa_protonation_states is None
-                    and sa_histidine_states is None
-                    and structure_analysis.get("protonation_states")
-                ):
-                    try:
-                        sa_protonation_states = _normalize_protonation_state_overrides(
-                            protonation_states=structure_analysis.get("protonation_states"),
-                        )
-                    except ValueError as exc:
-                        result["errors"].append(str(exc))
-                        result["code"] = "invalid_protonation_state"
-                        result["overall_status"] = "failed"
-                        return result
-                    logger.info(
-                        f"Using {len(sa_protonation_states)} pre-defined residue protonation state(s)"
-                    )
-
-                # Extract histidine states only if no generic/direct override
-                if sa_histidine_states is None and sa_protonation_states is None:
-                    sa_histidine_list = structure_analysis.get("histidine_states", [])
-                    if sa_histidine_list:
-                        sa_histidine_states = {}
-                        for his in sa_histidine_list:
-                            chain = his.get("chain")
-                            resnum = his.get("resnum")
-                            state = his.get("state")
-                            if chain and resnum and state:
-                                sa_histidine_states[f"{chain}:{resnum}"] = state
-                        logger.info(f"Using {len(sa_histidine_states)} pre-defined histidine state(s)")
-
-            # Normalize caller choices first. Metal-derived states carry a
-            # source label that the author-keyed override parser would erase.
-            # Route them to the specific split component before combining.
-            try:
-                requested_states = _normalize_protonation_state_overrides(
-                    protonation_states=sa_protonation_states,
-                    histidine_states=sa_histidine_states,
-                )
-                states_by_file = {}
-                for protein_file in split_result["protein_files"]:
-                    info = chain_info_by_file.get(protein_file, {})
-                    explicit = _states_for_chain(
-                        requested_states, info.get("author_chain"),
-                        info.get("chain_id"), _window_for_component(split_result, info)) or []
-                    spoken_for = {(state["resnum"], state["icode"]) for state in explicit}
-                    pending = [state for state in metal_protonation_states
-                               if _metal_donor_in_component(state, info)
-                               and (state["resnum"], state["icode"]) not in spoken_for]
-                    if pending:
-                        logger.info(f"Metal coordination: {len(pending)} cysteine(s) assigned CYM in {info['chain_id']}")
-                        result.setdefault("metal_protonation_applied", []).extend(pending)
-                    states_by_file[protein_file] = explicit + pending or None
-                for state in requested_states:
-                    if not any(state in (states or []) for states in states_by_file.values()):
-                        raise ValueError(
-                            f"Protonation target not in any selected protein component: "
-                            f"{state['chain']}:{state['resnum']}:{state['icode']}")
-            except ValueError as exc:
-                result["errors"].append(str(exc))
-                result["code"] = "invalid_protonation_state"
-                result["overall_status"] = "failed"
-                return result
+            states_by_file = {}
+            for protein_file in split_result["protein_files"]:
+                info = chain_info_by_file.get(protein_file, {})
+                explicit = explicit_by_file[protein_file]
+                spoken_for = {(state["resnum"], state["icode"]) for state in explicit}
+                pending = [dict(state) for state in metal_protonation_states
+                           if _source_site_in_component(state, info)
+                           and (state["resnum"], state["icode"]) not in spoken_for]
+                if pending:
+                    logger.info(f"Metal coordination: {len(pending)} cysteine(s) assigned CYM in {info['chain_id']}")
+                    result.setdefault("metal_protonation_applied", []).extend(pending)
+                    metal_by_file[protein_file] = pending
+                states_by_file[protein_file] = explicit + [
+                    {**state, "chain": _split_chain_id(info)} for state in pending
+                ] or None
 
             # Rebuild internal gaps for the whole complex before the per-chain
             # pass. A gap at a chain-chain interface modeled one chain at a time
@@ -3829,18 +3809,9 @@ def prepare_complex(
                             f"  ↳ Wrote glycan_linkages.json ({len(remapped_links)} linkages)"
                         )
 
-                    # Apply merge_structures' chain reassignment to the PTM
-                    # detection list captured before cleaning. Without this,
-                    # `phosphorylate_residues --restore-from-detection` would
-                    # look up the source chain id against merged.pdb's
-                    # reassigned ids and either miss (multi-letter mmCIF
-                    # author chain truncated by split_molecules + reassigned
-                    # by merge_structures) or — worse — silently hit the
-                    # wrong residue.
-                    # merge_structures reassigns chain ids, so every site-keyed
-                    # list captured against the SOURCE chains must be remapped to
-                    # the merged ids before it is used or reported. Build the
-                    # source->merged map once and apply it to PTMs and disulfides.
+                    # Author-keyed records have no assembly copy label.
+                    # Detections carry that label, so resolve their chain and
+                    # topology index through the matching split component.
                     composite_map = _build_source_to_merged_chain_map(
                         chain_file_info=split_result.get("chain_file_info", []),
                         proteins=result.get("proteins", []),
@@ -3851,27 +3822,33 @@ def prepare_complex(
                     # select a chain for site-keyed PTM edits. The topology
                     # chain index never collides — carry it alongside so
                     # phosphorylate_residues targets the right chain block.
+                    label_map = _build_source_to_merged_chain_map(
+                        split_result.get("chain_file_info", []), result.get("proteins", []),
+                        merge_result.get("chain_mapping", {}), by_label=True)
                     chain_index_map = _build_source_to_topology_index_map(
                         chain_file_info=split_result.get("chain_file_info", []),
                         proteins=result.get("proteins", []),
                         chain_mapping_entries=merge_result.get(
                             "chain_mapping_entries", []
                         ),
+                        by_label=True,
                     )
-                    # Stash for the protonation/histidine summary remap below
-                    # (that code runs in a scope where merge_result may be absent).
                     result["_chain_remap_source_to_merged"] = composite_map
                     if detected_ptm_residues:
-                        remapped, dropped = _remap_detected_ptm_chains(
-                            detected_ptm_residues,
-                            composite_map,
-                            chain_index_map,
-                        )
+                        selected, dropped = [], []
+                        for site in detected_ptm_residues:
+                            if any(_source_site_in_component(site, chain_info_by_file[path])
+                                   for path in split_result.get("protein_files", [])):
+                                selected.append(site)
+                            else:
+                                dropped.append(site)
+                        remapped, unmapped = _remap_detected_ptm_chains(
+                            selected, label_map, chain_index_map)
+                        dropped.extend(unmapped)
                         if dropped:
                             result["warnings"].append(
-                                "PTM residue(s) on source chains that did not "
-                                "make it into the merged PDB (likely excluded "
-                                f"by select_chains): {dropped}. They will not "
+                                "PTM residue(s) outside the merged protein selection "
+                                f"(check select_chains and residue_ranges): {dropped}. They will not "
                                 "be available for `phosphorylate_residues "
                                 "--restore-from-detection`."
                             )
@@ -3881,9 +3858,6 @@ def prepare_complex(
                     # (chain, resnum) against the MERGED pdb, so the pair chain
                     # ids must be merged ids (else a chain reassignment makes it
                     # promote/demote the wrong CYS).
-                    label_map = _build_source_to_merged_chain_map(
-                        split_result.get("chain_file_info", []), result.get("proteins", []),
-                        merge_result.get("chain_mapping", {}), by_label=True)
                     if result.get("disulfide_bonds"):
                         _remap_disulfide_chains(
                             result["disulfide_bonds"], composite_map, label_map=label_map
@@ -4111,6 +4085,8 @@ def prepare_complex(
         preparation_summary["disulfide_detection_recorded"] = bool(
             result.get("disulfide_source")
         )
+        _merged_protonation_records(
+            result.get("proteins", []), result.get("merge_result") or {}, metal_by_file)
         for p in result.get("proteins", []):
             prov = p.get("provenance", {})
             if prov:
@@ -4126,22 +4102,7 @@ def prepare_complex(
                             preparation_summary.get("missing_residues_count", 0) + val
                     elif key not in preparation_summary:
                         preparation_summary[key] = val
-        # Remap the aggregated protonation/histidine summaries from SOURCE chain
-        # ids to MERGED ids. The states were correctly APPLIED per-chain before
-        # merge, but reporting them under source chains makes the keys point at
-        # the wrong residue in merged.pdb for any consumer that re-applies them.
         _cmap = result.get("_chain_remap_source_to_merged") or {}
-        if _cmap:
-            if isinstance(preparation_summary.get("protonation_states"), list):
-                _remap_protonation_state_chains(
-                    preparation_summary["protonation_states"], _cmap
-                )
-            if isinstance(preparation_summary.get("histidine_states"), dict):
-                preparation_summary["histidine_states"] = (
-                    _remap_histidine_state_chains(
-                        preparation_summary["histidine_states"], _cmap
-                    )
-                )
         successful_proteins = [p for p in result.get("proteins", []) if p.get("success")]
 
         # Aggregate what happened to missing residues across the chains. This

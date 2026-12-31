@@ -24,6 +24,15 @@ SOLVENT_REGIMES = frozenset({"explicit", "implicit", "vacuum", "membrane"})
 EXECUTION_MODES = frozenset({"autonomous", "human_in_the_loop"})
 
 
+def _solvent_regime(*records: dict, default: str | None = None) -> str | None:
+    """Use the first declared regime, with more specific records first."""
+    for record in records:
+        regime = record.get("solvent_regime")
+        if isinstance(regime, str) and regime in SOLVENT_REGIMES:
+            return regime
+    return default
+
+
 def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 

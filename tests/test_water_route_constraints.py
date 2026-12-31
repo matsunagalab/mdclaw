@@ -212,3 +212,37 @@ def test_keep_waters_spelling_agrees_across_retry_and_execution(tmp_path, fixed)
     result = prepare_complex(**opts, keep_waters="metal_site")
     assert result["success"] and result["keep_waters"] == "metal-site"
     assert result["crystal_waters"]["kept_count"] == 1
+
+
+@pytest.mark.parametrize("regime", ["implicit", "vacuum", "membrane", "explicit"])
+@pytest.mark.parametrize("request_waters", [False, True])
+def test_recorded_plan_without_bootstrap_resolves_prep_route(tmp_path, regime, request_waters):
+    from mdclaw.study import add_study_job, init_study, record_study_plan
+    from tests.test_phosphorylation import _write_ser_pdb
+
+    study = str(tmp_path / "study")
+    plan = {"question": "Test solvent choice", "md_goal": "Check Zn",
+            "jobs": [{"job_id": "main"}], "analysis": [], "decision": {},
+            "solvent_regime": regime}
+    assert init_study(study)["success"]
+    assert record_study_plan(study, plan)["success"]
+    assert add_study_job(study, "main", "jobs/main", create_job_dir=True)["success"]
+    job = str(Path(study) / "jobs/main")
+    src = tmp_path / "source.pdb"
+    _write_ser_pdb(src)
+    src.write_text(src.read_text().replace("END\n", "TER\n") + _atom(8, 101, 12, res="ZN")
+                   + _atom(9, 201, 14.4) + "END\n")
+    source = create_node(job, "source")["node_id"]
+    complete_node(job, source, artifacts={"structure_file": str(src)})
+    node = create_node(job, "prep")["node_id"]
+    result = prepare_complex(job_dir=job, node_id=node, process_proteins=False,
+                             keep_waters="metal-site" if request_waters else None)
+    if request_waters and regime != "explicit":
+        assert result.get("code") == "crystal_waters_route_unsupported"
+        _check_recovery(job, node, result, branch=False)
+        assert "--keep-waters none" in result["next_action"]
+        return
+    assert result["success"], result.get("errors")
+    assert result["crystal_waters"]["kept_count"] == (1 if regime == "explicit" else 0)
+    assert result["solvent_type"] == ("explicit" if regime == "membrane" else regime)
+    assert bool(result["retained_ion_files"]) == (regime != "implicit")

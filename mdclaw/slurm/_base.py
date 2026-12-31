@@ -196,6 +196,7 @@ _SLURM_SUBMISSION_INTENT_KEYS = (
     "slurm_submission_wait_seconds",
     # What check_job needs to adopt a job whose sbatch answer was lost.
     "slurm_submission_job_name",
+    "slurm_submission_batch_nodes",
     "slurm_submission_script_file",
     "slurm_submission_stdout_log",
     "slurm_submission_stderr_log",

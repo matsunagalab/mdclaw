@@ -19,6 +19,7 @@ from mdclaw.study._base import (
     _load_study,
     _now_iso,
     _resolve_study_dir,
+    _solvent_regime,
     _study_plan_path,
     logger,
 )
@@ -422,12 +423,7 @@ def bootstrap_md_workflow(
                 result["warnings"].extend(plan_result.get("warnings", []))
                 return result
 
-        stored_solvent_regime = stored_plan.get("solvent_regime")
-        effective_solvent_regime = (
-            stored_solvent_regime
-            if stored_solvent_regime in SOLVENT_REGIMES
-            else solvent_regime
-        )
+        effective_solvent_regime = _solvent_regime(stored_plan, default=solvent_regime)
 
         job_dir_rel = f"jobs/{safe_job_id}"
         job_dir = (sd / job_dir_rel).resolve()

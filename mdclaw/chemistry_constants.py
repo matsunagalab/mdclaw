@@ -346,6 +346,16 @@ def bare_ion_template_request(resname: str) -> str | None:
     return canonical
 
 
+def is_bare_ion_residue(resname: str, atom_count: int) -> bool:
+    """Classify a complete residue using the same aliases as ion preparation.
+
+    Only a single atom can be a bare ion. Charged names such as Cl- and
+    valence aliases such as MG2 survive PDB export, while some aliases (CO2)
+    can also be the names of multi-atom ligands.
+    """
+    return atom_count == 1 and bare_ion_template_request(resname) is not None
+
+
 def is_standard_bare_ion_resname(resname: str) -> bool:
     """Return True for residue names covered by standard water-ion XMLs."""
     return str(resname or "").strip().upper() in STANDARD_BARE_ION_RESNAME_KEYS

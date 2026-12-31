@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import json
 import math
-import subprocess
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -33,11 +32,9 @@ from mdclaw._common import (
     guardrail_messages,
     get_timeout,
     split_guardrail_results,
-    tail_for_agent,
 )
 
 from mdclaw.slurm import _base
-from mdclaw.slurm._base import _SUBMITTED_BATCH_JOB_RE
 from mdclaw.slurm.config import (
     container_bind_error,
     ensure_gpu_passthrough,
@@ -59,13 +56,15 @@ from mdclaw.slurm.config import (
 )
 from mdclaw.slurm.node_sync import (
     _clear_slurm_submission_intent,
+    _mps_job_log_paths,
     _reserve_slurm_submission_on_node,
     _rollback_slurm_stamp_on_node,
     _stamp_slurm_on_node,
     _try_scancel_submitted_job,
+    submission_marker,
 )
 from mdclaw.slurm.sbatch import _generate_mps_sbatch_script, _mps_task_log_paths
-from mdclaw.slurm.submit import _check_container_command, preflight_tasks, tasks_path_error
+from mdclaw.slurm.submit import _check_container_command, _submit_sbatch, preflight_tasks, tasks_path_error
 from mdclaw.slurm.tracker import _append_job_record
 
 
@@ -364,8 +363,7 @@ def submit_mps_job(
                 ),
             }
 
-    stdout_log = str(out_dir / f"{job_name}_%j.out")
-    stderr_log = str(out_dir / f"{job_name}_%j.err")
+    stdout_log, stderr_log = _mps_job_log_paths(out_dir, job_name)
     result["stdout_log"] = stdout_log
     result["stderr_log"] = stderr_log
 
@@ -408,7 +406,9 @@ def submit_mps_job(
     if uncontained:
         result.setdefault("warnings", []).append(uncontained)
 
+    intent_id = uuid.uuid4().hex
     sbatch_content = _generate_mps_sbatch_script(
+        comment=submission_marker(intent_id),
         tasks=normalized_tasks,
         job_name=job_name,
         partition=partition,
@@ -439,13 +439,19 @@ def submit_mps_job(
     # reach. Keep their intents until every tracked node has been registered.
     leaders: list[tuple[str, str, str, str]] = []
     followers: list[tuple[str, str, str, str]] = []
-    intent_group = uuid.uuid4().hex
     for idx, task in enumerate(normalized_tasks):
         members = tasks[idx].get("batch_node_ids", [task["node_id"]])
+        task_stdout, task_stderr = _mps_task_log_paths(str(out_dir), job_name, idx)
         for offset, nid in enumerate(members):
-            intent_id = f"{intent_group}:{idx}:{offset}"
             reserve_error, prior_status = _reserve_slurm_submission_on_node(
                 task["job_dir"], nid, intent_id, kind="mps", mps_slot=idx,
+                details={
+                    "slurm_submission_job_name": job_name,
+                    "slurm_submission_script_file": str(script_file),
+                    "slurm_submission_stdout_log": task_stdout,
+                    "slurm_submission_stderr_log": task_stderr,
+                    "slurm_submission_batch_nodes": members if len(members) > 1 else None,
+                },
             )
             if reserve_error:
                 for jd, node, prior_intent, _ in leaders + followers:
@@ -456,12 +462,10 @@ def submit_mps_job(
 
     timeout = get_timeout("slurm")
     try:
-        proc = _base.run_command(["sbatch", str(script_file)], timeout=timeout)
-        m = _SUBMITTED_BATCH_JOB_RE.match(proc.stdout)
-        if not m:
-            result["errors"].append(f"Could not parse sbatch output: {proc.stdout}")
+        slurm_job_id = _submit_sbatch(script_file, result, timeout, intent_id,
+                                      [(jd, nid) for jd, nid, _, _ in leaders + followers], group=True)
+        if not slurm_job_id:
             return result
-        slurm_job_id = m.group(1)
         result["slurm_job_id"] = slurm_job_id
         result["stdout_log"] = stdout_log.replace("%j", slurm_job_id)
         result["stderr_log"] = stderr_log.replace("%j", slurm_job_id)
@@ -566,14 +570,10 @@ def submit_mps_job(
             result["warnings"].append(f"Could not save MPS job metadata: {e}")
 
         result["success"] = True
-    except subprocess.CalledProcessError as e:
-        result["errors"].append(
-            f"sbatch failed: {tail_for_agent(e.stderr or e.stdout or str(e))}"
-        )
-    except subprocess.TimeoutExpired:
-        result["errors"].append(f"sbatch timed out after {timeout}s")
     finally:
         release = followers if result["success"] else leaders + followers
+        if result.get("code") == "slurm_submit_uncertain":
+            release = []
         for jd, nid, intent_id, _prior_status in release:
             _clear_slurm_submission_intent(
                 jd, nid, intent_id, submitted_job_id=None if result["success"] else result.get("slurm_job_id"),

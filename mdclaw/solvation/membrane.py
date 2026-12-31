@@ -55,6 +55,7 @@ from mdclaw.solvation.preflight import (
     PATCH_COLD_BUILD_TIME,
     charged_without_ions_result,
     checked_solute_record,
+    SolutePositions,
     estimate_solute_charge,
     in_slurm_job,
     membrane_patch_cache_miss_result,
@@ -2524,12 +2525,14 @@ def embed_in_membrane(
             return fail_node_from_result(job_dir, node_id, blocked)
         return blocked
 
+    solute = SolutePositions(pdb_path)
     if not salt:
         # --no-salt places no ions at all. Campaign agents read it as "no bulk
         # salt" for a "neutralised" request, embedded a +6 to +18 e receptor
         # without counter-ions (v5 010_membrane_6kux: +14 e after a 19-minute
         # embed) and learnt it only from the topology refusal one node later.
-        charge_estimate = estimate_solute_charge(pdb_path, ligand_chemistry)
+        with solute.path() as selected:
+            charge_estimate = estimate_solute_charge(selected, ligand_chemistry)
         result["solute_charge_estimate"] = charge_estimate
         charge = charge_estimate.get("charge")
         if charge_estimate.get("success") and abs(float(charge)) >= 0.5:
@@ -2674,13 +2677,14 @@ def embed_in_membrane(
     # Copy input file to output directory for packmol-memgen
     import shutil
     input_copy = out_dir / pdb_path.name
-    if crystal_waters:
-        cw.drop_residues(pdb_path, input_copy, crystal_waters)
-        result["crystal_waters"] = {"count": 0, "dropped": len(crystal_waters)}
-        result["warnings"].append(
-            f"Left out {len(crystal_waters)} kept crystal water(s) (--drop-crystal-waters)")
-    else:
-        shutil.copy(pdb_path, input_copy)
+    with solute.path() as selected:
+        if crystal_waters:
+            cw.drop_residues(selected, input_copy, crystal_waters)
+            result["crystal_waters"] = {"count": 0, "dropped": len(crystal_waters)}
+            result["warnings"].append(
+                f"Left out {len(crystal_waters)} kept crystal water(s) (--drop-crystal-waters)")
+        else:
+            shutil.copy(selected, input_copy)
 
     # Orient once, here, before any packing backend is chosen. Orientation used
     # to live inside the patch-tile assembler, which meant the packing backend

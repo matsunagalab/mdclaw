@@ -1520,15 +1520,16 @@ def _abandon_node(job_dir: str, node_id: str, reason: Optional[str]) -> dict:
     return {"success": True, "node_id": node_id, "status": "failed", "code": "node_abandoned"}
 
 
-def _release_owner(job_dir: str, node_id: str) -> None:
-    """Stop this process's heartbeat on the node and drop the owner record
-    (the node reached a terminal status)."""
-    from mdclaw.node.owner import clear_owner
+def _release_owner(job_dir: str, node_id: str, *, only_ours: bool = False) -> None:
+    """Stop the heartbeat. A mutable node may already have a new owner."""
+    from mdclaw.node.owner import clear_owner, owner_is_this_process, read_owner
 
     beat = _HEARTBEATS.pop((str(Path(job_dir).resolve()), node_id), None)
     if beat is not None:
         beat.stop()
-    clear_owner(job_dir, node_id)
+    with file_lock(Path(job_dir) / "nodes" / node_id / "node.lock"):
+        if not only_ours or owner_is_this_process(read_owner(job_dir, node_id)):
+            clear_owner(job_dir, node_id)
 
 
 def cleared_slurm_job_ids(metadata: dict) -> set[str]:
@@ -1546,7 +1547,7 @@ def slurm_submission_matches(metadata: dict, job_id: str) -> bool:
     recorded = metadata.get("slurm_job_id")
     # Keep legacy tracker-only jobs working, but a deliberate clear
     # disconnects all previous tracker entries until the next stamp.
-    if not recorded and cleared_slurm_job_ids(metadata):
+    if not recorded and (cleared_slurm_job_ids(metadata) or metadata.get("cleared_slurm_intent_id")):
         return False
     if not recorded or not job_id:
         return True
@@ -1556,14 +1557,14 @@ def slurm_submission_matches(metadata: dict, job_id: str) -> bool:
 
 def _claim_node(job_dir: str, node_id: str, *, observe_terminal: bool = False,
                 ended_slurm_job_id: Optional[str] = None, stale_owner: Optional[dict] = None,
-                mps_task: Optional[str] = None) -> bool:
+                mps_task: Optional[str] = None, rounds_owner: Optional[tuple[str, str, str]] = None) -> bool:
     """Claim execution under node.lock. Return whether this call acquired the owner."""
     from mdclaw.node.owner import (
-        OwnerHeartbeat, owner_is_this_process, owner_liveness, read_owner, slurm_execution_id, write_owner,
+        OwnerHeartbeat, owner_is_this_process, owner_record_liveness, read_owner, slurm_execution_id, write_owner,
     )
 
     node_dir = Path(job_dir) / "nodes" / node_id
-    worker = None if ended_slurm_job_id or stale_owner is not None else slurm_execution_id()
+    worker = None if ended_slurm_job_id is not None or stale_owner is not None else slurm_execution_id()
     waiting = False
     if worker:
         metadata = read_node(job_dir, node_id).get("metadata") or {}
@@ -1580,13 +1581,23 @@ def _claim_node(job_dir: str, node_id: str, *, observe_terminal: bool = False,
             if observe_terminal:
                 return False
             raise _sealed_node_error(data)
-        record = read_owner(job_dir, node_id)
+        try:
+            record = read_owner(job_dir, node_id, strict=True)
+        except (OSError, ValueError) as exc:
+            raise NodeAlreadyRunningError(f"Cannot verify the owner of '{node_id}': {exc}") from exc
         ours = owner_is_this_process(record)
+        if rounds_owner and (data.get("status") != "pending" or ours):
+            raise NodeAlreadyRunningError(f"Node '{node_id}' is no longer free to start.")
         # The scheduler knows a job ended before its last heartbeat expires.
         # Recheck both identities under the claim lock: a resubmission between
         # the scheduler observation and this write must not be failed.
         metadata = data.get("metadata") or {}
         submitted = metadata.get("slurm_job_id")
+        if (data.get("status") == "running" and record is None
+                and ended_slurm_job_id is None and not (worker and submitted == worker)):
+            # Only an exact Slurm stamp can explain RUNNING before the first
+            # heartbeat. A missing record is no evidence that an owner died.
+            raise NodeAlreadyRunningError(f"Node '{node_id}' is running without a verifiable owner.")
         # Slurm tracks a packed task by its first segment. Followers are
         # reserved through registration but intentionally stay pending, so
         # a worker that dies leaves them eligible for a fresh submission.
@@ -1597,7 +1608,7 @@ def _claim_node(job_dir: str, node_id: str, *, observe_terminal: bool = False,
             grant = task.get("slurm_job_id")
             # A hand-launched batch may inherit an interactive allocation.
             # A tracked task, including a retired task, needs its own grant.
-            managed = grant or (worker and cleared_slurm_job_ids(task))
+            managed = grant or (worker and (cleared_slurm_job_ids(task) or task.get("cleared_slurm_intent_id")))
             if task.get("slurm_submission_intent_id") or (managed and grant != worker):
                 raise NodeAlreadyRunningError(f"Worker does not own MPS task '{mps_task}'.")
             # The scheduler can mark a leader running before its process
@@ -1609,16 +1620,23 @@ def _claim_node(job_dir: str, node_id: str, *, observe_terminal: bool = False,
             # ended job. Never take over a newer worker of the same job.
             if (data.get("status") != "running" or record != stale_owner
                     or (submitted and str(submitted) != stale_owner.get("slurm_job_id"))
-                    or owner_liveness(job_dir, node_id).get("alive") is not False):
+                    or owner_record_liveness(record).get("alive") is not False):
                 raise NodeAlreadyRunningError(f"Node '{node_id}' no longer has the lost owner.")
             ended_slurm_job_id = submitted
-        if ended_slurm_job_id:
-            if not slurm_submission_matches(metadata, ended_slurm_job_id):
+        if ended_slurm_job_id is not None:
+            # An old tracker without an ID cannot observe a newer named submission.
+            if ((not ended_slurm_job_id and submitted)
+                    or not slurm_submission_matches(metadata, ended_slurm_job_id)):
                 raise NodeAlreadyRunningError(f"Node '{node_id}' belongs to another Slurm submission.")
         elif metadata.get("slurm_submission_intent_id") or (waiting and not submitted and not follower):
             raise NodeAlreadyRunningError(f"Node '{node_id}' has a Slurm submission in progress.")
         elif worker and not submitted and worker in cleared_slurm_job_ids(metadata):
             raise NodeAlreadyRunningError(f"Slurm job {worker} no longer owns node '{node_id}'.")
+        elif worker and not submitted and metadata.get("cleared_slurm_intent_id") and not (
+            (follower and grant == worker)
+            or (ours and record.get("executor") == "mps" and record.get("slurm_job_id") == worker)
+        ):
+            raise NodeAlreadyRunningError(f"Slurm job {worker} has no confirmed grant for '{node_id}'.")
         elif submitted and not (ours and record.get("pid") == os.getpid() and record.get("role") == "slurm_observer"):
             # An array parent can monitor every child. Only the exact task
             # can run the tool or record a preflight refusal on this node.
@@ -1626,9 +1644,9 @@ def _claim_node(job_dir: str, node_id: str, *, observe_terminal: bool = False,
                 raise NodeAlreadyRunningError(f"Node '{node_id}' is reserved for Slurm job {submitted}.")
         owner_ended = bool(ended_slurm_job_id and record and record.get("slurm_job_id")
                            and slurm_submission_matches(record, ended_slurm_job_id))
-        if record is not None and not owner_ended and (not ours or ended_slurm_job_id):
-            liveness = owner_liveness(job_dir, node_id)
-            if liveness.get("alive"):
+        if record is not None and not owner_ended and (not ours or ended_slurm_job_id is not None):
+            liveness = owner_record_liveness(record)
+            if liveness.get("alive") is not False:
                 started = record.get("started_at")
                 raise NodeAlreadyRunningError(
                     f"Node '{node_id}' is already running: {liveness.get('reason')}"
@@ -1638,11 +1656,14 @@ def _claim_node(job_dir: str, node_id: str, *, observe_terminal: bool = False,
         if not ours or owner_ended:
             # The scheduler can seal the node from a host outside the job.
             # Its nested failure recorder runs under this same claim.
-            if mps_task:
+            if rounds_owner:
+                executor, scheme_id, role = rounds_owner
+                write_owner(job_dir, node_id, executor=executor, scheme_id=scheme_id, role=role)
+            elif mps_task:
                 scheme_id = metadata["scheme"]["scheme_id"]
                 write_owner(job_dir, node_id, executor="mps", scheme_id=scheme_id, role="segment")
             else:
-                role = "slurm_observer" if ended_slurm_job_id else "stage"
+                role = "slurm_observer" if ended_slurm_job_id is not None else "stage"
                 write_owner(job_dir, node_id, executor="stage_tool", scheme_id=None, role=role)
             ours = False
     if not ours:
@@ -1656,17 +1677,16 @@ def _claim_node(job_dir: str, node_id: str, *, observe_terminal: bool = False,
 
 @contextmanager
 def _node_reservation(job_dir, node_id, *, observe_terminal=False, ended_slurm_job_id=None, stale_owner=None,
-                      mps_task=None):
+                      mps_task=None, rounds_owner=None):
     """Reserve a node for a guarded write and release only this invocation's claim."""
-    from mdclaw.node.owner import owner_is_this_process, read_owner
-
     acquired = _claim_node(job_dir, node_id, observe_terminal=observe_terminal,
-                           ended_slurm_job_id=ended_slurm_job_id, stale_owner=stale_owner, mps_task=mps_task)
+                           ended_slurm_job_id=ended_slurm_job_id, stale_owner=stale_owner, mps_task=mps_task,
+                           rounds_owner=rounds_owner)
     try:
         yield
     finally:
-        if acquired and owner_is_this_process(read_owner(job_dir, node_id)):
-            _release_owner(job_dir, node_id)
+        if acquired:
+            _release_owner(job_dir, node_id, only_ours=True)
 
 
 def reserve_during_validation(tool=None, *, observe_terminal: bool = False):

@@ -21,6 +21,7 @@ Two executors run the segments:
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import importlib.util
 import inspect
 import json
@@ -34,7 +35,7 @@ from typing import Any, Optional
 from mdclaw._common import setup_logger
 from mdclaw._event import write_event
 from mdclaw.node.io import _read_artifact_from_node, _read_node_json
-from mdclaw.node.owner import STALE_SECONDS, OwnerHeartbeat, clear_owner, write_owner
+from mdclaw.node.owner import STALE_SECONDS
 from mdclaw.rounds.plan import (
     NEXT_ROUND_ARTIFACT,
     first_round_plan,
@@ -357,16 +358,20 @@ class _Driver:
                       code=result.get("code"))
         return result
 
-    def _run_owned(self, node_id: str, role: str, fn, kwargs: dict) -> dict:
-        """Call a tool on a node under an owner record with a heartbeat, so a
-        driver that dies mid-run leaves a stale node rather than a phantom."""
-        write_owner(self.job_dir, node_id, executor=self.executor, scheme_id=self.scheme_id, role=role)
-        heartbeat = OwnerHeartbeat(self.job_dir, node_id).start()
+    @contextmanager
+    def _own_pending(self, node_id: str, role: str):
+        """A pending status may already belong to a worker in preflight."""
+        from mdclaw.node.lifecycle import NodeAlreadyRunningError, NodeSealedError, _node_reservation
+
         try:
+            with _node_reservation(self.job_dir, node_id, rounds_owner=(self.executor, self.scheme_id, role)):
+                yield
+        except (NodeAlreadyRunningError, NodeSealedError) as exc:
+            raise RoundsError(code="rounds_round_in_progress", message=str(exc)) from exc
+
+    def _run_owned(self, node_id: str, role: str, fn, kwargs: dict) -> dict:
+        with self._own_pending(node_id, role):
             return self._call_tool(fn, kwargs, node_id)
-        finally:
-            heartbeat.stop()
-            clear_owner(self.job_dir, node_id)
 
     def _seal_stale(self, records: list[dict], round_index: int) -> int:
         """Seal every running record whose owner is gone (``rounds_owner_lost``)
@@ -706,13 +711,8 @@ class _Driver:
         logger.info("rounds: policy %s <- %s", node_id, " ".join(shlex.quote(c) for c in command))
         # The driver owns the policy node while the launcher runs it, so a
         # driver killed mid-policy leaves a stale node, not an unowned one.
-        write_owner(self.job_dir, node_id, executor=self.executor, scheme_id=self.scheme_id, role="policy")
-        heartbeat = OwnerHeartbeat(self.job_dir, node_id).start()
-        try:
+        with self._own_pending(node_id, "policy"):
             proc = subprocess.run(command, capture_output=True, text=True)
-        finally:
-            heartbeat.stop()
-            clear_owner(self.job_dir, node_id)
         try:
             result = json.loads(proc.stdout) if proc.stdout.strip() else {}
         except ValueError:

@@ -189,6 +189,7 @@ def validate_pdb_ion_identities(path: Path, *, xml_requests: Optional[dict] = No
     outside the Amber catalog for validation against their own templates.
     """
     from mdclaw._common import create_validation_error
+    from mdclaw.structure.source_io import pdb_ion_element
 
     for line, repeated in _monoatomic_records(path):
         name = line[17:21].strip()
@@ -218,6 +219,7 @@ def validate_pdb_ion_identities(path: Path, *, xml_requests: Optional[dict] = No
             }
         canonical = standard_bare_ion_name(name)
         if canonical:
+            element = pdb_ion_element(line)
             symbol = _ion_element_symbol(canonical)
             if (not element or element == symbol) and (charge is None or charge == BARE_ION_CHARGES[canonical]):
                 continue

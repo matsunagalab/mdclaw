@@ -1,7 +1,7 @@
 ---
 title: MDClaw Working Memo
 category: development
-updated: 2026-12-30
+updated: 2026-12-31
 ---
 
 # Working Memo
@@ -13,6 +13,53 @@ add the correction and say what it overturns.
 
 ---
 
+
+## 2026-12-31 — Resolve the eleven findings from the twelfth crystal-water review
+
+We ran the same 103 regression cases on `02ca5636` and the updated branch.
+The baseline failed 89 cases, covering all three P1 and eight P2 findings,
+and passed 14 controls. All 103 passed after the following changes.
+
+- Include virtual-site parents in the connected components used for periodic
+  imaging and recompute virtual sites after setting positions. Keep each
+  water intact during PDB-only imaging. On a Packmol Mg system with 1,537
+  OPC waters, recomputing virtual sites on Reference changed no coordinates,
+  forces or potential energy for Amber or OpenMM. The previous builds moved
+  seven and nine sites by one box length, respectively.
+- Resolve polymer copies, insertion codes and build windows before mapping
+  to PDB chain IDs. Both copies of SEP106 were restored. An override on A2
+  left the Zn-bound cysteine on A1 as CYM. The node and receipt retain the
+  merged site and the origin of each protonation decision.
+- Rank alternate ion and water positions at deposited precision. Validate
+  and select direct-input ions before charge counting and packing. Use the
+  same single-atom ion check for distance restraints and collective variables.
+  Recover the solvent regime from the linked plan when the job lacks a copy.
+- Check ownership under the node lock for both local and batch workers.
+  Retain unresolved submission reservations for single, array and MPS jobs.
+  We exercised delayed starts, lost replies, owner read errors and competing
+  rounds workers locally with simulated scheduler and filesystem faults.
+
+The 217-module non-slow suite produced 4,066 passes, 18 skips, one failure
+and one collection error. The macOS mount-path assertion and the missing
+optional MCP dependency also reproduced on main. The total includes all
+44 local viewer tests and 101 of the regression cases. The two remaining
+regression cases ran Packmol. Five additional slow OPC, FEP and ABFE tests
+passed. Ruff, CLI discovery and the guardrail registry check passed.
+
+The 8FNS PDB and mmCIF inputs agreed on water IDs, alternate locations and
+oxygen positions for the default eight waters and for all 167. We ran the
+OPC workflow twice, first during development and again on the final code.
+Each run used 12-6 and 12-6-4, OpenCL minimization, and 40 ps each of NVT
+and NPT after warmup. The default restraints selected 778 protein heavy
+atoms and four Nd ions. Both runs matched all 36 site observations at
+3.2 Å. Nd 201 through 204 retained 7+2, 7+2, 7+2 and 8+2 protein and
+water oxygens with the original identities at each saved endpoint.
+
+On the final code, the maximum displacement from the expected virtual
+site over 13,816 waters and six saved states was below 0.000007 Å in
+XML and 0.0014 Å in PDB. No site moved more than 0.1 Å on recomputation.
+The saved endpoints cannot establish continuous retention or explain
+the two coordination changes in the earlier run recorded on 2026-12-30.
 
 ## 2026-12-30 — Resolve the thirteen findings from the eleventh crystal-water review
 

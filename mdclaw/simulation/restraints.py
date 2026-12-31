@@ -6,7 +6,7 @@ import re
 from pathlib import Path
 from typing import Any, Optional
 
-from mdclaw.chemistry_constants import is_standard_bare_ion_resname, is_water_residue
+from mdclaw.chemistry_constants import is_bare_ion_residue, is_water_residue
 
 
 RESTRAINT_SELECTIONS = ("solute_heavy", "CA", "backbone", "heavy")
@@ -204,8 +204,7 @@ def resolve_centroid_groups(
             }
             water_count = sum(_is_water(residue) for residue in selected_residues.values())
             ion_count = sum(
-                len(list(residue.atoms())) == 1
-                and is_standard_bare_ion_resname(residue.name.strip())
+                is_bare_ion_residue(residue.name, len(list(residue.atoms())))
                 for residue in selected_residues.values()
             )
             if water_count or ion_count:
@@ -381,13 +380,7 @@ def _is_water(residue) -> bool:
 
 def _is_legacy_solute_atom(atom) -> bool:
     residue = atom.residue
-    resname = residue.name.strip()
-    if _is_water(residue):
-        return False
-    residue_atoms = list(residue.atoms())
-    return not (
-        len(residue_atoms) == 1 and is_standard_bare_ion_resname(resname)
-    )
+    return not _is_water(residue) and not is_bare_ion_residue(residue.name, len(list(residue.atoms())))
 
 
 def _component_label(component: dict[str, Any]) -> str:

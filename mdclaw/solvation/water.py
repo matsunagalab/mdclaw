@@ -44,6 +44,7 @@ from mdclaw.solvation.preflight import (
     box_size_advisory,
     charged_without_ions_result,
     checked_solute_record,
+    SolutePositions,
     elongated_cubic_warning,
     estimate_solute_charge,
     large_system_warning,
@@ -616,10 +617,12 @@ def solvate_structure(
         return fail_node_from_result(job_dir, node_id, {**result, **record["refusal"]})
     kept_waters = recorded_water_keys(record)
 
+    solute = SolutePositions(pdb_path)
     if not salt:
         # --no-salt places no ions at all, and the topology refuses a charged
         # cell (system_net_charge_without_ions) one node later.
-        charge_estimate = estimate_solute_charge(pdb_path, ligand_chemistry)
+        with solute.path() as selected:
+            charge_estimate = estimate_solute_charge(selected, ligand_chemistry)
         result["solute_charge_estimate"] = charge_estimate
         charge = charge_estimate.get("charge")
         if charge_estimate.get("success") and abs(float(charge)) >= 0.5:
@@ -670,21 +673,22 @@ def solvate_structure(
             fallback_dir.mkdir(parents=True, exist_ok=True)
             begin_node(job_dir, node_id)
             output_dir = str(fallback_dir)
-        fallback_result = _solvate_with_openmm(
-            pdb_path=pdb_path,
-            result=result,
-            output_dir=output_dir,
-            output_name=output_name,
-            dist=dist,
-            cubic=cubic,
-            salt=salt,
-            salt_c=salt_c,
-            salt_a=salt_a,
-            saltcon=saltcon,
-            water_model=water_model,
-            subdirectory=not _node_mode,
-            kept_waters=kept_waters,
-        )
+        with solute.path() as selected:
+            fallback_result = _solvate_with_openmm(
+                pdb_path=selected,
+                result=result,
+                output_dir=output_dir,
+                output_name=output_name,
+                dist=dist,
+                cubic=cubic,
+                salt=salt,
+                salt_c=salt_c,
+                salt_a=salt_a,
+                saltcon=saltcon,
+                water_model=water_model,
+                subdirectory=not _node_mode,
+                kept_waters=kept_waters,
+            )
         if _node_mode:
             from mdclaw._node import complete_node, fail_node, update_job_summaries
             if fallback_result.get("success"):
@@ -726,9 +730,10 @@ def solvate_structure(
     # Predict the box before packing: an elongated solute in the default cubic
     # box (79_soluble_1ewf: 179 A per side, ~580k atoms) is cheap to avoid here.
     try:
-        box_advisory = box_size_advisory(
-            pdb_path, dist=dist, cubic=cubic, water_model=water_model,
-        )
+        with solute.path() as selected:
+            box_advisory = box_size_advisory(
+                selected, dist=dist, cubic=cubic, water_model=water_model,
+            )
     except Exception as exc:  # noqa: BLE001 - advisory only
         box_advisory = None
         logger.debug(f"box size advisory unavailable: {exc}")
@@ -754,7 +759,8 @@ def solvate_structure(
     inputs = out_dir / "inputs"
     inputs.mkdir(exist_ok=True)
     input_copy = inputs / pdb_path.name
-    shutil.copy(pdb_path, input_copy)
+    with solute.path() as selected:
+        shutil.copy(selected, input_copy)
     packmol_input = inputs / f"{pdb_path.stem}.packmol.pdb"
     _write_packmol_safe_solute(input_copy, packmol_input)
 

@@ -523,56 +523,8 @@ def submit_job(
 
     # Submit
     timeout = get_timeout("slurm")
-    slurm_job_id: Optional[str] = None
-    uncertain = False
-    try:
-        proc = _base.run_command(["sbatch", str(script_file)], timeout=timeout)
-        # Parse "Submitted batch job 12345"
-        m = _SUBMITTED_BATCH_JOB_RE.match(proc.stdout)
-        if m:
-            slurm_job_id = m.group(1)
-        else:
-            result["code"] = "slurm_submit_failed"
-            result["errors"].append(f"Could not parse sbatch output: {proc.stdout}")
-    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
-        detail = _sbatch_error_detail(exc, timeout)
-        if marker and sbatch_outcome_uncertain(detail):
-            # The request may have reached the controller although its
-            # answer did not come back: 010_membrane_6kux r3 of campaign v4
-            # got this error, the job existed, the agent submitted again on
-            # the generic "fix and retry" advice, and two jobs ran the node.
-            found, answered = find_marked_job(marker)
-            if found:
-                slurm_job_id = found
-                result["warnings"].append(
-                    f"sbatch answered '{detail}', but the queue holds job {found} with this "
-                    "submission's marker: that is the submission."
-                )
-            else:
-                uncertain = True
-                _mark_slurm_submission_uncertain(
-                    str(Path(job_dir).resolve()), node_id, submission_intent_id, detail,
-                )
-                check = f"mdclaw check_job --job-dir {job_dir} --node-id {node_id}"
-                message = (
-                    f"sbatch answered '{detail}' and the queue "
-                    + ("holds no job with this submission's marker yet"
-                       if answered else "could not be listed")
-                    + "; Slurm may still hold the job. The node keeps its reservation, so "
-                    f"it cannot be submitted twice: settle it with {check}."
-                )
-                result["errors"].append(message)
-                result.update(
-                    code="slurm_submit_uncertain",
-                    message=message,
-                    next_action=check,
-                    submission_intent_id=submission_intent_id,
-                    hints=[f"{check} adopts the job when the queue shows the marker, and "
-                           "frees the node when the queue was listed and holds none."],
-                )
-        else:
-            result["code"] = "slurm_submit_failed"
-            result["errors"].append(f"sbatch failed: {detail}")
+    reserved = [(str(Path(job_dir).resolve()), node_id)] if job_dir and node_id else []
+    slurm_job_id = _submit_sbatch(script_file, result, timeout, submission_intent_id, reserved)
 
     if slurm_job_id:
         result["slurm_job_id"] = slurm_job_id
@@ -657,7 +609,7 @@ def submit_job(
 
     # A lost answer keeps its reservation (check_job settles it); every other
     # failure frees the node for a corrected submission.
-    if job_dir and node_id and submission_intent_id and not result["success"] and not uncertain:
+    if reserved and not result["success"] and result.get("code") != "slurm_submit_uncertain":
         _clear_slurm_submission_intent(
             str(Path(job_dir).resolve()),
             node_id,
@@ -672,6 +624,66 @@ def _sbatch_error_detail(exc: Exception, timeout) -> str:
         return f"sbatch timed out after {timeout}s"
     text = getattr(exc, "stderr", None) or getattr(exc, "stdout", None) or str(exc)
     return tail_for_agent(str(text)).strip()
+
+
+def _submit_sbatch(script_file: Path, result: dict, timeout: int, intent: Optional[str],
+                   reserved: list[tuple[str, str]], *, group: bool = False) -> Optional[str]:
+    """Resolve an sbatch reply for one scheduler request and all its node reservations.
+
+    The job comment identifies the submission. The array index or MPS slot
+    already stored under each node lock identifies the task within it.
+    """
+    error = None
+    try:
+        output = _base.run_command(["sbatch", str(script_file)], timeout=timeout).stdout
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+        error = exc
+        output = exc.stdout
+    # The client can die after receiving a complete controller reply.
+    # TimeoutExpired carries bytes even when the client ran in text mode.
+    if isinstance(output, bytes):
+        output = output.decode(errors="replace")
+    match = _SUBMITTED_BATCH_JOB_RE.match(output or "")
+    if match:
+        if error:
+            result["warnings"].append(f"sbatch reported job {match.group(1)} before exiting: {error}")
+        return match.group(1)
+    if error:
+        detail = _sbatch_error_detail(error, timeout)
+        rejected = (isinstance(error, subprocess.CalledProcessError) and error.returncode > 0
+                    and not sbatch_outcome_uncertain(detail))
+        if rejected or not intent:
+            result["code"] = "slurm_submit_failed"
+            result["errors"].append(f"sbatch failed: {detail}")
+            return None
+    else:
+        detail = f"Could not parse sbatch output: {output}"
+        if not intent:
+            result["code"] = "slurm_submit_failed"
+            result["errors"].append(detail)
+            return None
+
+    # A worker may already be waiting. For a group, try one immediate
+    # lookup, then let each task or check_job confirm its own identity.
+    found, _ = find_marked_job(submission_marker(intent), wait_seconds=0 if group else None)
+    if found:
+        parent = found.split("_", 1)[0]
+        if parent.isdigit():
+            result["warnings"].append(
+                f"sbatch answered '{detail}', but the queue holds job {parent} with this submission's marker."
+            )
+            return parent
+
+    checks = [f"mdclaw check_job --job-dir {shlex.quote(job)} --node-id {shlex.quote(node)}"
+              for job, node in reserved]
+    message = (f"{detail}. Slurm may hold the job. All nodes keep their reservations. "
+               f"Check each task before resubmitting. Start with {checks[0]}.")
+    result.update(code="slurm_submit_uncertain", message=message, next_action=checks[0],
+                  submission_intent_id=intent, hints=checks)
+    result["errors"].append(message)
+    for job, node in reserved:
+        _mark_slurm_submission_uncertain(job, node, intent, detail)
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -954,7 +966,9 @@ def submit_array_job(
     if uncontained:
         result.setdefault("warnings", []).append(uncontained)
 
+    intent_id = uuid.uuid4().hex
     sbatch_content = _generate_array_sbatch_script(
+        comment=submission_marker(intent_id),
         tasks=normalized_tasks,
         job_name=job_name,
         partition=partition,
@@ -987,15 +1001,19 @@ def submit_array_job(
     result["array_spec"] = array_spec
 
     submission_intents: list[tuple[str, str, str, str]] = []
-    array_intent_group = uuid.uuid4().hex
     for idx, task in enumerate(normalized_tasks):
-        intent_id = f"{array_intent_group}:{idx}"
         reserve_error, prior_status = _reserve_slurm_submission_on_node(
             task["job_dir"],
             task["node_id"],
             intent_id,
             kind="array",
             array_task_id=idx,
+            details={
+                "slurm_submission_job_name": job_name,
+                "slurm_submission_script_file": str(script_file),
+                "slurm_submission_stdout_log": stdout_log,
+                "slurm_submission_stderr_log": stderr_log,
+            },
         )
         if reserve_error:
             for jd, nid, prior_intent, _prior_status in submission_intents:
@@ -1010,12 +1028,10 @@ def submit_array_job(
 
     timeout = get_timeout("slurm")
     try:
-        proc = _base.run_command(["sbatch", str(script_file)], timeout=timeout)
-        m = _SUBMITTED_BATCH_JOB_RE.match(proc.stdout)
-        if not m:
-            result["errors"].append(f"Could not parse sbatch output: {proc.stdout}")
+        parent_id = _submit_sbatch(script_file, result, timeout, intent_id,
+                                   [(jd, nid) for jd, nid, _, _ in submission_intents], group=True)
+        if not parent_id:
             return result
-        parent_id = m.group(1)
         result["parent_job_id"] = parent_id
         result["slurm_job_id"] = parent_id
 
@@ -1111,14 +1127,8 @@ def submit_array_job(
             result["warnings"].append(f"Could not save array metadata: {e}")
 
         result["success"] = True
-    except subprocess.CalledProcessError as e:
-        result["errors"].append(
-            f"sbatch failed: {tail_for_agent(e.stderr or e.stdout or str(e))}"
-        )
-    except subprocess.TimeoutExpired:
-        result["errors"].append(f"sbatch timed out after {timeout}s")
     finally:
-        if not result["success"]:
+        if not result["success"] and result.get("code") != "slurm_submit_uncertain":
             for jd, nid, intent_id, _prior_status in submission_intents:
                 _clear_slurm_submission_intent(
                     jd, nid, intent_id, submitted_job_id=result.get("parent_job_id"),

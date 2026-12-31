@@ -72,13 +72,20 @@ signature, update the relevant section here and the matching skill examples.
   Inspection and splitting resolve these partitions before grouping by
   author chain. This preserves peptide bonds and keeps protonation assignments
   on the coordinating copy even when two assembly copies share a chain name.
+  Use a full chain label for overrides. Prep resolves the chain and build
+  window before writing single-character PDB identifiers. An ambiguous
+  target returns `invalid_protonation_state` while the node is pending.
+  Metal-assigned CYM records retain their automatic origin and merged
+  chain. Phosphorylation from detected sites follows each selected copy
+  and insertion code independently.
   When separate ions or ligands share an author ID, each
   copy gets a distinct file and an `@<chain_id>` suffix on its inspection
   ID. Use the full ID to select or exclude that copy. Ligand member IDs
   retain this distinction when covalently bonded residues are grouped.
   Splitting, metal-site protonation and water clash checks choose the
   same metal position by occupancy, B factor and altloc label. The
-  disulfide check considers only retained metal positions when checking
+  comparison uses the deposited precision and the same missing-value
+  ordering as water selection. The disulfide check considers only retained metal positions when checking
   for a bridge between sulfurs. Detected bonds and thiolate assignments
   follow the protein label, residue number and insertion code through the
   merge. When an author-only SSBOND record matches multiple copies, prep
@@ -130,7 +137,9 @@ signature, update the relevant section here and the matching skill examples.
   Mutations, phosphorylation and modXNA carry the record forward and drop
   overlapping waters. Fragment and ligand extraction report removal of all
   parent waters. Implicit, vacuum, membrane and FEP/ABFE plans default to
-  `none`. An explicit request for retention on these routes leaves prep
+  `none`. If a job has no cached solvent regime, prep reads it from the
+  linked plan. This also covers jobs created with `add_study_job`.
+  An explicit request for retention on these routes leaves prep
   pending with `crystal_waters_route_unsupported`. Recovery checks the study
   route and both fixed prep conditions together. Omitted `--solvent-type`
   inherits an implicit or vacuum study regime and otherwise defaults to
@@ -340,6 +349,9 @@ signature, update the relevant section here and the matching skill examples.
   `charge_pdb_delta` corrections, `estimate_solute_charge`, recorded as
   `solute_charge_estimate`) is not zero is refused
   `solvation_charged_without_ions` in node mode and warned about outside it.
+- With direct PDB input, solvation validates ion records before selecting
+  one position per site. Charge estimation, packing, fallback solvation
+  and identity restoration use that same selection.
 - `solvate_structure(...)`: explicit water box generation. In node mode the PDB
   resolves from the nearest prep ancestor. The solv receipt distinguishes
   crystal waters by zero-based residue position from bulk solvent. Solvation
@@ -680,6 +692,9 @@ signature, update the relevant section here and the matching skill examples.
   Initial relaxation and PDB export center and wrap orthorhombic frames
   only. For a skew cell the original frame and full cell vectors are
   preserved so that imaging cannot alter intermolecular distances.
+  Both builders image virtual sites with their parent atoms and recompute
+  them before saving coordinates and energy. When exporting a PDB without
+  a System, each water residue moves as one unit, including extra points.
   The builder checks each assigned template,
   including its charges and Lennard-Jones parameters, against installed
   OpenMM references. It checks site counts and charges after adding extra
@@ -769,6 +784,9 @@ signature, update the relevant section here and the matching skill examples.
   recognize water aliases such as OPC and T5P by name and composition,
   including virtual sites. The same rule protects distance restraints
   and distance-based progress coordinates from accidental solvent selection.
+  A single-atom residue with an ion alias such as `Cl-` or `MG2` also
+  triggers this check. Use `resid` for a unique topology index if reused
+  PDB residue numbers would select ions. Multi-atom ligands remain eligible.
   Every minimization (this node and the ten-iteration relaxation inside both
   topology builders) goes through `mdclaw/simulation/relax.py`:
   `minimize_robustly` runs a capped steepest descent while the largest force
@@ -1399,7 +1417,12 @@ optional DCD after connection. See [deployment](../agents/deployment.md#molstar-
   `submit_job` is refused until `check_job --job-dir J --node-id N` settles
   it (010_membrane_6kux r3 of campaign v4 resubmitted on the generic
   `unhandled_error` advice and two jobs computed the node). Every other
-  sbatch failure is `slurm_submit_failed` and frees the node.
+  definitive sbatch rejection is `slurm_submit_failed` and frees the node.
+  Arrays and MPS jobs also retain reservations when the reply is missing
+  or lacks a job ID. The comment identifies the submission and each
+  reservation identifies its array task or packed slot. Follow the
+  returned `check_job` commands before retrying. A delayed worker cannot
+  run on the strength of an unresolved or withdrawn submission.
   Every literal `mdclaw ...` (or `python -m mdclaw._cli ...`) line of the
   script, inline or in a script file, is parsed by the CLI's own parser
   before sbatch (`mdclaw/slurm/script_check.py`; lines the shell evaluates --
@@ -1801,7 +1824,9 @@ unchanged. Design notes: `docs/research/weighted-ensemble-plan.md`.
   `mdclaw/node/owner.py`, the record every stage tool's `begin_node` also
   writes: a second live run of a node is refused with `node_already_running`,
   a dead owner's node is taken over, and the record is dropped when the node
-  completes or fails). A `running` node whose owner is gone — its
+  completes or fails). Local and packed workers claim the node under the
+  same lock, including the interval before a pending segment begins.
+  An unreadable owner record cannot grant another worker permission to run. A `running` node whose owner is gone — its
   process dead on this host, or its heartbeat older than 5 min from another
   host — is stale: `run_rounds` seals it `rounds_owner_lost`, retries it
   and lists it under `recovered`; a live owner answers

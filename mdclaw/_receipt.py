@@ -218,7 +218,12 @@ def _protonation_fact(result: dict, proteins: list) -> Optional[dict]:
             chain, resnum = str(record.get("chain") or ""), str(record.get("resnum") or "")
             if state not in _NON_FIXED_PROTONATION_NAMES or (chain, resnum) in seen:
                 continue
-            if state == "CYM" and (chain, resnum) in metal_ligands:
+            # Merged chain letters may now refer to a different assembly copy.
+            # Only legacy records lack the decision from the selected component.
+            if state == "CYM" and (
+                record.get("override_origin") == "metal_site"
+                or ("source_label_asym_id" not in record and (chain, resnum) in metal_ligands)
+            ):
                 continue
             seen.add((chain, resnum))
             moved.append(f"{state}{chain}{resnum}" if chain else f"{state}{resnum}")

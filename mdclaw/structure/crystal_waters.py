@@ -16,7 +16,6 @@ record names it.
 from __future__ import annotations
 
 import json
-import math
 from collections import Counter
 from pathlib import Path
 from typing import Any, Iterable, Optional
@@ -28,7 +27,9 @@ from mdclaw.chemistry_constants import (
     water_resnames,
 )
 
-from mdclaw.structure.source_io import read_source_structure, solute_altlocs
+from mdclaw.structure.source_io import (
+    cif_quality_value, position_quality, read_source_structure, select_pdb_ion_positions, solute_altlocs,
+)
 
 KEEP_WATERS_MODES = ("none", "metal-site", "all")
 DEFAULT_KEEP_WATERS = "metal-site"
@@ -100,12 +101,13 @@ def planned_route_without_waters(job_dir: Optional[str]) -> Optional[str]:
     """The recorded plan of this job, when its route cannot carry crystal waters.
 
     ``membrane`` / ``implicit`` / ``vacuum`` come from the job's recorded
-    ``solvent_regime``; ``fep`` from a study plan whose steps for this job
+    ``solvent_regime`` or its study plan; ``fep`` from a study plan whose steps for this job
     sample lambda windows. ``None`` when nothing is recorded.
     """
     if not job_dir:
         return None
     from mdclaw.node.progress import _load_progress_v3
+    from mdclaw.study._base import _solvent_regime, _study_plan_path
 
     job = Path(job_dir).resolve()
     try:
@@ -121,30 +123,29 @@ def planned_route_without_waters(job_dir: Optional[str]) -> Optional[str]:
     params = progress.get("params", {})
     if not isinstance(params, dict):
         raise _RouteProgressError(f"Invalid params in {job / 'progress.json'}")
-    regime = str(params.get("solvent_regime") or "")
-    route = regime if regime in ("membrane", "implicit", "vacuum") else None
     # A copied study must use its own plan, even if the old absolute
     # path still exists. Standalone legacy jobs may have no linked plan.
     study = params.get("study_dir")
     if job.parent.name == "jobs" and (job.parent.parent / "study.json").is_file():
         study = job.parent.parent
-    if not study:
-        return route
-    from mdclaw.study._base import _study_plan_path
-    from mdclaw.study.plans import get_study_plan
+    plan = {}
+    if study:
+        from mdclaw.study.plans import get_study_plan
 
-    plan_id = params.get("study_plan_id")
-    path = _study_plan_path(study, plan_id)
-    if not path.is_file() and not plan_id:
-        return route
-    stored = get_study_plan(str(study), plan_id=plan_id)
-    if not stored["success"]:
-        errors = " ".join(stored["errors"])
-        raise ValueError(f"Cannot determine the solvent route from the study plan at {path}. {errors}")
-    # A cached regime determines precedence, but cannot validate its linked plan.
-    if route:
-        return route
-    plan = stored["plan"]["plan"]
+        plan_id = params.get("study_plan_id")
+        path = _study_plan_path(study, plan_id)
+        if plan_id or path.is_file():
+            stored = get_study_plan(str(study), plan_id=plan_id)
+            if not stored["success"]:
+                errors = " ".join(stored["errors"])
+                raise ValueError(f"Cannot determine the solvent route from the study plan at {path}. {errors}")
+            plan = stored["plan"]["plan"]
+
+    # A job created with add_study_job can have a plan but no cached regime.
+    # Validate the linked plan even if the job already names its own regime.
+    regime = _solvent_regime(params, plan)
+    if regime in ("membrane", "implicit", "vacuum"):
+        return regime
     # Custom plans may give a step count. Only a list of job steps can
     # identify a free-energy route.
     steps = plan.get("workflow_steps")
@@ -259,7 +260,7 @@ def resolve_keep_waters(requested: Optional[str], *, solvent_type: Optional[str]
 # ---------------------------------------------------------------------------
 
 
-def read_source_pdb(path: Path, *, split_chain_on_ter: bool = False):
+def read_source_pdb(path: Path, *, split_chain_on_ter: bool = False, preserve_ion_positions: bool = False):
     """Give Gemmi unambiguous residue and chain columns for extended water names.
 
     Gemmi treats column 21 as part of a two-character chain. After parsing,
@@ -279,10 +280,12 @@ def read_source_pdb(path: Path, *, split_chain_on_ter: bool = False):
         return gemmi.read_pdb(str(path), split_chain_on_ter=split_chain_on_ter)
     content = path.read_bytes()
     upper = content.upper()
-    if not any(name.encode() in upper for name in aliases):
-        return gemmi.read_pdb(str(path), split_chain_on_ter=split_chain_on_ter)
-    # Keep byte offsets even for files with non-ASCII comments.
+    # Keep byte offsets even for files with non-ASCII comments. Select
+    # before parsing to distinguish missing PDB quality fields from zero.
     lines = [line.decode("latin-1") for line in content.splitlines(keepends=True)]
+    selected = not preserve_ion_positions and select_pdb_ion_positions(lines, clear_altloc=False)
+    if not selected and not any(name.encode() in upper for name in aliases):
+        return gemmi.read_pdb(str(path), split_chain_on_ter=split_chain_on_ter)
     blocks = _pdb_residue_blocks(lines)
     used = {lines[block[0]][17:20] for block in blocks}
     tokens = ("".join(chars) for chars in product(digits + ascii_uppercase, repeat=3))
@@ -298,7 +301,7 @@ def read_source_pdb(path: Path, *, split_chain_on_ter: bool = False):
             replacements[name] = token
         for i in block:
             lines[i] = lines[i][:17] + replacements[name] + " " + lines[i][21:]
-    if not replacements:
+    if not replacements and not selected:
         return gemmi.read_pdb(str(path), split_chain_on_ter=split_chain_on_ter)
     structure = gemmi.read_pdb_string("".join(lines).encode("latin-1"), split_chain_on_ter=split_chain_on_ter)
     if structure.name == "string":
@@ -312,24 +315,8 @@ def read_source_pdb(path: Path, *, split_chain_on_ter: bool = False):
     return structure
 
 
-def _quality_value(column, row: int) -> Optional[float]:
-    """Read the deposited number, without inventing a value for unknown quality."""
-    import gemmi
-
-    if not column:
-        return None
-    # CIF permits a parenthesized standard uncertainty after the number.
-    value = gemmi.cif.as_string(column[row - 1]).partition("(")[0]
-    if not value:
-        return None
-    number = float(value)
-    return number if math.isfinite(number) else None
-
-
 def _position_quality(position: dict) -> tuple[float, float]:
-    """Known positive occupancy wins. At equal occupancy prefer measured, lower B."""
-    occ, b = position["occupancy"], position["b_iso"]
-    return (-occ if occ is not None else 0.0, b if b is not None else math.inf)
+    return position_quality(position["occupancy"], position["b_iso"])
 
 
 def _read_deposit(structure_file: str | Path) -> tuple[list[dict], list[tuple[float, float, float]]]:
@@ -381,8 +368,8 @@ def _read_deposit(structure_file: str | Path) -> tuple[list[dict], list[tuple[fl
                     groups.append({})
                 groups[-1][alt] = {
                     "altloc": alt, "xyz": xyz,
-                    "occupancy": atom.occ if block is None else _quality_value(occupancy, atom.serial),
-                    "b_iso": atom.b_iso if block is None else _quality_value(b_iso, atom.serial),
+                    "occupancy": atom.occ if block is None else cif_quality_value(occupancy, atom.serial),
+                    "b_iso": atom.b_iso if block is None else cif_quality_value(b_iso, atom.serial),
                 }
             for positions in groups:
                 waters.append({

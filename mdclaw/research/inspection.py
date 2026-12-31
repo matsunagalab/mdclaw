@@ -41,11 +41,13 @@ WORKING_DIR = Path("outputs")
 from mdclaw.research.nucleic import MODIFIED_NUCLEIC_UNSUPPORTED_MESSAGE, classify_nucleic_residues, modified_nucleic_support_report  # noqa: E402
 
 
-def detect_ptm_sites(structure_file: str) -> list[dict]:
+def detect_ptm_sites(structure_file: str, *, include_labels: bool = False) -> list[dict]:
     """Detect SEP/TPO/PTR sites in a PDB or CIF structure.
 
     Returns a list of ``{"chain", "resnum", "name"}`` dicts where ``chain`` is
-    the author chain id (auth_asym_id). Empty list if none found or the file
+    the author chain id (auth_asym_id). Include subchain labels for joining
+    detections to the split protein components of an assembly. Insertion
+    codes are preserved whenever present. Empty list if none found or the file
     cannot be read — parsing errors are swallowed because this is used as a
     pre-cleaning probe and a malformed input will fail more loudly downstream
     in `prepare_complex`.
@@ -68,12 +70,15 @@ def detect_ptm_sites(structure_file: str) -> list[dict]:
         for res in chain:
             name = res.name.strip()
             if name in PHOSPHO_RESNAMES:
-                key = (chain.name, res.seqid.num, name)
+                icode = res.seqid.icode.strip()
+                key = (res.subchain, res.seqid.num, icode, name)
                 if key in seen:
                     continue
                 seen.add(key)
                 sites.append({
                     "chain": chain.name,
+                    **({"source_label_asym_id": res.subchain} if include_labels else {}),
+                    **({"icode": icode} if icode else {}),
                     "resnum": res.seqid.num,
                     "name": name,
                 })
@@ -467,6 +472,7 @@ def inspect_molecules(
                     # author chain id (resolved a few lines below).
                     ptm_residues.append({
                         "_subchain_id": subchain.subchain_id(),
+                        **({"icode": res.seqid.icode.strip()} if res.seqid.icode.strip() else {}),
                         "resnum": res.seqid.num,
                         "name": res_name,
                     })
@@ -682,9 +688,14 @@ def inspect_molecules(
 
         # Resolve PTM residue subchain ids to author chains so callers can
         # pass them straight back into `phosphorylate_residues --sites-str`.
+        polymer_labels = {}
+        for label in protein_chain_ids:
+            polymer_labels.setdefault(chain_id_map.get(label, label), set()).add(label)
         for ptm in ptm_residues:
             sub_id = ptm.pop("_subchain_id")
             ptm["chain"] = chain_id_map.get(sub_id, sub_id)
+            if len(polymer_labels.get(ptm["chain"], ())) > 1:
+                ptm["source_label_asym_id"] = sub_id
         associated_ligands = associated_ligand_candidates(chains_info)
         result["associated_ligand_candidates"] = associated_ligands
         additive_ligands = likely_additive_ligands(chains_info)

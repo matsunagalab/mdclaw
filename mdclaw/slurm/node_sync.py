@@ -33,7 +33,7 @@ from mdclaw._node import (
 from mdclaw.node.lifecycle import (
     _apply_status, _node_reservation, cleared_slurm_job_ids, slurm_submission_matches,
 )
-from mdclaw.node.owner import owner_liveness
+from mdclaw.node.owner import owner_liveness, owner_record_liveness, read_owner
 from mdclaw.node.validation import _node_is_terminal, _terminal_node_sealed_response
 
 from mdclaw.slurm import _base
@@ -162,11 +162,31 @@ def _validate_node_ready_for_slurm_submit(job_dir: str, node_id: str) -> Optiona
     return None
 
 
-def _submission_owner_error(job_dir: str, node_id: str, *, stamping: Optional[str] = None) -> Optional[dict]:
+def _submission_owner_error(
+    job_dir: str, node_id: str, *, stamping: Optional[str] = None, reserving_running: bool = False,
+) -> Optional[dict]:
     """Under node.lock, keep an active claim stable through its final write."""
-    owner = owner_liveness(job_dir, node_id)
-    if not owner.get("alive"):
-        return None
+    try:
+        owner = owner_record_liveness(read_owner(job_dir, node_id, strict=True))
+    except (OSError, ValueError) as exc:
+        owner = {"reason": f"cannot verify the owner record: {exc}"}
+    else:
+        if reserving_running and owner["owner"] is None:
+            # A new reservation would manufacture a scheduler grant that
+            # bypasses the missing-owner check in _claim_node. An existing
+            # grant, explicit recovery and a proven dead owner are distinct.
+            action = ("Check that no worker is active. Only after confirming it stopped, run "
+                      + _CLEAR_COMMAND.format(job_dir=job_dir, node_id=node_id))
+            return {
+                **create_validation_error(
+                    "node_id", f"Node {node_id!r} is running without a verifiable owner.",
+                    expected="a node available for submission", actual="running",
+                    hints=[action], code="node_already_running",
+                ),
+                "next_action": action,
+            }
+        if owner["owner"] is None or owner["alive"] is False:
+            return None
     # An MPS batch can already have registered its own worker.
     if stamping and (owner.get("owner") or {}).get("slurm_job_id") == stamping:
         return None
@@ -240,7 +260,7 @@ def _reserve_slurm_submission_on_node(
                     hints=[_STALE_INTENT_HINT.format(job_dir=job_dir, node_id=node_id)],
                     code="slurm_node_submission_in_progress",
                 ), None
-            owner_error = _submission_owner_error(job_dir, node_id)
+            owner_error = _submission_owner_error(job_dir, node_id, reserving_running=prior_status == "running")
             if owner_error:
                 return owner_error, None
             metadata.update({
@@ -276,6 +296,7 @@ def _clear_slurm_submission_intent(
     submission_intent_id: str,
     *,
     submitted_job_id: Optional[str] = None,
+    revoke_unconfirmed: bool = False,
 ) -> None:
     """Release our reservation, revoking any issued worker in the same write.
 
@@ -298,6 +319,10 @@ def _clear_slurm_submission_intent(
             task = metadata.get("slurm_array_task_id")
             worker_id = f"{submitted_job_id}_{task}" if task is not None else submitted_job_id
             _retire_slurm_job(metadata, worker_id)
+        elif revoke_unconfirmed:
+            # No execution ID arrived. A delayed worker must present a
+            # positive grant after a queue miss, even on a now-free node.
+            metadata["cleared_slurm_intent_id"] = submission_intent_id
         for key in _SLURM_SUBMISSION_INTENT_KEYS:
             metadata.pop(key, None)
         # Array and MPS submissions store the slot during reservation so a
@@ -560,9 +585,9 @@ def _confirmation_seconds() -> float:
 def _submission_wait_seconds(kind: str) -> float:
     """Budget from the submitter's settings, even for clean-environment workers."""
     timeout = get_timeout("slurm")
-    # Only single-job submission searches for a marker after losing the
-    # sbatch reply. Its last squeue can start at the confirmation deadline.
-    confirmation = _confirmation_seconds() + timeout if kind == "single" else 0.0
+    # A group does one queue lookup. A single job can also poll up to
+    # the confirmation deadline before starting its final squeue.
+    confirmation = timeout + (_confirmation_seconds() if kind == "single" else 0.0)
     return timeout + confirmation + 5.0  # allow the final locked stamp
 
 
@@ -636,6 +661,12 @@ def wait_for_worker_stamp(job_dir: str, node_id: str, metadata: dict, worker: st
         metadata = read_node(job_dir, node_id).get("metadata") or {}
 
 
+def _mps_job_log_paths(output_dir: Path, job_name: str, job_id: str = "%j") -> tuple[str, str]:
+    """The wrapper captures job startup and failures before a slot opens its own logs."""
+    stem = output_dir / f"{job_name}_{job_id}"
+    return f"{stem}.out", f"{stem}.err"
+
+
 def settle_uncertain_submission(job_dir: str, node_id: str, *,
                                 wait_seconds: Optional[float] = None,
                                 worker_job_id: Optional[str] = None) -> dict:
@@ -652,26 +683,63 @@ def settle_uncertain_submission(job_dir: str, node_id: str, *,
 
     jd = str(Path(job_dir).resolve())
     metadata = read_node(jd, node_id).get("metadata") or {}
+    members = metadata.get("slurm_submission_batch_nodes") or [node_id]
+    if members[0] != node_id:
+        # A packed task has exactly one stamped node. Its followers stay
+        # pending so the driver can retry any segment the task never reaches.
+        leader = read_node(jd, members[0]).get("metadata") or {}
+        if leader.get("slurm_submission_intent_id") != metadata.get("slurm_submission_intent_id"):
+            return {"outcome": "unknown", "slurm_job_id": None, "error": "the packed task changed"}
+        node_id, metadata = members[0], leader
     if metadata.get("slurm_job_id"):
         return {"outcome": "settled", "slurm_job_id": str(metadata["slurm_job_id"])}
     intent = metadata.get("slurm_submission_intent_id")
     if not intent or not metadata.get("slurm_submission_uncertain_at"):
         return {"outcome": "none", "slurm_job_id": None}
     found, answered = find_marked_job(submission_marker(intent), wait_seconds=wait_seconds)
+    # squeue can list a sibling task or a compressed range (123_[0-9])
+    # first. The shared marker identifies the parent, while the reservation
+    # determines which child this node can accept.
+    task = metadata.get("slurm_array_task_id")
+    slot = metadata.get("slurm_mps_slot")
+    parent = found.split("_", 1)[0] if found else None
+    if parent and not parent.isdigit():
+        return {"outcome": "unknown", "slurm_job_id": None, "error": "invalid scheduler job ID"}
+    if parent and task is not None:
+        found = f"{parent}_{task}"
     if worker_job_id and found != worker_job_id:
         return {"outcome": "unknown", "slurm_job_id": None}
     if found:
-        stdout_log = str(metadata.get("slurm_submission_stdout_log") or "").replace("%j", found)
-        stderr_log = str(metadata.get("slurm_submission_stderr_log") or "").replace("%j", found)
+        def log_path(key):
+            log = str(metadata.get(key) or "")
+            if task is not None:
+                return log.replace("%A", parent).replace("%a", str(task))
+            return log.replace("%j", found)
+
+        stdout_log = log_path("slurm_submission_stdout_log")
+        stderr_log = log_path("slurm_submission_stderr_log")
         script_file = str(metadata.get("slurm_submission_script_file") or "")
         stamp_err = _stamp_slurm_on_node(
             jd, node_id, found, script_file=script_file, stdout_log=stdout_log,
-            stderr_log=stderr_log, parent_job_id=found, submission_intent_id=intent,
+            stderr_log=stderr_log, parent_job_id=parent, submission_intent_id=intent,
+            array_task_id=task, mps_slot=slot,
         )
         if stamp_err:
             return {"outcome": "unknown", "slurm_job_id": found, "error": stamp_err}
+        for follower in members[1:]:
+            _clear_slurm_submission_intent(jd, follower, intent)
+        wrapper_logs = {}
+        if slot is not None and script_file and metadata.get("slurm_submission_job_name"):
+            job_stdout, job_stderr = _mps_job_log_paths(
+                Path(script_file).parent, metadata["slurm_submission_job_name"], found,
+            )
+            wrapper_logs = {"job_stdout_log": job_stdout, "job_stderr_log": job_stderr}
         _append_job_record({
+            **wrapper_logs,
             "job_id": found,
+            "parent_job_id": parent,
+            "array_task_id": task,
+            "mps_slot": slot,
             "job_name": metadata.get("slurm_submission_job_name"),
             "submitted_at": metadata.get("slurm_submission_intent_at"),
             "status": "SUBMITTED",
@@ -685,7 +753,8 @@ def settle_uncertain_submission(job_dir: str, node_id: str, *,
         })
         return {"outcome": "adopted", "slurm_job_id": found}
     if answered:
-        _clear_slurm_submission_intent(jd, node_id, intent)
+        for member in members:
+            _clear_slurm_submission_intent(jd, member, intent, revoke_unconfirmed=True)
         return {"outcome": "not_submitted", "slurm_job_id": None}
     return {"outcome": "unknown", "slurm_job_id": None}
 
@@ -788,6 +857,8 @@ def clear_slurm_submission_on_node(job_dir: str, node_id: str) -> dict:
         prior_status = data.get("status")
         if slurm_job_id:
             _retire_slurm_job(metadata, slurm_job_id)
+        elif cleared.get("slurm_submission_intent_id"):
+            metadata["cleared_slurm_intent_id"] = cleared["slurm_submission_intent_id"]
         data["status"] = "pending"
         data["updated_at"] = datetime.now(timezone.utc).isoformat()
         _atomic_write_json(node_json, data)
@@ -805,7 +876,9 @@ def clear_slurm_submission_on_node(job_dir: str, node_id: str) -> dict:
 
 def _record_ended_job(job_dir, node_id, slurm_job_id, result, **evidence):
     """A terminal observation can take over the exact job's final heartbeat."""
-    with _node_reservation(job_dir, node_id, observe_terminal=True, ended_slurm_job_id=slurm_job_id):
+    # An empty ID denotes an observation from a legacy tracker without
+    # a recorded ID, as in _apply_status for RUNNING notifications.
+    with _node_reservation(job_dir, node_id, observe_terminal=True, ended_slurm_job_id=slurm_job_id or ""):
         record_node_failure(job_dir, node_id, result, **evidence)
 
 

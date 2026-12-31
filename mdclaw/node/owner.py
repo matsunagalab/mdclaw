@@ -32,7 +32,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
-from mdclaw.node.io import _atomic_write_json
+from mdclaw._lock import file_lock
+from mdclaw.node.io import _atomic_write_json, _load_json_settled
 
 OWNER_FILENAME = "owner.json"
 HEARTBEAT_SECONDS = 30.0
@@ -55,12 +56,32 @@ def _parse(stamp) -> Optional[datetime]:
     return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
 
 
-def read_owner(job_dir: str, node_id: str) -> Optional[dict]:
+def read_owner(job_dir: str, node_id: str, *, strict: bool = False) -> Optional[dict]:
+    """Read a heartbeat that another client may be replacing.
+
+    Most pending nodes have no record. Confirm absence without charging every
+    claim the full shared-filesystem retry delay. A file that exists but is
+    unreadable must never authorize a write.
+    """
+    path = owner_path(job_dir, node_id)
     try:
-        record = json.loads(owner_path(job_dir, node_id).read_text())
+        try:
+            record = json.loads(path.read_text())
+        except (OSError, ValueError) as exc:
+            if isinstance(exc, FileNotFoundError):
+                # A negative lookup may also make stat() miss the same
+                # file. Cross-check the parent directory under node.lock
+                # before granting a claim or a scheduler reservation.
+                if path.name not in os.listdir(path.parent):
+                    return None
+            record = _load_json_settled(path)
+        if not isinstance(record, dict) or not record:
+            raise ValueError(f"Invalid owner record at {path}")
+        return record
     except (OSError, ValueError):
+        if strict:
+            raise
         return None
-    return record if isinstance(record, dict) else None
 
 
 def slurm_execution_id() -> Optional[str]:
@@ -91,11 +112,13 @@ def write_owner(job_dir: str, node_id: str, *, executor: str, scheme_id: str, ro
 
 
 def touch_owner(job_dir: str, node_id: str) -> None:
-    record = read_owner(job_dir, node_id)
-    if record is None:
-        return
-    record["heartbeat_at"] = _now().isoformat()
-    _atomic_write_json(owner_path(job_dir, node_id), record)
+    path = owner_path(job_dir, node_id)
+    with file_lock(path.parent / "node.lock"):
+        record = read_owner(job_dir, node_id)
+        if not owner_is_this_process(record):
+            return
+        record["heartbeat_at"] = _now().isoformat()
+        _atomic_write_json(path, record)
 
 
 def clear_owner(job_dir: str, node_id: str) -> None:
@@ -181,7 +204,12 @@ def owner_liveness(job_dir: str, node_id: str, *, now: Optional[datetime] = None
     Slurm job ended, or heartbeat older than ``stale_seconds``) or ``None``
     (no record: nothing is known).
     """
-    record = read_owner(job_dir, node_id)
+    return owner_record_liveness(read_owner(job_dir, node_id), now=now, stale_seconds=stale_seconds)
+
+
+def owner_record_liveness(record: Optional[dict], *, now: Optional[datetime] = None,
+                          stale_seconds: float = STALE_SECONDS) -> dict:
+    """Evaluate the same owner snapshot the caller checked under node.lock."""
     if record is None:
         return {"owner": None, "alive": None, "age_seconds": None,
                 "reason": "no owner record (not run by run_rounds in-process, or an older driver)"}

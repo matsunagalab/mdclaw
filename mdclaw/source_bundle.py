@@ -79,7 +79,8 @@ def _read_structure(path: Path, model_index: int = 0):
     except ImportError as exc:
         raise ValueError("gemmi library not installed; cannot split source models") from exc
 
-    structure, block = read_source_structure(path, preserve_partitions=True, index_rows=True)
+    structure, block = read_source_structure(
+        path, preserve_partitions=True, index_rows=True, preserve_ion_positions=True)
     if not structure:
         raise ValueError(f"source structure has no models: {path}")
     if not 0 <= model_index < len(structure):

@@ -159,6 +159,7 @@ def _generate_array_sbatch_script(
     stdout_log: str,
     stderr_log: str,
     container: Optional[dict] = None,
+    comment: Optional[str] = None,
 ) -> str:
     """Generate a sbatch script that dispatches one DAG node per array task.
 
@@ -212,6 +213,9 @@ def _generate_array_sbatch_script(
                 if not line.startswith("#SBATCH"):
                     line = f"#SBATCH {line}"
                 lines.append(line)
+
+    if comment:
+        lines.append(f"#SBATCH --comment={comment}")
 
     lines.append("")
 
@@ -293,6 +297,7 @@ def _generate_mps_sbatch_script(
     stderr_log: str,
     active_thread_percentage: int,
     container: Optional[dict] = None,
+    comment: Optional[str] = None,
 ) -> str:
     """Generate one sbatch script that runs every task concurrently under MPS.
 
@@ -346,6 +351,9 @@ def _generate_mps_sbatch_script(
                 if not line.startswith("#SBATCH"):
                     line = f"#SBATCH {line}"
                 lines.append(line)
+
+    if comment:
+        lines.append(f"#SBATCH --comment={comment}")
 
     lines.append("")
 
