@@ -404,6 +404,10 @@ _TIMEOUT_DEFAULTS = {
     # systems, override via MDCLAW_AMBER_TIMEOUT=<seconds>.
     "amber": 3600,
     "md_simulation": 3600,
+    # MM/PBSA is frame-count and method dependent. PB calculations can be
+    # substantially slower than GB, so keep a generous local/HPC subprocess
+    # budget while still allowing MDCLAW_MMPBSA_TIMEOUT to override it.
+    "mmpbsa": 86400,
     "visualization": 300,
     "slurm": 120,
 }
