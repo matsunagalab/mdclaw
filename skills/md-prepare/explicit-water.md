@@ -11,6 +11,9 @@ chemistry, or branch handling, use the conditional links in `SKILL.md`.
 
 ---
 
+When exporting a solvated box, keep the solvated PDB, crystal-water record
+and box dimensions together from the same successful solvation.
+
 ## Preparation Prerequisite
 
 Confirm that the selected `prep` node is completed. A standard bare metal ion

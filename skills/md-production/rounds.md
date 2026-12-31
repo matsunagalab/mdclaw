@@ -57,7 +57,12 @@ One round = one segment per replica, run one after another in this process.
 Each call continues from the DAG: round 2 continues every replica from its
 round-1 segment (`continue_from`), and so on. Stop rules: `--max-rounds`
 (per call), `--max-aggregate-ns` (total sampled time), `--max-wall-hours`
-(returns before a round that would not fit). A failed segment is retried as
+(returns before a round that would not fit). A resumed run finishes the
+started round and its policy before applying the aggregate limit. Retiring
+an unstarted replica alone does not start a round. When every replica is
+retired, the scheme has no work left. Use a new scheme ID for a new plan.
+Raise the aggregate target to sample more with the remaining replicas.
+A failed segment is retried as
 `prod_rep_r0001_w0002_t0001` with a new seed; three failures in a row stop
 the driver (`rounds_replica_unstable`).
 
@@ -118,3 +123,4 @@ replicas: one analyze node with all their latest segments as parents.
 | `rounds_segment_refused` | `run_production` refused before running (its code is in the message): fix `stage_args` |
 | `rounds_replica_unstable` | `trace_failure` on the listed node; fix the cause, rerun `run_rounds` |
 | `rounds_scheme_closed` | the scheme was closed with `close_rounds`; analyze it, or continue under a new `scheme_id` |
+| `rounds_round_incomplete` | Restore access to the original job, run `mdclaw rebuild_progress_index --job-dir "$JOB"`, then retry `run_rounds`. Preserve the pending plan and node directories. |

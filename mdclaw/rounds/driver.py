@@ -48,6 +48,8 @@ from mdclaw.rounds.scheme import (
     RoundsError,
     _error,
     _validate_start_nodes,
+    aggregate_time,
+    check_scheme_snapshot,
     completed_segments,
     policy_node_id,
     read_scheme,
@@ -55,21 +57,19 @@ from mdclaw.rounds.scheme import (
     scheme_next,
     scheme_segment_temperature,
     scheme_state,
+    segment_duration,
     segment_label,
     segment_node_id,
     segment_scheme_metadata,
     segment_seed,
 )
+from mdclaw.slurm.states import TERMINAL_STATES as _SLURM_TERMINAL, normalize_state
 
 logger = setup_logger(__name__)
 
 EXECUTORS = ("local", "mps")
 MAX_AUTO_SEGMENTS_PER_TASK = 8
 _OPEN_STATUSES = frozenset({"queued", "running"})
-_SLURM_TERMINAL = frozenset({
-    "COMPLETED", "FAILED", "TIMEOUT", "CANCELLED", "NODE_FAIL", "OUT_OF_MEMORY", "BOOT_FAIL",
-    "DEADLINE", "PREEMPTED",
-})
 # Test seams: the Slurm submission, the job poll, the release/cancel of a held
 # job, the policy call and the wait.
 _SUBMIT_MPS = None
@@ -78,6 +78,45 @@ _SLURM_ACTION = None
 _HELD_RELEASES = 2       # releases of a launch-failed held job before it is cancelled
 _POLICY_MODE = None      # None: choose by interpreter; "inprocess" | "launcher"
 _SLEEP = time.sleep
+
+
+class _ResumeError(RoundsError):
+    """Keep the monitor's recovery step while routing retries through run_rounds."""
+
+    def __init__(self, result: dict):
+        code = "rounds_slurm_unavailable" if result.get("code") == "slurm_status_unavailable" else "rounds_job_invalid"
+        super().__init__(code, result.get("message") or f"Cannot reconcile submission: {result.get('errors')}")
+        self.action = result.get("next_action") or "Inspect the submission."
+        if result.get("code") == "slurm_submit_failed" and result.get("job_id"):
+            self.action = f"If still active, cancel the revoked job with mdclaw cancel_job --job-id {result['job_id']}."
+
+
+def _poll_leader(node_id: str, metadata: dict) -> Optional[str]:
+    """Use a group receipt to recover even if every tracker append failed."""
+    receipt = metadata.get("slurm_registration") or {}
+    return node_id if metadata.get("slurm_submission_group") or receipt.get("group") else None
+
+
+def _check_submission(job_dir: str, output_dir: str, node_id: str) -> dict:
+    """The same node-directed reconciliation applies before and after the first stamp."""
+    from mdclaw.slurm.monitor import check_job
+
+    result = (_CHECK_JOB or check_job)(node_id=node_id, job_dir=job_dir, output_dir=output_dir) or {}
+    if result.get("code") in {"slurm_submit_failed", "slurm_node_not_submitted"}:
+        raise _ResumeError(result)
+    return result
+
+
+def _seal_failure(job_dir: str, node_id: str, message: str, code: Optional[str]) -> None:
+    """Retry a transient write while still holding the original claim."""
+    from mdclaw.node.failure import record_started_failure
+
+    result = {"success": False, "code": code, "errors": [message]}
+    recorded = record_started_failure(job_dir, node_id, result)
+    if recorded.get("success") and recorded.get("node_status") == "failed":
+        return
+    reason = recorded.get("node_recording_error") or "failure not confirmed"
+    raise RoundsError(code="rounds_job_invalid", message=f"Cannot seal {node_id}: {reason}")
 
 
 def _fail_ended_segment(job_dir: str, node_id: str, job_id: str, code: str, message: str) -> None:
@@ -90,6 +129,8 @@ def _fail_ended_segment(job_dir: str, node_id: str, job_id: str, code: str, mess
                           tool="slurm")
     except NodeAlreadyRunningError as exc:
         raise RoundsError(code="rounds_round_in_progress", message=str(exc)) from exc
+    except OSError as exc:
+        raise RoundsError(code="rounds_job_invalid", message=f"Cannot seal {node_id}: {exc}") from exc
 
 
 def _stage_args_to_flags(stage_args: dict, stage_fn=None) -> list[str]:
@@ -176,11 +217,53 @@ class _Driver:
         self.slurm_jobs: list[dict] = []
         self.warnings: list[str] = []
         self._held: dict[str, int] = {}
+        # A completed policy's next_round artifact is immutable. Cache only
+        # its replica ids, so a large WE run reads each past plan once.
+        self._policy_members: dict[str, set[int]] = {}
 
     # ------------------------------------------------------------------ state
 
+    def checked_state(self) -> dict:
+        """Validate the index against the plans before executing or advancing it."""
+        from mdclaw.node import publication
+        from mdclaw.node.progress import rebuild_progress_index
+
+        if publication.pending(Path(self.job_dir)):
+            repair = rebuild_progress_index(self.job_dir)
+            if not repair["success"]:
+                raise RoundsError(code="rounds_round_incomplete", message=str(repair["errors"]))
+        # A competing driver may already have published a replacement's round.
+        state = scheme_state(self.job_dir, self.scheme_id, repair_index=True, expected_scheme=self.scheme)
+        expected = set(range(1, self.scheme["start"]["n_replicas"] + 1))
+        for index, summary in enumerate(state["rounds"], start=1):
+            actual = set(summary["latest"])
+            if summary["round"] != index or actual != expected:
+                raise RoundsError(
+                    code="rounds_round_incomplete",
+                    message=(f"Round {index} does not match its plan. Indexed round {summary['round']}, "
+                             f"missing replicas {sorted(expected - actual)[:10]}, "
+                             f"unexpected replicas {sorted(actual - expected)[:10]}."),
+                )
+            if index == state["current_round"]:
+                break
+            done = completed_segments(summary)
+            if len(done) + summary["n_retired"] != len(expected):
+                raise RoundsError(code="rounds_round_incomplete", message=f"Round {index} has unfinished replicas.")
+            if self.scheme["policy"] == REPLICAS_POLICY:
+                expected = set(done)
+                continue
+            policy = summary.get("policy") or {}
+            if policy.get("status") != "completed":
+                raise RoundsError(code="rounds_round_incomplete", message=f"Round {index} has no completed policy.")
+            node_id = policy["node_id"]
+            if node_id not in self._policy_members:
+                plan = self._read_plan(index, node_id)
+                self._policy_members[node_id] = set() if plan["stop"] else {c["replica"] for c in plan["children"]}
+            expected = self._policy_members[node_id]
+        return state
+
     def round_summary(self, round_index: int) -> dict:
-        for summary in scheme_state(self.job_dir, self.scheme_id)["rounds"]:
+        for summary in self.checked_state()["rounds"]:
             if summary["round"] == round_index:
                 return summary
         raise RoundsError(code="rounds_round_incomplete",
@@ -195,6 +278,17 @@ class _Driver:
         return _read_node_json(self.job_dir, node_id) is not None
 
     # --------------------------------------------------------------- creation
+
+    @staticmethod
+    def _check_creation(result: dict, node_id: str) -> None:
+        if result.get("success"):
+            return
+        if result.get("code") == "rounds_scheme_closed":
+            raise RoundsError(code="rounds_scheme_closed", message=result["message"])
+        raise RoundsError(
+            code="rounds_create_failed",
+            message=f"{node_id}: {result.get('code')}: {result.get('error') or result.get('message')}",
+        )
 
     def create_segments(self, round_index: int, plan: dict, policy_node: Optional[str]) -> list[str]:
         """Create the segments of ``round_index`` from a plan; idempotent.
@@ -215,15 +309,24 @@ class _Driver:
                 weight=child["weight"], conditions=child["conditions"], extra=child["extra"],
                 policy_node=policy_node, retry_of=None,
             ))
+        if len(specs) != len(plan["children"]):
+            indexed = self.checked_state()["current_round"]
+            if indexed is None or indexed < round_index:
+                raise RoundsError(code="rounds_round_incomplete",
+                                  message=f"Round {round_index} has segments missing from the index.")
         created: list[str] = []
         if specs:
-            for result in _create_nodes_bulk(self.job_dir, specs):
-                if not result.get("success"):
-                    raise RoundsError(
-                        code="rounds_create_failed",
-                        message=f"{result.get('existing_node_id') or result.get('node_id') or 'segment'}: "
-                                f"{result.get('code')}: {result.get('error') or result.get('message')}",
-                    )
+            try:
+                outcomes = _create_nodes_bulk(
+                    self.job_dir, specs, validate_progress=lambda progress: check_scheme_snapshot(progress, self.scheme),
+                )
+            except ValueError as exc:
+                raise RoundsError(code="rounds_job_invalid", message=str(exc)) from exc
+            except OSError as exc:
+                raise RoundsError(code="rounds_round_incomplete",
+                                  message=f"Round {round_index} publication interrupted: {exc}") from exc
+            for result in outcomes:
+                self._check_creation(result, result.get("existing_node_id") or result.get("node_id") or "segment")
                 created.append(result["node_id"])
         if created:
             write_event(
@@ -277,11 +380,7 @@ class _Driver:
                                   weight=weight, conditions=conditions, extra=extra,
                                   policy_node=policy_node, retry_of=retry_of)
         result = create_node(self.job_dir, **spec)
-        if not result.get("success"):
-            raise RoundsError(
-                code="rounds_create_failed",
-                message=f"{node_id}: {result.get('code')}: {result.get('error') or result.get('message')}",
-            )
+        self._check_creation(result, node_id)
         return node_id
 
     def _retry_segment(self, failed_id: str, round_index: int, replica: int, attempt: int) -> str:
@@ -321,7 +420,11 @@ class _Driver:
             if not pending and not failed:
                 return summary
             if pending:
+                if self._wait_for_packed_followers(summary, pending):
+                    continue  # the worker may have finished the remaining segments
                 if self.executor == "mps":
+                    if self._reconcile_pending(pending):
+                        continue  # adoption or release invalidated the round snapshot
                     self._run_segments_mps(round_index, pending)
                 else:
                     for node_id in pending:
@@ -345,27 +448,33 @@ class _Driver:
             logger.error("rounds: %s raised %s: %s", node_id, type(exc).__name__, exc)
             result = {"success": False, "code": "unhandled_exception",
                       "message": f"{type(exc).__name__}: {exc}", "errors": [str(exc)]}
+        except BaseException as exc:
+            if self._node_status(node_id) == "running":
+                try:
+                    _seal_failure(self.job_dir, node_id, str(exc) or type(exc).__name__, "unhandled_exception")
+                except Exception:
+                    logger.exception("Could not seal interrupted node %s", node_id)
+            raise
         if not isinstance(result, dict):
             result = {"success": False, "code": "unhandled_exception",
                       "message": f"tool returned {type(result).__name__}, not a result dict"}
         if self._node_status(node_id) == "running":
             # The tool exited without sealing its node (an exception past
             # begin_node); seal it so the round can retry instead of waiting.
-            from mdclaw._node import fail_node
-
-            fail_node(self.job_dir, node_id,
-                      errors=[result.get("message") or "stage tool exited without sealing the node"],
-                      code=result.get("code"))
+            _seal_failure(self.job_dir, node_id, result.get("message") or "stage tool exited without sealing the node",
+                          result.get("code"))
         return result
 
     @contextmanager
     def _own_pending(self, node_id: str, role: str):
         """A pending status may already belong to a worker in preflight."""
-        from mdclaw.node.lifecycle import NodeAlreadyRunningError, NodeSealedError, _node_reservation
+        from mdclaw.node.lifecycle import NodeAlreadyRunningError, NodeSealedError, SchemeClosedError, _node_reservation
 
         try:
             with _node_reservation(self.job_dir, node_id, rounds_owner=(self.executor, self.scheme_id, role)):
                 yield
+        except SchemeClosedError as exc:
+            raise RoundsError(code="rounds_scheme_closed", message=str(exc)) from exc
         except (NodeAlreadyRunningError, NodeSealedError) as exc:
             raise RoundsError(code="rounds_round_in_progress", message=str(exc)) from exc
 
@@ -376,7 +485,6 @@ class _Driver:
     def _seal_stale(self, records: list[dict], round_index: int) -> int:
         """Seal every running record whose owner is gone (``rounds_owner_lost``)
         so the round retries it; returns how many were sealed."""
-        from mdclaw._node import fail_node
         from mdclaw.node.lifecycle import NodeAlreadyRunningError, NodeSealedError, _node_reservation
 
         sealed = 0
@@ -388,9 +496,8 @@ class _Driver:
             try:
                 with _node_reservation(self.job_dir, node_id, stale_owner=record["owner"]):
                     logger.warning("rounds: %s has no live owner (%s); sealing it failed for retry", node_id, reason)
-                    fail_node(self.job_dir, node_id,
-                              errors=[f"the run_rounds that was running this node is gone: {reason}"],
-                              code="rounds_owner_lost")
+                    _seal_failure(self.job_dir, node_id, f"the run_rounds that was running this node is gone: {reason}",
+                                  code="rounds_owner_lost")
             except (NodeAlreadyRunningError, NodeSealedError):
                 continue
             self.recovered.append({"node_id": node_id, "round": round_index, "reason": reason})
@@ -474,6 +581,79 @@ class _Driver:
                  "--platform", "CUDA"]
         return " ".join(shlex.quote(str(p)) for p in parts)
 
+    def _fail_stranded(self, job_id: str, result: dict) -> None:
+        # Left the queue with no record: the packed nodes are
+        # stranded; seal them so the round retries them.
+        for stranded in result.get("stranded_nodes") or []:
+            if stranded.get("job_dir") == self.job_dir and stranded.get("node_id"):
+                _fail_ended_segment(self.job_dir, stranded["node_id"], job_id, "slurm_job_vanished",
+                                    f"Slurm job {job_id} vanished before the segment finished")
+        logger.warning("rounds: Slurm job %s vanished; its segments are failed for retry", job_id)
+
+    def _wait_for_packed_followers(self, summary: dict, pending: list[str]) -> bool:
+        """A sealed leader's registration still grants its worker the rest of the batch."""
+        from mdclaw.node.lifecycle import allocation_end_path
+
+        waiting = set(pending)
+        jobs = {}
+        ends = {}
+        # Retrying a failed leader changes the latest replica attempt, but
+        # the earlier attempt still carries the grant for its followers.
+        leaders = (segment_node_id(self.scheme_id, summary["round"], replica, attempt)
+                   for replica, record in summary["latest"].items()
+                   for attempt in range(record["attempt"] + 1)
+                   if attempt < record["attempt"] or record["status"] != "pending")
+        for leader in leaders:
+            node = _read_node_json(self.job_dir, leader)
+            if node is None:
+                raise RoundsError("rounds_job_invalid", f"Cannot verify registration of {leader}.")
+            meta = node.get("metadata") or {}
+            receipt = meta.get("slurm_registration")
+            if receipt is None:
+                continue
+            members = receipt.get("members") if isinstance(receipt, dict) else None
+            if not isinstance(members, list) or not members or members[0] != leader:
+                raise RoundsError("rounds_job_invalid", f"Invalid registration on {leader}.")
+            if waiting.isdisjoint(members[1:]):
+                continue
+            end = allocation_end_path(self.job_dir, meta)
+            if not end:
+                raise RoundsError("rounds_job_invalid", f"Invalid MPS registration on {leader}.")
+            if end.is_file():
+                continue
+            job_id = meta["slurm_job_id"]
+            if self.executor != "mps":
+                raise RoundsError("rounds_round_in_progress",
+                                  f"Slurm job {job_id} still owns the batch of {leader}. Resume with --executor mps.")
+            jobs[job_id] = leader
+            ends[job_id] = end
+        if not jobs:
+            return False
+        self._wait_for_jobs(jobs, ends=ends)
+        return True
+
+    def _reconcile_pending(self, pending: list[str]) -> bool:
+        """A submitter can die with an entire allocation reserved but no nodes queued."""
+        for node_id in pending:
+            node = _read_node_json(self.job_dir, node_id)
+            if node is None:
+                raise RoundsError("rounds_job_invalid", f"Cannot read {node_id} before submission.")
+            if node.get("status") != "pending":
+                return True
+            intent = (node.get("metadata") or {}).get("slurm_submission_intent_id")
+            if not intent:
+                continue
+            result = _check_submission(self.job_dir, self.slurm_output_dir, node_id)
+            if result.get("code") == "slurm_job_vanished":
+                self._fail_stranded(result["job_id"], result)
+            elif not result.get("success"):
+                raise _ResumeError(result)
+            current = _read_node_json(self.job_dir, node_id) or {}
+            if (current.get("metadata") or {}).get("slurm_submission_intent_id") == intent:
+                raise RoundsError("rounds_job_invalid", f"Reservation of {node_id} did not settle. Retry check_job.")
+            return True
+        return False
+
     def _run_segments_mps(self, round_index: int, pending: list[str]) -> None:
         """Submit the pending segments as MPS tasks (tasks_per_gpu x gpus per
         job, segments_per_task segments run one after another per task) and
@@ -497,9 +677,11 @@ class _Driver:
                                   math.ceil(len(pending) / (chunk * self.mps_max_jobs))))
         groups = [pending[i:i + per_task] for i in range(0, len(pending), per_task)]
         Path(self.slurm_output_dir).mkdir(parents=True, exist_ok=True)
-        job_ids: list[str] = []
+        jobs: dict[str, Optional[str]] = {}
         submitted: dict[str, str] = {}
         for k in range(0, len(groups), chunk):
+            if isinstance(read_scheme(self.job_dir, self.scheme_id).get("closed"), dict):
+                raise RoundsError(code="rounds_scheme_closed", message=f"Scheme {self.scheme_id!r} was closed.")
             job_groups = groups[k:k + chunk]
             batch = [nid for group in job_groups for nid in group]
             if per_task == 1:
@@ -524,14 +706,16 @@ class _Driver:
                              f"{(result or {}).get('code')}: {(result or {}).get('message') or (result or {}).get('error')}"),
                 )
             job_id = str(result["slurm_job_id"])
-            job_ids.append(job_id)
+            leader = batch[0]
+            metadata = (_read_node_json(self.job_dir, leader) or {}).get("metadata") or {}
+            jobs[job_id] = _poll_leader(leader, metadata)
             submitted.update(dict.fromkeys(batch, job_id))
             self.slurm_jobs.append({"slurm_job_id": job_id, "round": round_index, "segments": batch,
                                     "tasks": len(tasks), "segments_per_task": per_task})
             self.segments_run += len(batch)
             logger.info("rounds: round %d: %d segments submitted as MPS job %s (%d tasks)",
                         round_index, len(batch), job_id, len(tasks))
-        self._wait_for_jobs(job_ids)
+        self._wait_for_jobs(jobs)
         not_reached = 0
         for nid in pending:
             status = self._node_status(nid)
@@ -568,7 +752,9 @@ class _Driver:
             records = {r["node_id"]: r for r in summary["latest"].values()}
             if summary["policy"]:
                 records[summary["policy"]["node_id"]] = summary["policy"]
-            job_ids: set[str] = set()
+            # A resumed MPS allocation may have no tracker records yet.
+            # Its leader links to the whole allocation, including other slots.
+            jobs: dict[str, Optional[str]] = {}
             live: list[str] = []
             stale: list[dict] = []
             foreign: list[dict] = []
@@ -577,9 +763,11 @@ class _Driver:
                 status = node.get("status")
                 if status not in _OPEN_STATUSES:
                     continue
-                job_id = (node.get("metadata") or {}).get("slurm_job_id")
+                meta = node.get("metadata") or {}
+                job_id = meta.get("slurm_job_id")
                 if job_id:
-                    job_ids.add(str(job_id))
+                    job_id = str(job_id)
+                    jobs[job_id] = jobs.get(job_id) or _poll_leader(nid, meta)
                     continue
                 record = records.get(nid) or {"node_id": nid, "status": status}
                 if record.get("stale"):
@@ -594,49 +782,72 @@ class _Driver:
                                   message=self._in_progress_message(round_index, foreign))
             if stale:
                 self._seal_stale(stale, round_index)
-            if job_ids:
-                self._wait_for_jobs(sorted(job_ids))
-            if not live and not job_ids:
+            if jobs:
+                self._wait_for_jobs(jobs)
+                # A terminal scheduler state is not proof of a persisted
+                # transition. Do not poll the same ended job forever.
+                for nid in node_ids:
+                    current = _read_node_json(self.job_dir, nid)
+                    if current is None:
+                        raise RoundsError(code="rounds_job_invalid", message=f"Cannot read {nid} after job exit")
+                    job_id = str((current.get("metadata") or {}).get("slurm_job_id"))
+                    if current.get("status") in _OPEN_STATUSES and job_id in jobs:
+                        raise RoundsError(code="rounds_job_invalid",
+                                          message=f"Job {job_id} ended but {nid} is still {current['status']}. "
+                                                  "Inspect its status and retry check_job.")
+            if not live and not jobs:
                 return
-            if live and not job_ids:
+            if live and not jobs:
                 logger.info("rounds: waiting for %d batch segment(s) running under a live owner", len(live))
                 _SLEEP(self.mps_poll_seconds)
 
-    def _wait_for_jobs(self, job_ids: list[str]) -> None:
-        """Poll check_job until every job is terminal. check_job reflects the
-        state onto the packed nodes (running; failed / zombie at the end)."""
+    def _wait_for_jobs(self, jobs: dict[str, Optional[str]], *, ends: Optional[dict[str, Path]] = None) -> None:
+        """Poll once per allocation. A group leader lets check_job finish
+        group registration and recover missing links before observing Slurm."""
         check = _CHECK_JOB
         if check is None:
             from mdclaw.slurm.monitor import check_job
 
             check = check_job
-        remaining = list(job_ids)
-        unavailable = 0
+        remaining = sorted(jobs)
+        unavailable = dict.fromkeys(jobs, 0)
         while remaining:
             still: list[str] = []
             for job_id in remaining:
-                result = check(job_id, job_dir=self.job_dir, output_dir=self.slurm_output_dir) or {}
-                state = str(result.get("state") or "").upper()
+                leader = jobs[job_id]
+                if leader:
+                    result = _check_submission(self.job_dir, self.slurm_output_dir, leader)
+                    if result.get("code") == "slurm_submit_not_found":
+                        raise RoundsError(code="rounds_job_invalid",
+                                          message=f"Cannot resume job {job_id}: {result.get('message')}")
+                    if result.get("success") and str(result.get("job_id")) != job_id:
+                        raise RoundsError(code="rounds_job_invalid",
+                                          message=f"Submission of {leader} changed while checking job {job_id}.")
+                else:
+                    result = check(job_id, job_dir=self.job_dir, output_dir=self.slurm_output_dir) or {}
+                state = normalize_state(result.get("state"))
+                if ends:
+                    # Confirmed queue absence retires even a sealed allocation
+                    # whose scheduler accounting record has already expired.
+                    if ends[job_id].is_file():
+                        continue
+                    if state in _SLURM_TERMINAL or result.get("code") == "slurm_job_vanished":
+                        raise RoundsError("rounds_job_invalid",
+                                          f"Cannot verify retirement of job {job_id}. Retry check_job.")
                 if result.get("code") == "slurm_job_vanished":
-                    # Left the queue with no record: the packed nodes are
-                    # stranded; seal them so the round retries them.
-                    for stranded in result.get("stranded_nodes") or []:
-                        if stranded.get("job_dir") == self.job_dir and stranded.get("node_id"):
-                            _fail_ended_segment(self.job_dir, stranded["node_id"], job_id, "slurm_job_vanished",
-                                                f"Slurm job {job_id} vanished before the segment finished")
-                    logger.warning("rounds: Slurm job %s vanished; its segments are failed for retry", job_id)
+                    self._fail_stranded(job_id, result)
                     continue
                 if not result.get("success") or not state:
-                    unavailable += 1
-                    if unavailable > 20:
+                    unavailable[job_id] += 1
+                    if unavailable[job_id] > 20:
                         raise RoundsError(
                             code="rounds_slurm_unavailable",
                             message=f"check_job could not read the state of {job_id}: {result.get('errors')}",
                         )
                     still.append(job_id)
                     continue
-                unavailable = 0
-                if state in _SLURM_TERMINAL or state.startswith("CANCELLED"):
+                unavailable[job_id] = 0
+                if state in _SLURM_TERMINAL:
                     logger.info("rounds: Slurm job %s ended %s", job_id, state)
                     continue
                 if state == "PENDING":
@@ -731,6 +942,8 @@ class _Driver:
 
     def plan_round(self, round_index: int) -> tuple[dict, Optional[str]]:
         summary = self.round_summary(round_index)
+        if summary["all_retired"]:
+            return {"stop": True, "stop_reason": "all replicas retired"}, None
         done = completed_segments(summary)
         required = summary["n_replicas"] - summary.get("n_retired", 0)
         if len(done) != required:
@@ -772,16 +985,7 @@ class _Driver:
                     code="rounds_policy_failed",
                     message=f"{node_id}: {result.get('code')}: {result.get('message') or result.get('error')}",
                 )
-        plan_file = _read_artifact_from_node(self.job_dir, node_id, NEXT_ROUND_ARTIFACT)
-        if not plan_file or not Path(plan_file).is_file():
-            raise RoundsError(code="rounds_plan_invalid",
-                              message=f"{node_id} registered no '{NEXT_ROUND_ARTIFACT}' artifact")
-        try:
-            raw = json.loads(Path(plan_file).read_text())
-        except ValueError as exc:
-            raise RoundsError(code="rounds_plan_invalid",
-                              message=f"{node_id}: next_round is not JSON: {exc}") from exc
-        plan = validate_next_round(raw, scheme_id=self.scheme_id, round_index=round_index)
+        plan = self._read_plan(round_index, node_id)
         parents = set(done.values())
         starts = sorted({c["start_node_id"] for c in plan["children"] if c["start_node_id"]})
         for child in plan["children"]:
@@ -794,6 +998,18 @@ class _Driver:
         if starts:
             _validate_start_nodes(self.job_dir, starts)
         return plan, node_id
+
+    def _read_plan(self, round_index: int, node_id: str) -> dict:
+        plan_file = _read_artifact_from_node(self.job_dir, node_id, NEXT_ROUND_ARTIFACT)
+        if not isinstance(plan_file, str):
+            raise RoundsError(code="rounds_plan_invalid",
+                              message=f"{node_id} registered no '{NEXT_ROUND_ARTIFACT}' artifact")
+        try:
+            raw = json.loads(Path(plan_file).read_text())
+        except (ValueError, OSError) as exc:
+            raise RoundsError(code="rounds_plan_invalid",
+                              message=f"{node_id}: cannot read next_round JSON: {exc}") from exc
+        return validate_next_round(raw, scheme_id=self.scheme_id, round_index=round_index)
 
     def _create_policy_node(self, round_index: int, done: dict[int, str], attempt: int) -> str:
         from mdclaw._node import create_node
@@ -816,25 +1032,8 @@ class _Driver:
                                   "policy": self.scheme["policy"],
                                   "previous_policy_node_id": previous}},
         )
-        if not result.get("success"):
-            raise RoundsError(
-                code="rounds_create_failed",
-                message=f"{node_id}: {result.get('code')}: {result.get('error') or result.get('message')}",
-            )
+        self._check_creation(result, node_id)
         return node_id
-
-    # -------------------------------------------------------------- estimates
-
-    def aggregate_estimate(self) -> Optional[float]:
-        """Completed segments x the scheme's segment length, when known."""
-        per_segment = (self.scheme.get("stage_args") or {}).get("simulation_time_ns")
-        if not isinstance(per_segment, (int, float)) or isinstance(per_segment, bool):
-            return None
-        completed = sum(
-            summary["status_counts"].get("completed", 0)
-            for summary in scheme_state(self.job_dir, self.scheme_id)["rounds"]
-        )
-        return round(completed * float(per_segment), 6)
 
 
 def run_rounds(
@@ -873,8 +1072,8 @@ def run_rounds(
         scheme_id: The scheme recorded by ``setup_rounds``.
         max_rounds: Rounds to plan in this call (default: the scheme's
             ``max_rounds``, else until another limit or the policy stops).
-        max_aggregate_ns: Stop once completed segments x segment length
-            reaches this (needs ``stage_args.simulation_time_ns``).
+        max_aggregate_ns: Stop at a round boundary once cumulative segment
+            time reaches this. Uses the recorded stage duration or default.
         max_wall_hours: Stop before a round that would overrun this budget
             (a Slurm time limit minus a margin).
         executor: ``local`` (segments run one after another in this
@@ -916,6 +1115,11 @@ def run_rounds(
         sealed ``rounds_owner_lost`` and retried), ``slurm_jobs`` (``mps``),
         ``stopped_because`` and ``next_action``.
     """
+    from mdclaw.simulation.run_guard import cli_flags, rounds_outside_allocation
+
+    # Capture the requested limits before applying scheme defaults.
+    jd = Path(job_dir).resolve()
+    resume = shlex.join(["mdclaw", "run_rounds", "--job-dir", str(jd), *cli_flags(run_rounds, locals())])
     started = time.monotonic()
     driver: Optional[_Driver] = None
     rounds_done = 0
@@ -941,8 +1145,6 @@ def run_rounds(
             # a login node that is MD outside an allocation. Refused here,
             # before a segment is touched (the stage tool would refuse each
             # one with md_outside_allocation).
-            from mdclaw.simulation.run_guard import rounds_outside_allocation
-
             refusal = rounds_outside_allocation(job_dir, scheme_id, max_rounds=max_rounds,
                                                 max_aggregate_ns=max_aggregate_ns,
                                                 max_wall_hours=max_wall_hours)
@@ -960,8 +1162,46 @@ def run_rounds(
         last_round_seconds: Optional[float] = None
         stopped: Optional[str] = None
         stop_reason: Optional[str] = None
+        duration = segment_duration(scheme.get("stage_args") or {}, driver.stage_fn)
+        if duration is None and max_aggregate_ns is not None and executor == "mps":
+            # A pre-pinning scheme can still resume on a host with the
+            # corresponding stage installed. Do not infer defaults from a
+            # different stage or from a previous segment's measured length.
+            try:
+                stage, _ = resolve_tool(scheme["stage_tool"])
+            except (ImportError, RoundsError):
+                stage = None
+            duration = segment_duration({}, stage)
+        if max_aggregate_ns is not None and (
+                isinstance(max_aggregate_ns, bool) or not isinstance(max_aggregate_ns, (float, int))
+                or not math.isfinite(max_aggregate_ns) or max_aggregate_ns < 0):
+            raise RoundsError(code="rounds_scheme_invalid", message="max_aggregate_ns must be finite and nonnegative.")
         while True:
-            state = scheme_state(job_dir, scheme_id)
+            state = driver.checked_state()
+            # A round is committed once its policy has stopped or published
+            # the next frontier. Replaying an interrupted commit is idempotent.
+            frontier = state["rounds"][-1] if state["rounds"] else None
+            if frontier and frontier["all_retired"]:
+                stopped, stop_reason = "policy", "all replicas retired"
+                break
+            if max_aggregate_ns is not None:
+                aggregate = aggregate_time(job_dir, scheme, state)
+                if aggregate is None:
+                    raise RoundsError(code="rounds_scheme_invalid",
+                                      message="Cannot verify simulation_time_ns of completed segments.")
+                if (not frontier or not frontier["started"]) and aggregate >= max_aggregate_ns:
+                    stopped = "max_aggregate_ns"
+                    break
+                needs_segments = (not frontier or len(completed_segments(frontier)) + frontier["n_retired"]
+                                  < frontier["n_replicas"])
+                if duration is None and needs_segments:
+                    raise RoundsError(code="rounds_scheme_invalid",
+                                      message="Cannot determine simulation_time_ns for the aggregate limit.")
+            # A fulfilled cumulative limit takes precedence over a per-call
+            # stop. Offering the same continuation would make no progress.
+            if max_rounds is not None and rounds_done and rounds_done >= max_rounds:
+                stopped = "max_rounds"
+                break
             if state["current_round"] is None:
                 driver.create_segments(1, first_round_plan(scheme), None)
                 continue
@@ -976,27 +1216,36 @@ def run_rounds(
             last_round_seconds = time.monotonic() - round_started
             rounds_done += 1
             if plan["stop"]:
+                state = driver.checked_state()
                 stopped, stop_reason = "policy", plan.get("stop_reason")
                 break
             driver.create_segments(current + 1, plan, policy_node)
-            if max_rounds is not None and rounds_done >= max_rounds:
-                stopped = "max_rounds"
-                break
-            aggregate = driver.aggregate_estimate()
-            if max_aggregate_ns is not None and aggregate is not None and aggregate >= max_aggregate_ns:
-                stopped = "max_aggregate_ns"
-                break
+        if stopped != "max_aggregate_ns":
+            aggregate = aggregate_time(job_dir, scheme, state)
     except RoundsError as exc:
         extra: dict[str, Any] = {}
-        if exc.code == "rounds_scheme_closed":
+        if isinstance(exc, _ResumeError):
+            extra["next_action"] = f"{exc.action} Then resume with {resume}"
+        elif exc.code == "rounds_scheme_closed":
             from mdclaw.rounds.scheme import _analysis_hint
 
             policy = closed_policy
             extra["next"] = scheme_next(job_dir, scheme_id, done=str(exc), policy=policy)
             extra["next_action"] = (f"the scheme is closed; {_analysis_hint(policy)} "
                                     f"(mdclaw inspect_rounds --job-dir {job_dir} --scheme-id {scheme_id})")
+        elif exc.code == "rounds_scheme_changed":
+            extra["next_action"] = f"Review the replacement with inspect_rounds, then reload it with {resume}"
+        elif exc.code == "rounds_round_incomplete":
+            extra["next_action"] = (
+                f"Check access to the original nodes, run mdclaw rebuild_progress_index --job-dir {shlex.quote(str(jd))}, "
+                f"then retry: {resume}"
+            )
+        elif exc.code == "rounds_scheme_invalid":
+            extra["next_action"] = ("Check the reported settings against the original temperature, duration and max_aggregate_ns records. "
+                                    "If the duration is unknown, use setup_rounds with an explicit "
+                                    "stage_args.simulation_time_ns and a new scheme_id.")
         else:
-            extra["next_action"] = f"fix the cause, then rerun: mdclaw run_rounds --job-dir {job_dir} --scheme-id {scheme_id}"
+            extra["next_action"] = f"fix the cause, then rerun: {resume}"
         return _error(
             exc, job_dir=job_dir, scheme_id=scheme_id, rounds_completed=rounds_done,
             segments_run=driver.segments_run if driver else 0,
@@ -1008,16 +1257,17 @@ def run_rounds(
             **extra,
         )
 
-    state = scheme_state(job_dir, scheme_id)
-    jd = Path(job_dir).resolve()
+    done = None
     if stopped == "policy":
+        done = stop_reason or "policy stop"
         from mdclaw.rounds.scheme import _analysis_hint
 
         next_action = f"scheme {scheme_id!r} finished ({stop_reason or 'policy stop'}); {_analysis_hint(scheme['policy'])}"
+    elif stopped == "max_aggregate_ns":
+        done = f"aggregate target reached ({aggregate:g} ns)"
+        next_action = f"{done}. To sample more, raise --max-aggregate-ns."
     else:
-        next_action = f"mdclaw run_rounds --job-dir {jd} --scheme-id {scheme_id}"
-        if executor != "local":
-            next_action += f" --executor {executor}"
+        next_action = resume
     n_failed = len(driver.failures)
     return {
         "success": True,
@@ -1044,10 +1294,9 @@ def run_rounds(
         "slurm_jobs": driver.slurm_jobs,
         "stopped_because": stopped,
         "stop_reason": stop_reason,
-        "aggregate_ns_estimate": driver.aggregate_estimate(),
+        "aggregate_ns_estimate": round(aggregate, 6) if aggregate is not None else None,
         "elapsed_seconds": round(time.monotonic() - started, 3),
         "warnings": driver.warnings,
         "next_action": next_action,
-        "next": scheme_next(job_dir, scheme_id, executor=executor, policy=scheme["policy"],
-                            done=(stop_reason or "policy stop") if stopped == "policy" else None),
+        "next": scheme_next(job_dir, scheme_id, resume=resume, policy=scheme["policy"], done=done),
     }

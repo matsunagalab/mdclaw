@@ -198,3 +198,12 @@ def require_packmol_memgen() -> None:
 
     if not packmol_memgen_wrapper.is_available():
         pytest.skip("packmol-memgen is required for this integration test")
+
+
+def write_legacy_round_index(job, progress):
+    """Construct the progress-only representation used before the registry."""
+    import json
+
+    progress.pop("round_registry_version", None)
+    Path(job, "sampling_schemes.json").unlink(missing_ok=True)
+    Path(job, "progress.json").write_text(json.dumps(progress))

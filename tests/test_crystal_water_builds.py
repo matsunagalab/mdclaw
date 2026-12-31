@@ -13,7 +13,6 @@ from mdclaw.openmm_system.build import build_openmm_system
 from mdclaw.solvation import water
 from tests.test_crystal_water_contracts import _atom, _box
 from tests.test_crystal_waters import _job, _water
-from tests.test_openmm_system_server import _hydrogenated_dipeptide
 
 _CELL = "CRYST1   32.000   32.000   32.000  90.00  90.00  90.00 P 1           1\n"
 
@@ -38,6 +37,7 @@ def _build(pdb, model):
     return ElementTree.parse(result["system_xml"])
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("model", ["tip3p", "tip4pew", "spce"])
 def test_hmr_exempts_rigid_crystal_and_bulk_waters(tmp_path, model):
     xml = _build(_water_box(tmp_path), model)
@@ -48,6 +48,7 @@ def test_hmr_exempts_rigid_crystal_and_bulk_waters(tmp_path, model):
         assert frozenset((oxygen + 1, oxygen + 2)) in bonds
 
 
+@pytest.mark.slow
 def test_periodic_packmol_box_uses_solv_dimensions_without_cryst1(tmp_path):
     xml = _build(_water_box(tmp_path, cell=False), "opc")
     assert float(xml.find("./PeriodicBoxVectors/A").get("x")) == pytest.approx(3.2)
@@ -73,6 +74,7 @@ def test_fallback_rejects_unsupported_oxidation_state_before_solv(tmp_path, monk
     assert read_node(job, solv)["status"] == "pending"
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("ion, charge", [("Fe", 3), ("FE2", 2)])
 def test_iron_charge_survives_fallback_and_amber_xml(tmp_path, monkeypatch, ion, charge):
     job, solv = _ion_job(tmp_path, ion)
@@ -96,7 +98,10 @@ def test_unrecorded_water_cannot_enter_solv_under_an_openmm_alias(tmp_path, monk
     assert read_node(job, solv)["status"] == "pending"
 
 
+@pytest.mark.slow
 def test_undeclared_custom_gb_cannot_mix_with_a_solvated_box(tmp_path):
+    from tests.test_openmm_system_server import _hydrogenated_dipeptide
+
     import openmm.app
 
     src = _hydrogenated_dipeptide(tmp_path)
@@ -119,7 +124,10 @@ def test_undeclared_custom_gb_cannot_mix_with_a_solvated_box(tmp_path):
     assert not list(Path(job, "nodes", topo, "artifacts").glob("*.system.xml"))
 
 
+@pytest.mark.slow
 def test_implicit_amber_prep_branch_ignores_sibling_solvent_cache(tmp_path):
+    from tests.test_openmm_system_server import _hydrogenated_dipeptide
+
     job, solv, _ = _box(tmp_path)
     update_job_summaries(job, params={"solvation_type": "explicit", "water_model": "tip3p"})
     dry = create_node(job, "prep", parent_node_ids=[])["node_id"]
@@ -156,7 +164,10 @@ def test_solv_zero_must_agree_with_other_records(tmp_path, tool, record_present)
     assert read_node(job, topo)["status"] == "pending"
 
 
+@pytest.mark.slow
 def test_membrane_bundle_is_already_solvated_for_gb(tmp_path):
+    from tests.test_openmm_system_server import _hydrogenated_dipeptide
+
     pdb = tmp_path / "membrane.pdb"
     pdb.write_text(_CELL + _hydrogenated_dipeptide(tmp_path).read_text().split("END")[0]
                    + _water(1, 10) + _water(2, 15) + "END\n")
@@ -193,6 +204,7 @@ def test_unrecorded_four_site_water_with_an_elementless_extra_point(tmp_path, ex
     assert r.get("code") == "crystal_water_record_invalid", r.get("errors")
 
 
+@pytest.mark.slow
 def test_portable_box_validates_its_water_model_against_custom_xml(tmp_path):
     pdb = _water_box(tmp_path, cell=False)
     path = tmp_path / "solvation_metadata.json"
@@ -225,6 +237,7 @@ def test_fallback_recovery_names_a_backend_that_supports_the_ions(tmp_path, monk
     assert read_node(job, solv)["status"] == "pending"
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("xml_kind", ["renamed", "included"])
 @pytest.mark.parametrize("direct", [True, False])
 def test_loaded_water_template_must_match_the_solvation_model(tmp_path, direct, xml_kind):
@@ -264,6 +277,7 @@ def test_periodic_validation_never_fails_a_topology_owned_by_another_process(tmp
         assert read_owner(job, topo)["pid"] == owner.pid
 
 
+@pytest.mark.slow
 def test_periodic_topology_reserves_the_node_and_records_all_stages(tmp_path, monkeypatch):
     from mdclaw import _topology_pablo
     from mdclaw.node.owner import owner_is_this_process, read_owner
@@ -306,7 +320,10 @@ def test_missing_periodic_box_does_not_seal_the_topology_before_a_build(tmp_path
     assert "solv" in result["next_action"]
 
 
+@pytest.mark.slow
 def test_dry_prep_does_not_inherit_an_unrelated_adjacent_box(tmp_path):
+    from tests.test_openmm_system_server import _hydrogenated_dipeptide
+
     job, _, _ = _box(tmp_path)
     prep = create_node(job, "prep", parent_node_ids=[])["node_id"]
     pdb = _hydrogenated_dipeptide(tmp_path)

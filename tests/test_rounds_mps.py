@@ -162,7 +162,8 @@ class TestMpsExecutor:
         assert result["rounds_completed"] == 2 and result["segments_run"] == 6
         assert result["stopped_because"] == "max_rounds" and result["failures"] == []
         assert "--executor mps" in result["next_action"]
-        assert result["next"]["action"] == "run" and result["next"]["run_command"].endswith("--executor mps")
+        assert result["next"]["action"] == "run" and result["next"]["run_command"] == result["next_action"]
+        assert "--max-rounds 2" in result["next_action"] and "--mps-tasks-per-gpu 2" in result["next_action"]
         # 3 replicas at 2 per GPU: two jobs per round
         assert [s["job_name"] for s in fake_slurm.submissions] == [
             "rep_r0001_1", "rep_r0001_2", "rep_r0002_1", "rep_r0002_2"]
@@ -294,7 +295,9 @@ class TestMpsExecutor:
             "pcoord": [{"type": "distance", "name": "d", "selection_group1": "name C1", "selection_group2": "name C2"}],
             "bins": {"edges": [[0.5, 1.0, 1.5]]}, "walkers_per_bin": 2,
             "target": {"pcoord_ranges": [[2.5, None]]}}
-        (jd / "progress.json").write_text(json.dumps(progress))
+        from tests.pipeline_helpers import write_legacy_round_index
+
+        write_legacy_round_index(jd, progress)
         result = run_rounds(str(jd), "rep", max_rounds=1, executor="mps")
         assert result["success"] is True, result
         policy2 = read_node(str(jd), "analyze_rep_r0002")

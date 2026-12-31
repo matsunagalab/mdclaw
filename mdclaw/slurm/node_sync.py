@@ -31,12 +31,14 @@ from mdclaw._node import (
     record_node_failure,
 )
 from mdclaw.node.lifecycle import (
-    _apply_status, _node_reservation, cleared_slurm_job_ids, slurm_submission_matches,
+    _apply_status, _commit_status_locked, _node_reservation, allocation_end_path, cleared_slurm_job_ids,
+    slurm_submission_matches,
 )
 from mdclaw.node.owner import owner_liveness, owner_record_liveness, read_owner
 from mdclaw.node.validation import _node_is_terminal, _terminal_node_sealed_response
 
-from mdclaw.slurm import _base
+from mdclaw.slurm import _base, mps_group
+from mdclaw.slurm.states import FAILED_STATES, TERMINAL_STATES, normalize_state
 from mdclaw.slurm._base import _SLURM_SUBMISSION_INTENT_KEYS, _SLURM_SUBMISSION_METADATA_KEYS, logger
 
 
@@ -263,6 +265,9 @@ def _reserve_slurm_submission_on_node(
             owner_error = _submission_owner_error(job_dir, node_id, reserving_running=prior_status == "running")
             if owner_error:
                 return owner_error, None
+            # Resubmission can be the first operation after a crash between
+            # committing a release and publishing the corresponding event.
+            _publish_clear_event(job_dir, node_id, metadata)
             metadata.update({
                 "slurm_submission_intent_id": submission_intent_id,
                 "slurm_submission_kind": kind,
@@ -315,6 +320,10 @@ def _clear_slurm_submission_intent(
         metadata = data.setdefault("metadata", {})
         if metadata.get("slurm_submission_intent_id") != submission_intent_id:
             return
+        if metadata.get("slurm_job_id"):
+            # A prepared MPS leader needs a group decision. Dropping only
+            # its intent here would grant execution even if rollback failed.
+            return
         if submitted_job_id:
             task = metadata.get("slurm_array_task_id")
             worker_id = f"{submitted_job_id}_{task}" if task is not None else submitted_job_id
@@ -350,12 +359,14 @@ def _stamp_slurm_on_node(
     set_queued: bool = True,
     submission_intent_id: Optional[str] = None,
     mps_slot: Optional[int] = None,
+    hold_for_group: bool = False,
+    adopted: bool = False,
 ) -> Optional[str]:
     """Stamp SLURM-submission metadata onto a node's ``node.json``.
 
-    Returns an error string on failure (for caller to append to warnings),
-    or ``None`` on success. Never raises — stamping is a convenience, not a
-    correctness requirement.
+    Return an error string on failure or ``None`` on success. A stamp binds
+    a worker to its exact execution ID. For MPS it remains provisional until
+    all group receipts are committed and the local intent is removed.
 
     ``slurm_parent_job_id`` is recorded whenever *parent_job_id* is given
     (always for array children; also for single-job submissions so that
@@ -401,6 +412,12 @@ def _stamp_slurm_on_node(
                     f"could not stamp node {node_id}: submission intent "
                     f"mismatch (expected {submission_intent_id!r}, got {actual!r})"
                 )
+            group = metadata.get("slurm_submission_group")
+            if group:
+                members = metadata.get("slurm_submission_batch_nodes") or [node_id]
+                if members[0] != node_id or metadata.get("slurm_mps_slot") != mps_slot:
+                    return f"could not stamp node {node_id}: MPS slot or leader changed"
+                hold_for_group = True
             owner_error = _submission_owner_error(job_dir, node_id, stamping=slurm_job_id)
             if owner_error:
                 return owner_error["message"]
@@ -415,11 +432,29 @@ def _stamp_slurm_on_node(
                 or data.get("status")
                 or "pending"
             )
+            # A failed adoption has no submitter to cancel the job. Keep the
+            # original reservation recoverable if publication fails.
+            adopted = adopted or bool(metadata.get("slurm_submission_uncertain_at"))
+            reservation = {**data, "metadata": metadata.copy()} if adopted or hold_for_group else None
             metadata.update(meta)
-            for key in _SLURM_SUBMISSION_INTENT_KEYS:
-                metadata.pop(key, None)
-            # Publish status and ID together. Once a worker sees its job ID
-            # it can begin immediately, so a later queue write is unsafe.
+            members = metadata.get("slurm_submission_batch_nodes")
+            if actual:
+                # The stamp commits before tracking and follower release.
+                # Keep the exact grant so check_job can finish either step.
+                metadata["slurm_registration"] = {
+                    "intent": actual,
+                    "members": members or [node_id],
+                    "adopted": adopted,
+                    "job_name": metadata.get("slurm_submission_job_name"),
+                    "submitted_at": metadata.get("slurm_submission_intent_at"),
+                }
+                if group:
+                    metadata["slurm_registration"]["group"] = group
+            # A worker waits on the original intent throughout MPS group
+            # preparation, even when this slot already has its scheduler ID.
+            if not hold_for_group:
+                for key in _SLURM_SUBMISSION_INTENT_KEYS:
+                    metadata.pop(key, None)
             if set_queued and data.get("status") != "running":
                 data["status"] = "queued"
             data["updated_at"] = datetime.now(timezone.utc).isoformat()
@@ -428,7 +463,10 @@ def _stamp_slurm_on_node(
                 try:
                     _sync_progress_node_entry(str(job_dir), node_id, data)
                 except Exception as exc:
-                    _undo_stamp(data, prior_status)
+                    if reservation is not None:
+                        data = reservation
+                    else:
+                        _undo_stamp(data, prior_status)
                     _atomic_write_json(node_json, data)
                     return f"could not mark node {node_id} queued: {exc}"
         return None
@@ -463,7 +501,10 @@ def _undo_stamp(data: dict, prior_status: str) -> None:
     _retire_slurm_job(metadata, metadata["slurm_job_id"])
     for key in (*_SLURM_SUBMISSION_METADATA_KEYS, *_SLURM_SUBMISSION_INTENT_KEYS):
         metadata.pop(key, None)
-    if data.get("status") == "queued":
+    # A scheduler observation can advance queued to running before any
+    # worker claims the node. Rollback holds node.lock and has ruled out a
+    # live owner, so both provisional states must restore the prior status.
+    if data.get("status") in ("queued", "running"):
         data["status"] = prior_status if prior_status and prior_status != "queued" else "pending"
     data["updated_at"] = datetime.now(timezone.utc).isoformat()
 
@@ -473,8 +514,10 @@ def _rollback_slurm_stamp_on_node(
     node_id: str,
     slurm_job_id: str,
     prior_status: str,
+    *,
+    expected_intent: Optional[str] = None,
 ) -> Optional[str]:
-    """Remove SLURM metadata from a node after an array submit rollback."""
+    """Remove a matching grant after a partial group submission."""
     node_dir = Path(job_dir).resolve() / "nodes" / node_id
     node_json = node_dir / "node.json"
     if not node_json.exists():
@@ -490,7 +533,11 @@ def _rollback_slurm_stamp_on_node(
                 )
             metadata = data.setdefault("metadata", {})
             current_job_id = metadata.get("slurm_job_id")
-            if current_job_id != slurm_job_id or metadata.get("slurm_submission_intent_id"):
+            if expected_intent is not None and (metadata.get("slurm_registration") or {}).get("intent") != expected_intent:
+                # No stamp from this submission. The caller separately
+                # releases any intent that never made it to a grant.
+                return None
+            if current_job_id != slurm_job_id or metadata.get("slurm_submission_intent_id") not in (None, expected_intent):
                 return (
                     f"could not rollback node {node_id}: current "
                     f"slurm_job_id={current_job_id!r} does not match "
@@ -657,9 +704,10 @@ def wait_for_worker_stamp(job_dir: str, node_id: str, metadata: dict, worker: st
         budget = _submission_wait_seconds(metadata.get("slurm_submission_kind", "single"))
     deadline = time.monotonic() + budget
     while metadata.get("slurm_submission_intent_id") == intent:
-        if metadata.get("slurm_submission_uncertain_at"):
-            settle_uncertain_submission(job_dir, node_id, wait_seconds=0, worker_job_id=worker)
-            return
+        if metadata.get("slurm_submission_uncertain_at") or metadata.get("slurm_submission_group"):
+            result = settle_uncertain_submission(job_dir, node_id, wait_seconds=0, worker_job_id=worker)
+            if not result.get("busy"):
+                return
         if time.monotonic() >= deadline:
             return
         time.sleep(0.1)
@@ -670,6 +718,65 @@ def _mps_job_log_paths(output_dir: Path, job_name: str, job_id: str = "%j") -> t
     """The wrapper captures job startup and failures before a slot opens its own logs."""
     stem = output_dir / f"{job_name}_{job_id}"
     return f"{stem}.out", f"{stem}.err"
+
+
+def _stamped_job_record(jd: str, node_id: str, metadata: dict) -> dict:
+    """Reconstruct the tracking fields of a committed grant, including slot logs."""
+    job_id = str(metadata["slurm_job_id"])
+    receipt = metadata.get("slurm_registration") or {}
+    name = receipt.get("job_name")
+    script = metadata.get("slurm_script_file")
+    output_dir = str(Path(script).parent) if script else None
+    slot = metadata.get("slurm_mps_slot")
+    wrapper_logs = {}
+    if slot is not None and script and name:
+        stdout, stderr = _mps_job_log_paths(Path(script).parent, name, job_id)
+        wrapper_logs = {"job_stdout_log": stdout, "job_stderr_log": stderr}
+    return {
+        **wrapper_logs,
+        "job_id": job_id,
+        "parent_job_id": metadata.get("slurm_parent_job_id"),
+        "array_task_id": metadata.get("slurm_array_task_id"),
+        "mps_slot": slot,
+        "job_name": name,
+        "submitted_at": receipt.get("submitted_at"),
+        "status": "SUBMITTED",
+        "script_file": script,
+        "output_dir": output_dir,
+        "stdout_log": metadata.get("slurm_stdout_log"),
+        "stderr_log": metadata.get("slurm_stderr_log"),
+        "job_dir": jd,
+        "node_id": node_id,
+        "adopted": receipt.get("adopted", False),
+    }
+
+
+def _register_stamp(jd: str, node_id: str, metadata: dict, *, warnings: list[str], replay: bool = False,
+                    ended_job_id: Optional[str] = None) -> bool:
+    """Repair a tracking record and report whether to release packed followers."""
+    from mdclaw.slurm.tracker import _append_job_record, _find_records_by_job_id, _tracker_io
+
+    record = _stamped_job_record(jd, node_id, metadata)
+    receipt = metadata["slurm_registration"]
+    # The group decision owns execution. An observer can repair tracking
+    # after adoption or a confirmed end, even if the original append failed.
+    confirmed = receipt["adopted"] or record["job_id"] == ended_job_id
+    with _tracker_io(warnings):
+        records = _find_records_by_job_id(
+            record["job_id"], job_dir=jd, output_dir=record["output_dir"],
+        ) if replay else []
+        if any(r.get("job_dir") == jd and r.get("node_id") == node_id
+               and r.get("script_file") == record["script_file"] for r in records):
+            return True
+        if confirmed:
+            warnings.extend(_append_job_record(record) or ())
+    return confirmed
+
+
+def _release_packed_followers(jd: str, receipt: dict, *, ended_job_id: Optional[str] = None) -> None:
+    """Clear only reservations that still belong to this exact registration."""
+    for follower in receipt.get("members", [])[1:]:
+        _clear_slurm_submission_intent(jd, follower, receipt["intent"], submitted_job_id=ended_job_id)
 
 
 def settle_uncertain_submission(job_dir: str, node_id: str, *,
@@ -684,8 +791,6 @@ def settle_uncertain_submission(job_dir: str, node_id: str, *,
     the node is free), ``unknown`` (squeue could not answer: nothing
     changes) or ``none`` (no lost submission on this node).
     """
-    from mdclaw.slurm.tracker import _append_job_record
-
     jd = str(Path(job_dir).resolve())
     metadata = read_node(jd, node_id).get("metadata") or {}
     members = metadata.get("slurm_submission_batch_nodes") or [node_id]
@@ -693,11 +798,47 @@ def settle_uncertain_submission(job_dir: str, node_id: str, *,
         # A packed task has exactly one stamped node. Its followers stay
         # pending so the driver can retry any segment the task never reaches.
         leader = read_node(jd, members[0]).get("metadata") or {}
-        if leader.get("slurm_submission_intent_id") != metadata.get("slurm_submission_intent_id"):
+        receipt = leader.get("slurm_registration") or {}
+        matched = (leader.get("slurm_job_id") and receipt.get("members") == members
+                   and receipt.get("intent") == metadata.get("slurm_submission_intent_id"))
+        if not matched and leader.get("slurm_submission_intent_id") != metadata.get("slurm_submission_intent_id"):
             return {"outcome": "unknown", "slurm_job_id": None, "error": "the packed task changed"}
         node_id, metadata = members[0], leader
+    warnings = []
+    outcome = "settled"
+    recovered = {}
+    if metadata.get("slurm_submission_group"):
+        recovered = mps_group.recover(
+            jd, node_id, metadata, wait_seconds=wait_seconds, worker_job_id=worker_job_id)
+        if recovered.get("busy") and not worker_job_id and metadata.get("slurm_job_id"):
+            # A simultaneous monitor can report the scheduler's observation
+            # without claiming or changing a provisional grant.
+            return {"outcome": "settled", "provisional": True, "slurm_job_id": metadata["slurm_job_id"]}
+        if recovered["outcome"] not in ("settled", "adopted"):
+            return recovered
+        outcome = recovered["outcome"]
+        grant = read_node(jd, node_id).get("metadata") or {}
+        if (grant.get("slurm_job_id") != recovered["slurm_job_id"]
+                or (grant.get("slurm_registration") or {}).get("intent") != metadata["slurm_submission_intent_id"]
+                or grant.get("slurm_submission_intent_id")):
+            return {"outcome": "unknown", "slurm_job_id": None, "error": "the submission changed"}
+        metadata = grant
+    elif metadata.get("slurm_submission_kind") == "mps" and metadata.get("slurm_submission_intent_id"):
+        return {"outcome": "unknown", "slurm_job_id": None,
+                "error": "the legacy reservation has no verifiable MPS roster",
+                "next_action": "Verify that the old allocation has ended, then clear each reserved slot with "
+                               "update_workflow_state --clear-slurm-metadata before resubmitting."}
     if metadata.get("slurm_job_id"):
-        return {"outcome": "settled", "slurm_job_id": str(metadata["slurm_job_id"])}
+        receipt = metadata.get("slurm_registration")
+        if receipt:
+            tracked = _register_stamp(jd, node_id, metadata, replay=True, warnings=warnings)
+            if recovered:
+                for slot in recovered["slots"]:
+                    _release_packed_followers(slot["job_dir"], {"members": slot["members"], "intent": receipt["intent"]})
+            elif tracked or (worker_job_id == metadata["slurm_job_id"] and receipt.get("group")):
+                _release_packed_followers(jd, receipt)
+        return {"outcome": outcome, "slurm_job_id": str(metadata["slurm_job_id"]), "warnings": warnings,
+                "node_id": node_id, "intent": (metadata.get("slurm_registration") or {}).get("intent")}
     intent = metadata.get("slurm_submission_intent_id")
     if not intent or not metadata.get("slurm_submission_uncertain_at"):
         return {"outcome": "none", "slurm_job_id": None}
@@ -731,34 +872,15 @@ def settle_uncertain_submission(job_dir: str, node_id: str, *,
         )
         if stamp_err:
             return {"outcome": "unknown", "slurm_job_id": found, "error": stamp_err}
-        for follower in members[1:]:
-            _clear_slurm_submission_intent(jd, follower, intent)
-        wrapper_logs = {}
-        if slot is not None and script_file and metadata.get("slurm_submission_job_name"):
-            job_stdout, job_stderr = _mps_job_log_paths(
-                Path(script_file).parent, metadata["slurm_submission_job_name"], found,
-            )
-            wrapper_logs = {"job_stdout_log": job_stdout, "job_stderr_log": job_stderr}
-        _append_job_record({
-            **wrapper_logs,
-            "job_id": found,
-            "parent_job_id": parent,
-            "array_task_id": task,
-            "mps_slot": slot,
-            "job_name": metadata.get("slurm_submission_job_name"),
-            "submitted_at": metadata.get("slurm_submission_intent_at"),
-            "status": "SUBMITTED",
-            "script_file": script_file,
-            "output_dir": str(Path(script_file).parent) if script_file else None,
-            "stdout_log": stdout_log,
-            "stderr_log": stderr_log,
-            "job_dir": jd,
-            "node_id": node_id,
-            "adopted": True,
-        })
-        return {"outcome": "adopted", "slurm_job_id": found}
+        grant = read_node(jd, node_id).get("metadata") or {}
+        if grant.get("slurm_job_id") != found:
+            return {"outcome": "unknown", "slurm_job_id": None, "error": "the submission changed"}
+        if _register_stamp(jd, node_id, grant, warnings=warnings):
+            _release_packed_followers(jd, grant["slurm_registration"])
+        return {"outcome": "adopted", "slurm_job_id": found, "node_id": node_id, "intent": intent, "warnings": warnings}
     if answered:
-        for member in members:
+        # Leave the leader available for reconciliation until the last write.
+        for member in reversed(members):
             _clear_slurm_submission_intent(jd, member, intent, revoke_unconfirmed=True)
         return {"outcome": "not_submitted", "slurm_job_id": None}
     return {"outcome": "unknown", "slurm_job_id": None}
@@ -798,6 +920,14 @@ def _live_owner_elsewhere(job_dir: str, node_id: str, slurm_job_id: Optional[str
         return None
     return (f"node {node_id} is running under a live owner ({liveness.get('reason')}); "
             f"the end of Slurm job {slurm_job_id or '?'} is recorded as an event only")
+
+
+def _publish_clear_event(job_dir: str, node_id: str, metadata: dict) -> None:
+    """Replay a committed release, including after an uncertain event write."""
+    receipt = metadata.get("last_slurm_clear")
+    if receipt:
+        write_event(job_dir, node_id, "slurm_metadata_cleared", success=True,
+                    details=receipt["details"], occurred_at=datetime.fromisoformat(receipt["at"]))
 
 
 def clear_slurm_submission_on_node(job_dir: str, node_id: str) -> dict:
@@ -854,26 +984,39 @@ def clear_slurm_submission_on_node(job_dir: str, node_id: str) -> dict:
         owner_error = _submission_owner_error(jd, node_id)
         if owner_error:
             return {**result, **owner_error}
-        cleared = {
-            key: metadata.pop(key)
-            for key in (*_SLURM_SUBMISSION_METADATA_KEYS, *_SLURM_SUBMISSION_INTENT_KEYS)
-            if key in metadata
-        }
-        prior_status = data.get("status")
-        if slurm_job_id:
-            _retire_slurm_job(metadata, slurm_job_id)
-        elif cleared.get("slurm_submission_intent_id"):
-            metadata["cleared_slurm_intent_id"] = cleared["slurm_submission_intent_id"]
-        data["status"] = "pending"
-        data["updated_at"] = datetime.now(timezone.utc).isoformat()
-        _atomic_write_json(node_json, data)
-    _sync_progress_node_entry(jd, node_id, data)
-    if cleared:
         try:
-            write_event(jd, node_id, "slurm_metadata_cleared", success=True,
-                        details={"cleared": cleared, "prior_status": prior_status})
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("Could not write slurm_metadata_cleared event: %s", exc)
+            # A previous release can be durable even if writing its event
+            # failed. Finish it before replacing the receipt.
+            _publish_clear_event(jd, node_id, metadata)
+            cleared = {
+                key: metadata.pop(key)
+                for key in (*_SLURM_SUBMISSION_METADATA_KEYS, *_SLURM_SUBMISSION_INTENT_KEYS)
+                if key in metadata
+            }
+            prior_status = data.get("status")
+            if slurm_job_id:
+                _retire_slurm_job(metadata, slurm_job_id)
+            elif cleared.get("slurm_submission_intent_id"):
+                metadata["cleared_slurm_intent_id"] = cleared["slurm_submission_intent_id"]
+            data["status"] = "pending"
+            data["updated_at"] = datetime.now(timezone.utc).isoformat()
+            if cleared:
+                metadata["last_slurm_clear"] = {
+                    "at": data["updated_at"], "details": {"cleared": cleared, "prior_status": prior_status},
+                }
+            if cleared or prior_status != "pending":
+                index_error = _commit_status_locked(node_dir, data)
+                _publish_clear_event(jd, node_id, metadata)
+                if index_error:
+                    raise index_error
+            else:
+                _sync_progress_node_entry(jd, node_id, data)
+        except (OSError, ValueError) as exc:
+            return {**result, **create_validation_error(
+                "node_id", f"Could not confirm publication of the Slurm release for {node_id}: {exc}",
+                expected="writable node, progress and event files", actual=node_id,
+                hints=["Restore access and retry --clear-slurm-metadata before resubmitting."],
+                code="slurm_node_unavailable")}
     result.update(success=True, status="pending", prior_status=prior_status,
                   cleared_slurm_job_id=slurm_job_id, cleared_keys=sorted(cleared))
     return result
@@ -884,7 +1027,27 @@ def _record_ended_job(job_dir, node_id, slurm_job_id, result, **evidence):
     # An empty ID denotes an observation from a legacy tracker without
     # a recorded ID, as in _apply_status for RUNNING notifications.
     with _node_reservation(job_dir, node_id, observe_terminal=True, ended_slurm_job_id=slurm_job_id or ""):
-        record_node_failure(job_dir, node_id, result, **evidence)
+        recorded = record_node_failure(job_dir, node_id, result, **evidence)
+        status = read_node(job_dir, node_id).get("status")
+        if not recorded.get("success") or recorded.get("node_status") != "failed" or status != "failed":
+            reason = recorded.get("node_recording_error") or "failure was not confirmed"
+            raise OSError(f"{reason} (node status: {status}). Inspect the node and retry check_job.")
+
+
+def retire_allocation(job_dir: str, metadata: dict, job_id: str, state: str) -> None:
+    """Stop new claims before reconciling stages, including already sealed leaders."""
+    if (metadata.get("slurm_job_id") != job_id or metadata.get("slurm_submission_intent_id")
+            or (state != "VANISHED" and state not in TERMINAL_STATES)):
+        return
+    end = allocation_end_path(job_dir, metadata)
+    if end:
+        receipt = metadata.get("slurm_registration") or {}
+        with file_lock(Path(job_dir) / "progress.lock"):
+            if not end.exists():
+                _atomic_write_json(end, {"intent": receipt.get("intent"),
+                                         "slurm_job_id": job_id, "state": state})
+        if receipt.get("intent"):
+            _release_packed_followers(job_dir, receipt, ended_job_id=job_id)
 
 
 def _sync_slurm_state_to_node(
@@ -921,9 +1084,24 @@ def _sync_slurm_state_to_node(
     except Exception as e:
         return f"could not read node {node_id}: {e}"
 
-    # "CANCELLED by 100160" (text sacct) and "CANCELLED+" are CANCELLED.
-    words = (slurm_state or "").strip().split()
-    state = words[0].rstrip("+").upper() if words else ""
+    state = normalize_state(slurm_state)
+
+    # Both tracker-directed and node-directed checks end here. A terminal
+    # observation may be the first proof that the submitter's reservation
+    # can be released. Match the exact stamp and retire the ended worker.
+    if slurm_job_id:
+        try:
+            retire_allocation(str(job_dir), node.get("metadata") or {}, slurm_job_id, state)
+        except (OSError, ValueError) as exc:
+            return f"could not retire allocation for {node_id}: {exc}. Retry check_job."
+
+    if _node_is_terminal(node):
+        # node.json commits before progress.json. Re-observing the job
+        # repairs a partial transition without rewriting terminal evidence.
+        try:
+            _sync_progress_node_entry(str(job_dir), node_id, node)
+        except Exception as exc:
+            return f"could not refresh index for {node_id}: {exc}. Retry check_job or rebuild_progress_index."
 
     if state == "RUNNING":
         # Only advance from pending/queued states; never demote completed.
@@ -934,16 +1112,7 @@ def _sync_slurm_state_to_node(
                 return f"could not set node {node_id} running: {e}"
         return None
 
-    if state in {
-        "BOOT_FAIL",
-        "CANCELLED",
-        "DEADLINE",
-        "FAILED",
-        "NODE_FAIL",
-        "OUT_OF_MEMORY",
-        "PREEMPTED",
-        "TIMEOUT",
-    }:
+    if state in FAILED_STATES:
         _write_slurm_observation_event(
             str(job_dir),
             node_id,

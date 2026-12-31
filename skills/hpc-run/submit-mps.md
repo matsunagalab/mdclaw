@@ -67,7 +67,7 @@ GPU-hour.
 
 | Rule | Value |
 |---|---|
-| Task command | Must contain `--platform CUDA` (refused otherwise: `mps_task_requires_cuda_platform`). Same `mdclaw --job-dir ... --node-id ... <stage tool>` payload as `submit_job`. |
+| Task command | Use the `submit_job` payload. Select CUDA with `--platform CUDA` or in the effective `--json-input` payload (`mps_task_requires_cuda_platform` otherwise). For packed rounds let the driver supply the ordered node list. |
 | `--time-limit` | `N x T_single / G`, where `T_single` is the wall time of one task alone (from `estimate_md_throughput` or a previous run) plus 10 minutes of startup, and `G` is the expected aggregate gain from the table (use 2 for the top rows, 1 when unsure). A too-short limit kills every task at once; an over-long limit costs nothing where billing is by elapsed time. |
 | `--cpus-per-task` | Left at 0: the tool reserves `--cpus-per-sim` (default 2) cores per task. |
 | `--gpus` | 1. Pass 2 or more only when one MPS job is to hold two whole GPUs; tasks are spread round-robin. |

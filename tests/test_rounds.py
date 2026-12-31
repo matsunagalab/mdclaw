@@ -237,7 +237,8 @@ class TestReplicasRounds:
         assert result["aggregate_ns_estimate"] == pytest.approx(0.012)
         assert result["message"] == ("scheme 'rep': 2 round(s) advanced, 6 segment(s) run; round 3 pending; "
                                      "stopped because max_rounds")
-        assert result["next"]["action"] == "run" and result["next"]["run_command"].endswith("--scheme-id rep")
+        assert result["next"]["action"] == "run" and result["next"]["run_command"] == result["next_action"]
+        assert "--scheme-id rep" in result["next_action"] and "--max-rounds 2" in result["next_action"]
 
         index = json.loads((jd / "progress.json").read_text())["nodes"]
         for r in (1, 2):
@@ -291,6 +292,12 @@ class TestReplicasRounds:
         result = run_rounds(str(jd), "rep", max_aggregate_ns=0.003)
         assert result["success"] is True, result
         assert result["stopped_because"] == "max_aggregate_ns" and result["rounds_completed"] == 1
+        repeated = run_rounds(str(jd), "rep", max_aggregate_ns=0.003)
+        assert repeated["success"] and repeated["stopped_because"] == "max_aggregate_ns"
+        assert repeated["segments_run"] == repeated["rounds_completed"] == 0
+        assert repeated["aggregate_ns_estimate"] == result["aggregate_ns_estimate"]
+        raised = run_rounds(str(jd), "rep", max_aggregate_ns=0.007)
+        assert raised["rounds_completed"] == 1 and raised["aggregate_ns_estimate"] == pytest.approx(0.008)
 
     def test_wall_time_stops_before_a_round_that_would_not_fit(self, tmp_path, periodic_triple):
         jd, eq = _job_with_eq(tmp_path, periodic_triple)

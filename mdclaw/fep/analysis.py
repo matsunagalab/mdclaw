@@ -19,7 +19,6 @@ from __future__ import annotations
 import json
 import logging
 import math
-import os
 from pathlib import Path
 from typing import Optional
 
@@ -27,11 +26,14 @@ import numpy as np
 
 from mdclaw._common import ensure_directory
 from mdclaw._tool_meta import node_tool
-from mdclaw.fep.protocol import PHASE_BOUNDS, ProtocolError, load_protocol, protocols_equivalent
+from mdclaw.fep.ensemble import archive_identity, compare_ensembles, energy_archive, ensemble_settings, verify_box
+from mdclaw.fep.identity import FepRunError, compare_environments, manifest_paths, leg_identity, require_same_leg
+from mdclaw.fep.protocol import PHASE_BOUNDS, ProtocolError, load_protocol, protocols_equivalent, schedules_equivalent
+from mdclaw.fep.run import load_sampled_leg, same_restraint
+from mdclaw.fep.samples import KB_KJ_MOL_K
 
 logger = logging.getLogger(__name__)
 
-_KB_KJ_MOL_K = 0.008314462618
 _KJ_PER_KCAL = 4.184
 MIN_NEIGHBOUR_OVERLAP = 0.03
 
@@ -42,14 +44,25 @@ class FepAnalysisError(RuntimeError):
         self.code = code
 
 
+def parent_recovery(node_mode: bool, *, comparison: bool = False) -> dict:
+    """A different set of completed parents needs a new analysis node."""
+    advice = ("If a legacy result lacks is_periodic or temperature_kelvin, rerun analyze_fep on its original windows "
+              "with the matching System XML before comparing legs. " if comparison else "")
+    if node_mode:
+        return {"retry_same_node": False,
+                "next_action": advice + "Select compatible completed parents, repeating sampling if necessary, "
+                               "and create a new analyze node with those parents."}
+    return {"next_action": advice + "Supply valid compatible input files from the same physical protocol."}
+
+
 # --------------------------------------------------------------------------- #
 # Window collection                                                             #
 # --------------------------------------------------------------------------- #
 
-def collect_windows(window_index_files: list[str]) -> dict:
+def collect_windows(window_index_files: list[str], *, hybrid_manifest_file: Optional[str] = None) -> dict:
     """Merge the ``fep_windows.json`` files of several fep nodes.
 
-    Returns ``{"protocol", "protocol_file", "temperature_kelvin",
+    Returns ``{"protocol", "protocol_file", "phase_partition", "temperature_kelvin",
     "pressure_bar", "ensemble", "n_protocol_windows", "windows": {index:
     [segment, ...]}, "sources"}``. The same index appearing in two parents
     (independent replicas) pools its segments. Paths are resolved relative to
@@ -57,42 +70,52 @@ def collect_windows(window_index_files: list[str]) -> dict:
     compared by content, ensembles (temperature, pressure) must match because
     the reduced potential carries ``pV/kT``.
     """
-    from mdclaw.fep.run import FepRunError, load_windows_index
-
     merged: dict[int, list[dict]] = {}
     reference: Optional[dict] = None
     protocol: Optional[dict] = None
+    phase_partition = {}
     sources = []
+    owners = {}
+    warnings: list[str] = []
     for path in window_index_files:
         try:
-            data = load_windows_index(path)
+            data = load_sampled_leg(path, hybrid_manifest_file, owners=owners)
+            if reference is not None:
+                require_same_leg(reference["identity"], data["identity"], path)
+                if (reference["fixed_box_nm"] is None) != (data["fixed_box_nm"] is None):
+                    raise FepRunError("fep_windows_incompatible", f"{path}: different or missing fixed NVT box")
+                if data["fixed_box_nm"] is not None:
+                    verify_box(reference["fixed_box_nm"], data["fixed_box_nm"], path)
         except FepRunError as exc:
             raise FepAnalysisError(code=exc.code, message=str(exc)) from exc
-        sources.append({"file": str(Path(path).resolve()), "node_id": data.get("node_id"),
+        warnings.extend(w for w in data["warnings"] if w not in warnings)
+        sources.append({"file": data["index_file"], "node_id": data.get("node_id"),
                         "lambda_indices": data.get("lambda_indices"), "complete": data.get("complete", True)})
         if not data.get("complete", True):
             logger.warning("%s is a partial index (run_fep did not finish); using its finished windows", path)
-        try:
-            this_protocol = load_protocol(data["fep_protocol_file"])
-        except (KeyError, ProtocolError) as exc:
-            raise FepAnalysisError(code="fep_windows_missing", message=f"{path}: protocol unreadable: {exc}") from exc
+        this_protocol = data["protocol"]
         if reference is None:
             reference, protocol = data, this_protocol
+            phase_partition = _phase_partition(protocol)
         else:
             if not protocols_equivalent(protocol, this_protocol):
                 raise FepAnalysisError(
                     code="fep_windows_incompatible",
                     message=f"{path} was sampled with a different lambda protocol than {reference['index_file']}; "
                     "analyze one hybrid topology at a time")
-            if abs(float(data.get("temperature_kelvin") or 0) - float(reference.get("temperature_kelvin") or 0)) > 1e-6:
+            # Phase labels describe a breakdown, not the sampled Hamiltonians.
+            # A disagreement invalidates only the breakdown, in either order.
+            if phase_partition != _phase_partition(this_protocol):
+                phase_partition = {}
+            if abs(data["temperature_kelvin"] - reference["temperature_kelvin"]) > 1e-6:
                 raise FepAnalysisError(code="fep_windows_incompatible", message=f"{path} was sampled at a different temperature")
-            if (data.get("pressure_bar") or None) != (reference.get("pressure_bar") or None):
+            if ensemble_settings(data) != ensemble_settings(reference):
                 raise FepAnalysisError(
                     code="fep_windows_incompatible",
                     message=f"{path} was sampled at pressure_bar={data.get('pressure_bar')} ({data.get('ensemble')}) but "
                     f"{reference['index_file']} at {reference.get('pressure_bar')}; the reduced potential includes pV/kT, "
                     "so NPT and NVT windows cannot be pooled")
-            if _restraint_key(data) != _restraint_key(reference):
+            if not same_restraint(data.get("restraint"), reference.get("restraint")):
                 raise FepAnalysisError(
                     code="fep_windows_incompatible",
                     message=f"{path} was sampled with restraint {data.get('restraint')} but {reference['index_file']} with "
@@ -104,14 +127,17 @@ def collect_windows(window_index_files: list[str]) -> dict:
     # A fep -> fep child's index already chains its parent's segments. When
     # the analyze node is parented to both (against the advice in
     # skills/md-fep/windows.md) the same energies.npz would enter MBAR twice
-    # and shrink the error estimate; keep the first occurrence of each file.
-    warnings: list[str] = []
+    # and shrink the error estimate. A verified digest also identifies a
+    # copied file. Older unbound archives can only be deduplicated by inode.
     n_dup = 0
     for k, segments in merged.items():
-        seen: set[str] = set()
+        seen: set[str | tuple[int, int]] = set()
         unique = []
         for seg in segments:
-            key = os.path.realpath(seg.get("energies_file") or "")
+            try:
+                key = seg.get("energies_sha256") or archive_identity(Path(seg["energies_file"]))
+            except OSError as exc:
+                raise FepAnalysisError(code="fep_windows_missing", message=str(exc)) from exc
             if key in seen:
                 n_dup += 1
                 continue
@@ -122,12 +148,15 @@ def collect_windows(window_index_files: list[str]) -> dict:
         warnings.append(
             f"{n_dup} segment(s) were listed by more than one parent index (a fep node and its extension child); "
             "each was counted once. Parent the analyze node to the leaf of each fep chain only.")
-    temperature = reference.get("temperature_kelvin")
+    paths = manifest_paths(reference)
     return {
         "warnings": warnings,
         "protocol": protocol,
+        "phase_partition": phase_partition,
         "protocol_file": reference.get("fep_protocol_file"),
-        "temperature_kelvin": float(temperature) if temperature is not None else None,
+        "identity": reference["identity"],
+        "hybrid_manifest_file": str(paths[0]) if paths else None,
+        "temperature_kelvin": float(reference["temperature_kelvin"]),
         "pressure_bar": reference.get("pressure_bar"),
         "ensemble": reference.get("ensemble"),
         "restraint": reference.get("restraint"),
@@ -137,45 +166,17 @@ def collect_windows(window_index_files: list[str]) -> dict:
     }
 
 
-def _restraint_key(index: dict) -> Optional[tuple]:
-    restraint = index.get("restraint") or None
-    if not restraint:
-        return None
-    return (restraint.get("selection"), round(float(restraint.get("force_constant") or 0.0), 9))
-
-
-def _charge_correction_of(hybrid_manifest_file: Optional[str], protocol_file: Optional[str]) -> Optional[dict]:
-    """The net-charge treatment of this leg, from its ``hybrid_manifest.json``
-    (direct mode: the one written next to the protocol). ``None`` when no
-    manifest is readable; a manifest without the field ran uncorrected."""
-    candidates = [hybrid_manifest_file, str(Path(protocol_file).parent / "hybrid_manifest.json") if protocol_file else None]
-    for path in candidates:
-        if not path or not Path(path).is_file():
-            continue
-        try:
-            manifest = json.loads(Path(path).read_text())
-        except (OSError, json.JSONDecodeError):
-            continue
-        if not isinstance(manifest, dict):
-            continue
-        detail = dict(manifest.get("charge_correction_detail") or {})
-        detail["method"] = manifest.get("charge_correction") or detail.get("method") or "none"
-        return detail
-    return None
-
-
-def _load_segment(seg: dict, n_states: int, discard_fraction: float) -> np.ndarray:
+def _load_segment(seg: dict, own_index: int, n_states: int, discard_fraction: float) -> np.ndarray:
     """One segment's ``u_kn`` with the first ``discard_fraction`` dropped
     (each restart re-equilibrates a little)."""
     path = seg.get("energies_file")
     if not path or not Path(path).is_file():
         raise FepAnalysisError(code="fep_windows_missing", message=f"energies file missing for a segment: {path}")
-    with np.load(path) as data:
-        u = np.asarray(data["u_kn"], dtype=float)
-    if u.shape[0] != n_states:
-        raise FepAnalysisError(
-            code="fep_windows_incompatible", message=f"{path} has {u.shape[0]} states, protocol has {n_states}")
-    return u[:, int(math.floor(u.shape[1] * discard_fraction)):]
+    try:
+        with energy_archive(Path(path), own_index, n_states, seg) as (_, u):
+            return u[:, int(math.floor(u.shape[1] * discard_fraction)):]
+    except FepRunError as exc:
+        raise FepAnalysisError(exc.code, str(exc)) from exc
 
 
 def _subsample(u_k: np.ndarray, own_index: int, timeseries) -> tuple[np.ndarray, dict]:
@@ -207,7 +208,7 @@ def _window_samples(segments: list[dict], own_index: int, n_states: int, discard
     blocks, per_segment = [], []
     n_raw = 0
     for seg in segments:
-        u = _load_segment(seg, n_states, discard_fraction)
+        u = _load_segment(seg, own_index, n_states, discard_fraction)
         n_after_discard = int(u.shape[1])
         n_raw += n_after_discard
         if n_after_discard == 0:
@@ -230,6 +231,84 @@ def _window_samples(segments: list[dict], own_index: int, n_states: int, discard
 # MBAR                                                                          #
 # --------------------------------------------------------------------------- #
 
+def _require_complete_windows(windows, n_states):
+    missing = [k for k in range(n_states) if k not in windows]
+    if missing:
+        raise FepAnalysisError(
+            code="fep_windows_incomplete", message=f"protocol has {n_states} windows but indices {missing} were not sampled; "
+            "add fep nodes for them (same eq parent) and create a new analyze node with all compatible parents",
+        )
+
+
+def _phase_intervals(protocol: dict) -> dict[str, tuple[float, float]]:
+    """Return a partition of the lambda path, or no partition for ambiguous labels."""
+    if "phases" not in protocol and not protocol.get("transformation"):
+        p1, p2 = protocol.get("phase_bounds", PHASE_BOUNDS)
+        return {"decharge_old": (0., p1), "sterics_swap": (p1, p2), "recharge_new": (p2, 1.)}
+    # An absolute binding leg has its own stages. Never substitute mutation
+    # labels if they have been lost or if two stages claim the same interval.
+    phases = protocol.get("phases")
+    if not isinstance(phases, list):
+        return {}
+    intervals = {}
+    previous = 0.
+    for phase in phases:
+        if not isinstance(phase, dict):
+            return {}
+        name, lo, hi = phase.get("name"), phase.get("lambda_lo"), phase.get("lambda_hi")
+        if (not isinstance(name, str) or not name.strip() or name == "mixed" or name in intervals
+                or not _finite_number(lo) or not _finite_number(hi) or not previous == lo < hi <= 1.):
+            return {}
+        for key, boundary in (("first_window", lo), ("last_window", hi)):
+            if key in phase:
+                index = phase[key]
+                if (type(index) is not int or not 0 <= index < len(protocol["windows"])
+                        or protocol["windows"][index]["lambda"] != boundary):
+                    return {}
+        intervals[name] = (lo, hi)
+        previous = hi
+    return intervals if previous == 1. else {}
+
+
+def _phase_partition(protocol: dict) -> dict:
+    """Bind intervals to edge indices before pooling compatible parent grids.
+
+    Two lambdas can be numerically equivalent for pooling but fall on
+    different sides of a phase boundary. Both labels and ownership matter.
+    """
+    intervals = _phase_intervals(protocol)
+    if not intervals:
+        return {}
+    edges = {name: [] for name in intervals}
+    windows = protocol["windows"]
+    for i, (left, right) in enumerate(zip(windows, windows[1:])):
+        # Widening both sides by a tolerance could count a narrow edge twice.
+        for name, (lo, hi) in intervals.items():
+            if lo <= left["lambda"] and right["lambda"] <= hi:
+                edges[name].append(i)
+                break
+        else:
+            edges.setdefault("mixed", []).append(i)
+    return {"intervals": intervals, "edges": edges}
+
+
+def _phase_contributions(protocol: dict, cumulative: list[float], warnings: list[str],
+                         partition: dict | None = None) -> dict[str, Optional[float]]:
+    """Assign each adjacent MBAR difference once, without interpolation."""
+    if partition is None:
+        partition = _phase_partition(protocol)
+    if not partition:
+        warnings.append("Phase decomposition unavailable: missing or inconsistent phase assignments in the parent protocols.")
+        return {}
+    edges = partition["edges"]
+    if "mixed" in edges:
+        pairs = ", ".join(f"{i}-{i + 1}" for i in edges["mixed"])
+        warnings.append(f"Window pairs {pairs} cross phase boundaries. Their combined contribution is in mixed_kj_mol. "
+                        "Named phases include only pairs entirely within one phase. Sample the boundaries to separate them.")
+    return {f"{name}_kj_mol": math.fsum(cumulative[i + 1] - cumulative[i] for i in indices) if indices else None
+            for name, indices in edges.items()}
+
+
 def run_mbar(
     windows: dict[int, list[dict]],
     protocol: dict,
@@ -237,6 +316,7 @@ def run_mbar(
     *,
     discard_fraction: float = 0.1,
     subsample: bool = True,
+    phase_partition: dict | None = None,
 ) -> dict:
     try:
         import pymbar
@@ -245,12 +325,7 @@ def run_mbar(
         raise FepAnalysisError(code="pymbar_not_installed", message=f"pymbar is required for analyze_fep: {exc}") from exc
 
     n_states = len(protocol["windows"])
-    missing = [k for k in range(n_states) if k not in windows]
-    if missing:
-        raise FepAnalysisError(
-            code="fep_windows_incomplete", message=f"protocol has {n_states} windows but indices {missing} were not sampled; "
-            f"add fep nodes for them (same eq parent) and parent this analyze node to all of them",
-        )
+    _require_complete_windows(windows, n_states)
     u_blocks = []
     n_k = np.zeros(n_states, dtype=int)
     per_window = []
@@ -264,32 +339,16 @@ def run_mbar(
     fe = mbar.compute_free_energy_differences()
     delta_f, d_delta_f = np.asarray(fe["Delta_f"]), np.asarray(fe["dDelta_f"])
     overlap = np.asarray(mbar.compute_overlap()["matrix"])
-    kT = _KB_KJ_MOL_K * temperature_kelvin
+    kT = KB_KJ_MOL_K * temperature_kelvin
+    if (not all(np.isfinite(v).all() for v in (delta_f * kT, d_delta_f * kT, overlap))
+            or (d_delta_f < 0).any()):
+        raise FepAnalysisError("fep_result_invalid", "MBAR returned nonfinite estimates or invalid uncertainties")
 
     neighbour = [float(overlap[k, k + 1]) for k in range(n_states - 1)]
     cumulative = [float(delta_f[0, k] * kT) for k in range(n_states)]
     cumulative_err = [float(d_delta_f[0, k] * kT) for k in range(n_states)]
-    lambdas = [float(w["lambda"]) for w in protocol["windows"]]
-
-    def _phase_dg(lo: float, hi: float) -> Optional[float]:
-        idx = [k for k, lam in enumerate(lambdas) if lo - 1e-9 <= lam <= hi + 1e-9]
-        if len(idx) < 2:
-            return None
-        return float((delta_f[idx[0], idx[-1]]) * kT)
-
-    if protocol.get("phases"):
-        # A protocol that names its own phases (absolute binding: restrain /
-        # decharge / decouple sterics) is reported in those terms.
-        phases = {f"{ph['name']}_kj_mol": _phase_dg(float(ph["lambda_lo"]), float(ph["lambda_hi"]))
-                  for ph in protocol["phases"]}
-    else:
-        p1, p2 = protocol.get("phase_bounds", PHASE_BOUNDS)
-        phases = {
-            "decharge_old_kj_mol": _phase_dg(0.0, p1),
-            "sterics_swap_kj_mol": _phase_dg(p1, p2),
-            "recharge_new_kj_mol": _phase_dg(p2, 1.0),
-        }
     warnings = []
+    phases = _phase_contributions(protocol, cumulative, warnings, phase_partition)
     low = [(k, o) for k, o in enumerate(neighbour) if o < MIN_NEIGHBOUR_OVERLAP]
     if low:
         warnings.append(
@@ -359,7 +418,9 @@ def analyze_fep(
 
     Returns:
         ``dG_kj_mol`` / ``dG_error_kj_mol`` (and kcal/mol), per-phase
-        contributions, neighbour overlaps, per-window sample counts and the
+        contributions (pairs crossing boundaries share ``mixed_kj_mol``,
+        phases without an internal pair are null, unavailable decomposition
+        yields an empty mapping and a warning), neighbour overlaps, sample counts and the
         ``fep_result`` JSON path. Failure codes: ``fep_windows_missing``,
         ``fep_windows_incomplete``, ``fep_windows_incompatible``,
         ``pymbar_not_installed``.
@@ -391,12 +452,13 @@ def analyze_fep(
         elif not fep_windows_files:
             raise FepAnalysisError(
                 code="fep_windows_missing", message="pass --job-dir/--node-id (fep parents) or --fep-windows-files")
-        collected = collect_windows(fep_windows_files)
+        collected = collect_windows(fep_windows_files, hybrid_manifest_file=hybrid_manifest_file)
+        _require_complete_windows(collected["windows"], collected["n_protocol_windows"])
         protocol = collected["protocol"]
         result["warnings"].extend(collected["warnings"])
     except FepAnalysisError as exc:
-        # Nothing ran: the node stays pending so the parents can be fixed.
-        return fail_tool(result, exc.code, str(exc), job_dir=job_dir, node_id=node_id)
+        return fail_tool(result, exc.code, str(exc), job_dir=job_dir, node_id=node_id,
+                         extra=parent_recovery(node_mode) if parent_ids or not node_mode else None)
 
     if node_mode:
         from mdclaw._node import begin_node
@@ -410,21 +472,28 @@ def analyze_fep(
 
     try:
         mbar = run_mbar(
-            collected["windows"], protocol, collected["temperature_kelvin"] or 300.0,
-            discard_fraction=discard_fraction, subsample=subsample,
+            collected["windows"], protocol, collected["temperature_kelvin"],
+            discard_fraction=discard_fraction, subsample=subsample, phase_partition=collected["phase_partition"],
         )
     except FepAnalysisError as exc:
-        return fail_tool(result, exc.code, str(exc), job_dir=job_dir, node_id=node_id)
+        return fail_tool(result, exc.code, str(exc), job_dir=job_dir, node_id=node_id,
+                         extra=parent_recovery(node_mode) if exc.code.startswith("fep_windows_") else None)
     except Exception as exc:  # noqa: BLE001
         return fail_tool(result, code="fep_analysis_failed", message=f"{type(exc).__name__}: {exc}", job_dir=job_dir, node_id=node_id)
 
     result["warnings"].extend(mbar.pop("warnings"))
-    charge_correction = _charge_correction_of(hybrid_manifest_file, collected["protocol_file"])
+    identity = collected["identity"]
+    charge_correction = None
+    if identity.get("charge_correction") is not None:
+        charge_correction = {**(identity.get("charge_correction_detail") or {}), "method": identity["charge_correction"]}
     report = {
         "schema_version": 1,
         "mutation": protocol.get("mutation"),
         "protocol_file": collected["protocol_file"],
-        "hybrid_manifest_file": hybrid_manifest_file,
+        "hybrid_manifest_file": collected["hybrid_manifest_file"],
+        "leg_identity": identity,
+        "dummy_signature": identity["dummy_signature"],
+        "dummy_counts": identity["dummy_counts"],
         "pressure_bar": collected["pressure_bar"],
         "ensemble": collected["ensemble"],
         "restraint": collected.get("restraint"),
@@ -506,16 +575,103 @@ DDG_CYCLES: dict[str, dict] = {
 }
 
 
+def _finite_number(value) -> bool:
+    try:
+        return type(value) in (int, float) and math.isfinite(value)
+    except OverflowError:
+        return False
+
+
+def cycle_difference(positive: dict, negative: dict, correction: float = 0.0) -> tuple[float, float | None]:
+    """Combine validated legs before opening the output node."""
+    delta = float(positive["dG_kj_mol"]) - float(negative["dG_kj_mol"]) + correction
+    uncertainties = [leg.get("dG_error_kj_mol") for leg in (positive, negative)]
+    error = None if None in uncertainties else math.hypot(*uncertainties)
+    if not math.isfinite(delta) or (error is not None and not math.isfinite(error)):
+        raise FepAnalysisError("fep_result_invalid", "the combined free energy or uncertainty is not finite")
+    return delta, error
+
+
+def cycle_summary(delta: float, error: float | None) -> str:
+    if error is None:
+        return f"{delta / _KJ_PER_KCAL:+.2f} kcal/mol (uncertainty unknown)"
+    return (f"{delta / _KJ_PER_KCAL:+.2f} +/- {error / _KJ_PER_KCAL:.2f} kcal/mol "
+            f"({delta:+.2f} +/- {error:.2f} kJ/mol)")
+
+
+def _resolve_energy_units(data, label, *, uncertainty=False):
+    """Check the two representations before combining signed energies or errors."""
+    name = "dG_error" if uncertainty else "dG"
+    kj, kcal = f"{name}_kj_mol", f"{name}_kcal_mol"
+    for key in (kj, kcal):
+        if key in data and (not _finite_number(data[key]) or (uncertainty and data[key] < 0)):
+            domain = "finite and nonnegative" if uncertainty else "finite"
+            raise FepAnalysisError("fep_result_invalid", f"{label}: {key} must be {domain}")
+    if kcal in data:
+        converted = data[kcal] * _KJ_PER_KCAL
+        if not math.isfinite(converted) or (kj in data and not math.isclose(data[kj], converted)):
+            raise FepAnalysisError("fep_result_invalid", f"{label}: inconsistent {name} units")
+        data.setdefault(kj, converted)
+    if uncertainty and kj not in data:
+        if "schema_version" in data or "estimator" in data:
+            raise FepAnalysisError("fep_result_invalid", f"{label}: missing free-energy uncertainty")
+        data["warnings"] = [*(data.get("warnings") or []), "Legacy result lacks an uncertainty estimate."]
+
+
+def _temperature(leg: dict, label: str) -> float | None:
+    """Validate the recorded sampling temperature and its optional energy scale."""
+    temp = leg.get("temperature_kelvin")
+    if "temperature_kelvin" in leg and (not _finite_number(temp) or temp <= 0):
+        raise FepAnalysisError("fep_result_invalid", f"{label}: temperature_kelvin must be finite and positive")
+    if "kT_kj_mol" in leg:
+        kt = leg["kT_kj_mol"]
+        if not _finite_number(kt) or kt <= 0:
+            raise FepAnalysisError("fep_result_invalid", f"{label}: kT_kj_mol must be finite and positive")
+        if temp is not None and not math.isclose(kt, KB_KJ_MOL_K * temp, rel_tol=1e-6):
+            raise FepAnalysisError("fep_result_invalid", f"{label}: kT disagrees with temperature_kelvin")
+    return temp
+
+
+def compare_temperatures(left: dict, right: dict, roles: tuple[str, str], warnings: list[str],
+                         *, standard_state: bool = False) -> list[str]:
+    """Compare measured temperatures without inferring one from a default or rounded kT."""
+    a, b = _temperature(left, roles[0]), _temperature(right, roles[1])
+    if a is not None and b is not None:
+        # The standard-state correction uses one exact temperature. Mutation
+        # cycles historically tolerate roundoff in recorded temperatures.
+        if a == b or (not standard_state and math.isclose(a, b, abs_tol=1e-9)):
+            return []
+        return [f"temperature_kelvin: {roles[0]}={a!r}, {roles[1]}={b!r}"]
+    if standard_state:
+        return ["both legs require temperature_kelvin for the standard-state correction"]
+    if "dG_kj_mol" not in left and "dG_kj_mol" not in right:
+        return []  # Partial build manifests, before sampling.
+    # Versioned summaries can carry only energies and uncertainty units.
+    evidence = ("estimator", "kT_kj_mol", "n_samples_total", "n_samples_per_state", "fep_windows_files", "per_window")
+    if a is None and b is None and not any(key in leg for leg in (left, right) for key in evidence):
+        warnings.append("Could not verify temperature_kelvin: both legacy summaries lack temperature and kT.")
+        return []
+    return ["both sampled legs require temperature_kelvin"]
+
+
 def _load_leg(path: str, label: str) -> dict:
     p = Path(path)
     if not p.is_file():
         raise FepAnalysisError(code="file_not_found", message=f"{label}: {path} not found")
     try:
         data = json.loads(p.read_text())
-    except json.JSONDecodeError as exc:
+    except (OSError, ValueError) as exc:
         raise FepAnalysisError(code="fep_result_invalid", message=f"{label}: {path} is not JSON: {exc}") from exc
-    if "dG_kj_mol" not in data:
+    if not isinstance(data, dict) or "dG_kj_mol" not in data:
         raise FepAnalysisError(code="fep_result_invalid", message=f"{label}: {path} is not an analyze_fep result")
+    for key in ("protocol_file", "hybrid_manifest_file"):
+        if data.get(key) is not None and not isinstance(data[key], str):
+            raise FepAnalysisError("fep_result_invalid", f"{label}: invalid {key}")
+    if not isinstance(data.get("warnings", []), list):
+        raise FepAnalysisError("fep_result_invalid", f"{label}: expected a list of warnings")
+    _resolve_energy_units(data, label)
+    _resolve_energy_units(data, label, uncertainty=True)
+    _temperature(data, label)
     return data
 
 
@@ -562,36 +718,37 @@ def _assign_leg_roles(job_dir: str, node: dict, parents: list[str], legs: tuple[
 def _leg_settings(leg: dict) -> dict:
     """What must agree between the two legs, read from an analyze_fep result
     and the files it points at (missing pieces are reported, not assumed)."""
-    out: dict = {"mutation": ((leg.get("mutation") or {}).get("label") or "").split(":")[-1] or None,
-                 "temperature_kelvin": leg.get("temperature_kelvin"), "pressure_bar": leg.get("pressure_bar"),
-                 "n_states": leg.get("n_states"), "protocol": None, "unverified": []}
+    out: dict = {"n_states": leg.get("n_states"), "protocol": None, "unverified": []}
     protocol_file = leg.get("protocol_file")
     if protocol_file and Path(protocol_file).is_file():
         try:
             out["protocol"] = load_protocol(protocol_file)
-        except ProtocolError:
-            out["unverified"].append("protocol")
-    else:
-        out["unverified"].append("protocol")
-    manifest_file = leg.get("hybrid_manifest_file")
-    if manifest_file and Path(manifest_file).is_file():
-        try:
-            manifest = json.loads(Path(manifest_file).read_text())
-        except (OSError, json.JSONDecodeError):
-            manifest = None
-        if manifest:
-            for key in ("forcefield", "water_model", "hmr", "softcore_alpha"):
-                out[key] = manifest.get(key)
-            # Manifests written before the co-alchemical ion existed ran uncorrected.
-            out["charge_correction"] = manifest.get("charge_correction") or "none"
-        else:
-            out["unverified"].append("hybrid_manifest")
-    else:
+        except ProtocolError as exc:
+            raise FepRunError(exc.code, str(exc)) from exc
+    identity = leg_identity(leg, out["protocol"])
+    out["identity"] = identity
+    if identity.get("kind"):
+        raise FepRunError("fep_legs_incompatible", "estimate_ddg requires mutation legs. For ABFE use estimate_binding_dg.")
+    out["mutation"] = (identity.get("mutation") or "").split(":")[-1] or None
+    if not manifest_paths(leg):
         out["unverified"].append("hybrid_manifest")
-    # The manifest moved or was lost: the leg result carries its own copy.
-    if "charge_correction" not in out and isinstance(leg.get("charge_correction"), dict):
-        out["charge_correction"] = leg["charge_correction"].get("method") or "none"
+    for key in ("forcefield", "softcore_alpha", "charge_correction", "dummy_signature", "dummy_counts"):
+        out[key] = identity.get(key)
     return out
+
+
+def _same_schedule(left: dict, right: dict) -> Optional[bool]:
+    """Prefer the numerical comparison. Fall back to directly comparable digests."""
+    if left["protocol"] is not None and right["protocol"] is not None:
+        return schedules_equivalent(left["protocol"], right["protocol"])
+    a, b = left["identity"], right["identity"]
+    if a.get("schedule_sha256") and b.get("schedule_sha256"):
+        return a["schedule_sha256"] == b["schedule_sha256"]
+    # The original digest includes the full mutation label, including chain.
+    if (a.get("mutation") and a["mutation"] == b.get("mutation")
+            and a.get("protocol_sha256") and b.get("protocol_sha256")):
+        return a["protocol_sha256"] == b["protocol_sha256"]
+    return None
 
 
 def check_legs_compatible(leg_f: dict, leg_u: dict, legs: tuple[str, str] = LEG_ROLES) -> tuple[list[str], list[str]]:
@@ -601,11 +758,19 @@ def check_legs_compatible(leg_f: dict, leg_u: dict, legs: tuple[str, str] = LEG_
     thermodynamic cycles. (A
     positional restraint may differ: it is part of one leg's Hamiltonian at
     every lambda and cancels within that leg.)"""
-    sf, su = _leg_settings(leg_f), _leg_settings(leg_u)
-    ref_leg, cmp_leg = legs
-    mismatches: list[str] = []
     warnings: list[str] = []
-    for key in ("mutation", "temperature_kelvin", "pressure_bar", "n_states", "forcefield", "water_model", "hmr",
+    try:
+        sf, su = _leg_settings(leg_f), _leg_settings(leg_u)
+        mismatches = compare_temperatures(leg_f, leg_u, legs, warnings)
+    except (FepRunError, FepAnalysisError) as exc:
+        return [str(exc)], []
+    ref_leg, cmp_leg = legs
+    mismatches.extend(compare_ensembles(leg_f, leg_u, warnings))
+    # The build-time helper also compares partial manifests before either
+    # leg has been sampled. Only results require symmetric evidence.
+    mismatches.extend(compare_environments(sf["identity"], su["identity"], warnings,
+                                           partial="dG_kj_mol" not in leg_f and "dG_kj_mol" not in leg_u))
+    for key in ("mutation", "n_states", "forcefield",
                 "softcore_alpha", "charge_correction"):
         a, b = sf.get(key), su.get(key)
         if a is None or b is None:
@@ -614,9 +779,21 @@ def check_legs_compatible(leg_f: dict, leg_u: dict, legs: tuple[str, str] = LEG_
             and not isinstance(a, bool) and not isinstance(b, bool) else a == b
         if not same:
             mismatches.append(f"{key}: {ref_leg}={a!r}, {cmp_leg}={b!r}")
-    if sf["protocol"] is not None and su["protocol"] is not None and not protocols_equivalent(sf["protocol"], su["protocol"]):
+    if sf["dummy_signature"] != su["dummy_signature"]:
+        mismatches.append("dummy bonded terms or constraints differ or one leg lacks a signature. "
+                          "Rebuild both legs with matching side-chain rotamers and dummy partitions")
+    elif not sf["dummy_signature"]:
+        if sf["dummy_counts"] != su["dummy_counts"]:
+            mismatches.append(f"dummy atom counts (old, new): {ref_leg}={sf['dummy_counts']}, "
+                              f"{cmp_leg}={su['dummy_counts']}")
+        elif sf["dummy_counts"] is not None:
+            warnings.append("Legacy builds: only dummy atom counts checked. Rebuild both legs to verify bonded terms.")
+    same_schedule = _same_schedule(sf, su)
+    if same_schedule is False:
         mismatches.append("lambda protocol differs (window lambdas / global parameters)")
     unverified = sorted(set(sf["unverified"]) | set(su["unverified"]))
+    if same_schedule is None:
+        unverified.append("protocol")
     if unverified:
         warnings.append(f"could not verify {', '.join(unverified)} agreement between the legs (files missing or unreadable)")
     return mismatches, warnings
@@ -745,11 +922,11 @@ def estimate_ddg(
         if mismatches:
             raise FepAnalysisError(
                 code="fep_legs_incompatible",
-                message=f"the {ref_leg} and {cmp_leg} legs were not sampled with the same settings: " + "; ".join(mismatches)
-                + f". Rebuild the {cmp_leg} leg's hybrid topology with the {ref_leg} leg's --mutation / --forcefield / "
-                "--water-model / --n-windows and the same run_fep ensemble.")
+                message=f"cannot verify matching settings for {ref_leg} and {cmp_leg}: " + "; ".join(mismatches))
+        ddg, err = cycle_difference(leg_f, leg_u)
     except FepAnalysisError as exc:
-        # Nothing ran: the node stays pending so the parents / arguments can be fixed.
+        if exc.code in ("fep_legs_incompatible", "fep_result_invalid"):
+            result.update(parent_recovery(node_mode, comparison=True))
         return _fail(exc.code, str(exc))
     result["warnings"].extend(compat_warnings)
 
@@ -763,8 +940,6 @@ def estimate_ddg(
     mut_u = (leg_u.get("mutation") or {}).get("label")
     if mut_f and mut_u and mut_f != mut_u:
         result["warnings"].append(f"the two legs carry different mutation labels ({mut_f} vs {mut_u}); same residue, different chain id")
-    ddg = leg_f["dG_kj_mol"] - leg_u["dG_kj_mol"]
-    err = math.sqrt(leg_f.get("dG_error_kj_mol", 0.0) ** 2 + leg_u.get("dG_error_kj_mol", 0.0) ** 2)
     for label, leg in ((ref_leg, leg_f), (cmp_leg, leg_u)):
         for w in leg.get("warnings") or []:
             result["warnings"].append(f"[{label}] {w}")
@@ -784,7 +959,7 @@ def estimate_ddg(
         "ddG_kj_mol": ddg,
         "ddG_error_kj_mol": err,
         "ddG_kcal_mol": ddg / _KJ_PER_KCAL,
-        "ddG_error_kcal_mol": err / _KJ_PER_KCAL,
+        "ddG_error_kcal_mol": err / _KJ_PER_KCAL if err is not None else None,
         "sign_convention": spec["sign_convention"],
         "legs": {ref_leg: _leg_block(folded, leg_f, leg_nodes[ref_leg]),
                  cmp_leg: _leg_block(unfolded, leg_u, leg_nodes[cmp_leg])},
@@ -812,8 +987,7 @@ def estimate_ddg(
                 study_dir=study_dir,
                 record_type="decision",
                 phase="analysis",
-                decision=(f"estimate_ddg {report['mutation']}: ddG = {ddg / _KJ_PER_KCAL:+.2f} +/- "
-                          f"{err / _KJ_PER_KCAL:.2f} kcal/mol ({ddg:+.2f} +/- {err:.2f} kJ/mol)"),
+                decision=f"estimate_ddg {report['mutation']}: ddG = {cycle_summary(ddg, err)}",
                 reason=f"difference of the {ref_leg} and {cmp_leg} MBAR legs ({cycle} cycle)",
                 inputs=[str(Path(folded).resolve()), str(Path(unfolded).resolve())],
                 outputs=[str(out)],
@@ -834,7 +1008,7 @@ def estimate_ddg(
                 "ddG_kj_mol": ddg,
                 "ddG_error_kj_mol": err,
                 "ddG_kcal_mol": ddg / _KJ_PER_KCAL,
-                "ddG_error_kcal_mol": err / _KJ_PER_KCAL,
+                "ddG_error_kcal_mol": report["ddG_error_kcal_mol"],
                 "legs": {role: {"node_id": leg_nodes[role], "dG_kj_mol": leg["dG_kj_mol"],
                                 "dG_error_kj_mol": leg.get("dG_error_kj_mol")}
                          for role, leg in ((ref_leg, leg_f), (cmp_leg, leg_u))},

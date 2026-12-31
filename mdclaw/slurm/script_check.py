@@ -11,12 +11,13 @@ having been swallowed. The parser the CLI builds runs here, before sbatch;
 its message comes back with the corrected command when the fix is
 unambiguous.
 
-Only literal command lines are judged: a line the shell would evaluate
-(``$VAR``, pipes, redirections, compound commands) is left to the job.
+Only literal command lines establish a node's conditions. A line with
+shell expressions can supply resource hints without being executed.
 """
 
 from __future__ import annotations
 
+import argparse
 import contextlib
 import difflib
 import inspect
@@ -29,13 +30,11 @@ from pathlib import Path
 from typing import Any, Optional
 
 from mdclaw._common import create_validation_error
+from mdclaw.slurm.shell import mdclaw_argv, shell_commands
 
 
 _SHELL_EVAL = set("$`;&|<>()")
-# Words that may stand in front of the mdclaw executable on a literal line.
-_WRAPPER_WORDS = {"env", "exec", "time", "nohup", "command", "srun", "singularity", "apptainer"}
 _INFORMATIONAL = {"--help", "-h", "--version", "--list", "--list-json", "--workflow"}
-_ASSIGNMENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 _NUMBER = re.compile(r"^[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?$")
 
 # Text an example command carries in place of a value: "<job_dir>",
@@ -49,7 +48,7 @@ _ELLIPSIS_TOKENS = {"...", "…"}
 def find_placeholders(text: Optional[str]) -> list[str]:
     """Placeholder text left in a command or script (comment lines aside)."""
     found: list[str] = []
-    for line in (text or "").replace("\\\n", " ").splitlines():
+    for line in (text or "").replace("\\\n", "").splitlines():
         stripped = line.strip()
         if not stripped or stripped.startswith("#"):
             continue
@@ -70,7 +69,7 @@ def find_placeholders(text: Optional[str]) -> list[str]:
 def script_lines(command: str) -> list[str]:
     """The non-blank, non-comment lines of a script, continuations joined."""
     lines = []
-    for raw in (command or "").replace("\\\n", " ").splitlines():
+    for raw in (command or "").replace("\\\n", "").splitlines():
         line = raw.strip()
         if line and not line.startswith("#"):
             lines.append(line)
@@ -88,34 +87,9 @@ def literal_mdclaw_tokens(line: str) -> Optional[tuple[list[str], list[str]]]:
     if any(c in line for c in _SHELL_EVAL) or "\n" in line:
         return None
     try:
-        tokens = shlex.split(line)
+        return mdclaw_argv(shlex.split(line))
     except ValueError:
         return None
-    if not tokens:
-        return None
-    index = 0
-    while index < len(tokens) and _ASSIGNMENT.match(tokens[index]):
-        index += 1
-    if index < len(tokens) and Path(tokens[index]).name in _WRAPPER_WORDS:
-        # A wrapper (srun, a deliberate container command): the CLI's
-        # arguments start after the first token that names the executable.
-        for later in range(index + 1, len(tokens)):
-            if Path(tokens[later]).name == "mdclaw":
-                return tokens[:later + 1], tokens[later + 1:]
-        return None
-    if index >= len(tokens):
-        return None
-    head = tokens[index]
-    if Path(head).name == "mdclaw":
-        return tokens[:index + 1], tokens[index + 1:]
-    if Path(head).name in {"python", "python3"} and tokens[index + 1:index + 3] == ["-m", "mdclaw._cli"]:
-        return tokens[:index + 3], tokens[index + 3:]
-    return None
-
-
-def literal_mdclaw_argv(line: str) -> Optional[list[str]]:
-    parsed = literal_mdclaw_tokens(line)
-    return parsed[1] if parsed else None
 
 
 _TOOLS_CACHE: Optional[dict] = None
@@ -340,6 +314,14 @@ def _replace_groups(argv: list[str], fixes: list[tuple[list[str], Optional[list[
 # ---------------------------------------------------------------------------
 
 
+def _format_value(value: Any) -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, float):
+        return f"{value:.12g}"
+    return str(value)
+
+
 @dataclass
 class CommandCheck:
     line: str
@@ -353,10 +335,42 @@ class CommandCheck:
     target_job_dir: Optional[str] = None
     target_node_id: Optional[str] = None
     informational: bool = False
+    platform_unresolved: bool = False
     error: Optional[str] = None           # the parser's own message
     problems: list[str] = field(default_factory=list)
     suggestions: list[Suggestion] = field(default_factory=list)
     corrected_argv: Optional[list[str]] = None
+
+    def rewrite_parameters(self, updates: dict[str, Any], *, remove: set[str]) -> list[str]:
+        """Edit scalar tool arguments in the representation the CLI consumes.
+
+        With --json-input only the final payload supplies tool arguments.
+        Replace all copies with one, and clear shadowed flags for edited keys.
+        Keep the original command and its parsed payload intact.
+        """
+        flags = {"--" + key.replace("_", "-") for key in remove | updates.keys()}
+        drop = flags | {"--no-" + flag[2:] for flag in flags}
+        if self.json_payload is not None:
+            drop.add("--json-input")
+        argv = []
+        skip = False
+        for i, token in enumerate(self.argv):
+            if skip:
+                skip = False
+                continue
+            head, sep, _ = token.partition("=")
+            if head in drop:
+                skip = (not sep and not head.startswith("--no-") and i + 1 < len(self.argv)
+                        and not self.argv[i + 1].startswith("--"))
+                continue
+            argv.append(token)
+        if self.json_payload is not None:
+            payload = {k: v for k, v in self.json_payload.items() if k not in remove}
+            argv.extend(["--json-input", json.dumps({**payload, **updates})])
+        else:
+            for key, value in updates.items():
+                argv.extend(["--" + key.replace("_", "-"), _format_value(value)])
+        return argv
 
     @property
     def command(self) -> str:
@@ -654,11 +668,62 @@ def _set_context(argv: list[str], job_dir: Optional[str], node_id: Optional[str]
 # ---------------------------------------------------------------------------
 
 
+def _shell_resources(line: str, prefix: list[str], argv: list[str]) -> Optional[CommandCheck]:
+    """Read resource selectors without type-checking unrelated shell expressions.
+
+    Only literal commands go through the full parser. This projection cannot
+    authorize a batch or supply a node's condition values. It uses the same
+    tool defaults and whole-payload JSON precedence as a literal command.
+    """
+    from mdclaw import _cli
+
+    tool = _cli._detect_subcommand(argv)
+    info = tool_registry().get(tool)
+    if not info or info.get("contract_error") or any(a in _INFORMATIONAL for a in argv):
+        return None
+    specs = _cli._tool_param_specs(info["fn"], requires_node=bool(info.get("requires_node")))
+    selectors = [s for s in specs if s.name in {"platform", "device_index"}]
+    parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False, exit_on_error=False)
+    for spec in selectors:
+        parser.add_argument(spec.cli_flag, default=argparse.SUPPRESS)
+    parser.add_argument("--json-input")
+    parser.add_argument("--job-dir")
+    parser.add_argument("--node-id")
+    check = CommandCheck(line=line, prefix=prefix, argv=argv, tool=tool, info=info)
+    try:
+        args, _ = parser.parse_known_args(argv)
+        payload = json.loads(args.json_input) if args.json_input else None
+        if payload is not None and not isinstance(payload, dict):
+            raise ValueError("not a JSON object")
+    except (argparse.ArgumentError, ValueError):
+        # An opaque payload could replace every flag, including --platform.
+        if any(s.name == "platform" for s in selectors):
+            check.platform_unresolved = True
+        return check
+    check.target_job_dir = args.job_dir or (payload or {}).get("job_dir")
+    check.target_node_id = args.node_id or (payload or {}).get("node_id")
+    check.json_payload = payload
+    check.values, check.explicit = _command_values(args, info, selectors, argv, payload)
+    platform = str(check.values.get("platform", ""))
+    check.platform_unresolved = "$" in platform or "`" in platform
+    return check
+
+
 @dataclass
 class ScriptCheck:
     commands: list[CommandCheck]
-    opaque_lines: int
     error: Optional[dict] = None
+    shell_commands: list[CommandCheck] = field(default_factory=list)
+    unresolved_shell: bool = False
+
+    @property
+    def resource_commands(self) -> list[CommandCheck]:
+        return [c for c in self.commands + self.shell_commands if not c.informational]
+
+    @property
+    def platforms(self) -> set[str]:
+        """Platform values after JSON precedence, quoting and repeated options."""
+        return {str(c.values["platform"]).lower() for c in self.resource_commands if "platform" in c.values}
 
 
 def _quote_script(command: str) -> str:
@@ -731,21 +796,44 @@ def check_script(command: str, *, job_dir: Optional[str] = None, node_id: Option
     found = find_placeholders(command)
     if found:
         corrected = _placeholder_fix(command, found, job_dir, node_id) if not script_file else None
-        return ScriptCheck([], 0, placeholder_error(field_name, found, command=command, corrected=corrected))
-    checks: list[CommandCheck] = []
-    opaque = 0
-    for line in script_lines(command):
-        parsed = literal_mdclaw_tokens(line)
-        if parsed is None:
-            if re.search(r"(?:^|[\s/;&|(])mdclaw(?:\s|$)|mdclaw\._cli", line):
-                opaque += 1
+        return ScriptCheck([], placeholder_error(field_name, found, command=command, corrected=corrected))
+    result = ScriptCheck([])
+    command = (command or "").replace("\\\n", "")
+    try:
+        invocations = shell_commands(command)
+    except ValueError:
+        result.unresolved_shell = "mdclaw" in command
+        return result
+    # A command can reference a module name assigned elsewhere in this
+    # script. Inspect its entry point even if the variable has another name.
+    may_expand = "mdclaw" in command
+    for invocation in invocations:
+        if not any("mdclaw" in word or (may_expand and "$" in word) for word in invocation.words):
             continue
-        prefix, argv = parsed
-        check = check_command(line, prefix, argv, job_dir=job_dir, node_id=node_id)
-        checks.append(check)
+        try:
+            cli = mdclaw_argv(invocation.words)
+        except ValueError:
+            result.unresolved_shell = True
+            continue
+        if cli is None:
+            continue
+        if invocation.indirect:
+            result.unresolved_shell = True
+            continue
+        line = invocation.line
+        if line is None or any(c in _SHELL_EVAL for c in line):
+            hint = _shell_resources(line or shlex.join(invocation.words), *cli)
+            if hint is not None:
+                result.shell_commands.append(hint)
+            elif not any(arg in _INFORMATIONAL for arg in cli[1]):
+                result.unresolved_shell = True
+            continue
+        check = check_command(line, *cli, job_dir=job_dir, node_id=node_id)
+        result.commands.append(check)
         if not check.ok and not check.informational:
-            return ScriptCheck(checks, opaque, _arguments_error(check, field_name, script_file, len(script_lines(command))))
-    return ScriptCheck(checks, opaque)
+            result.error = _arguments_error(check, field_name, script_file, len(script_lines(command)))
+            break
+    return result
 
 
 def _arguments_error(check: CommandCheck, field_name: str, script_file: Optional[str], n_lines: int) -> dict:

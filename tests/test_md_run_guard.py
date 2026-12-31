@@ -534,3 +534,25 @@ def test_inside_its_own_job_a_multi_gpu_refusal_seals_with_the_branch_command(tm
     assert code == 1 and out["code"] == "multi_gpu_device_index"
     assert "mdclaw create_node" in out["next_action"] and "--gpus 1" in out["next_action"]
     assert read_node(jd, eq)["status"] == "failed"
+
+
+@pytest.mark.slow
+def test_direct_production_enforces_device_policy_before_creating_outputs(triple, tmp_path, clean_env):
+    from mdclaw.simulation import production
+
+    clean_env.delenv(run_guard.ALLOW_MULTI_GPU_ENV, raising=False)
+    clean_env.setattr(production, "create_unique_subdir", lambda *a: pytest.fail("past preflight"))
+    refused = production.run_production(
+        system_xml_file=str(triple / "system.xml"), topology_pdb_file=str(triple / "topology.pdb"),
+        state_xml_file=str(triple / "state.xml"), output_dir=str(tmp_path), hmr=False,
+        simulation_time_ns=0.001, platform="CUDA", device_index="0,1",
+    )
+    assert refused["code"] == "multi_gpu_device_index"
+    assert "device_index" in refused["next_action"] and "--node-id" not in refused["next_action"]
+
+
+@pytest.mark.parametrize("devices,allow,blocked", [("0", False, False), ("0,1", True, False), ("0 1", False, True)])
+def test_direct_device_policy_does_not_require_a_node(devices, allow, blocked):
+    env = {run_guard.ALLOW_MULTI_GPU_ENV: "1"} if allow else {}
+    refusal = run_guard.md_preflight(lambda: None, {"device_index": devices}, None, None, env)
+    assert (refusal is not None) is blocked

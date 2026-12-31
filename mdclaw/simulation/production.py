@@ -1521,7 +1521,9 @@ def run_production(
         result["errors"].append(f"MD simulation failed: {type(e).__name__}: {str(e)}")
     finally:
         if _plumed_log is not None:
-            simulation = None  # PLUMED finalization/logging precedes stdout restore
+            # The stepper holds a bound method on the simulation or steering
+            # schedule. Release every owner before restoring native stdout.
+            stepper = steering = simulation = None
             _plumed_log.__exit__(None, None, None)
 
     # Node state update

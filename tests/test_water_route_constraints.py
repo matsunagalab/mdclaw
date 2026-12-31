@@ -246,3 +246,22 @@ def test_recorded_plan_without_bootstrap_resolves_prep_route(tmp_path, regime, r
     assert result["crystal_waters"]["kept_count"] == (1 if regime == "explicit" else 0)
     assert result["solvent_type"] == ("explicit" if regime == "membrane" else regime)
     assert bool(result["retained_ion_files"]) == (regime != "implicit")
+
+
+@pytest.mark.parametrize("alias,canonical", [
+    ("none", "vacuum"), (["No-Solvent"], "vacuum"),
+    ("implicit_solvent", "implicit"), ("EXPLICIT-WATER", "explicit"),
+])
+def test_prep_solvent_alias_round_trip(tmp_path, capsys, alias, canonical):
+    import shlex
+
+    from mdclaw._envelope import next_step
+    from tests.test_envelope import _tools
+    from tests.test_md_run_guard import _cli
+
+    opts = _zinc_study(tmp_path, "explicit", solvent_type=alias, keep_waters="none")
+    command = next_step(opts["job_dir"], opts["node_id"], _tools())["run_command"]
+    code, result = _cli(shlex.split(command)[1:] + ["--no-process-proteins"], capsys)
+    assert code == 0, (command, result)
+    assert f"--solvent-type {canonical}" in command
+    assert result["solvent_type"] == canonical

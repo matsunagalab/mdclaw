@@ -203,11 +203,19 @@ def _protonation_fact(result: dict, proteins: list) -> Optional[dict]:
             if protein.get("requested_ph") is not None:
                 ph = protein.get("requested_ph")
                 break
+
+    def site(record):
+        number = record.get("resnum")
+        icode = str(record.get("icode") or "").strip()
+        # Numeric insertion codes need a separator to distinguish 10^6 from 106.
+        suffix = f"^{icode}" if icode.isdigit() else icode
+        return str(record.get("chain") or ""), ("" if number is None else str(number)) + suffix
+
     metal_ligands = set()
-    for site in result.get("metal_sites") or []:
-        for item in (site.get("ligands") or []) if isinstance(site, dict) else []:
+    for metal in result.get("metal_sites") or []:
+        for item in (metal.get("ligands") or []) if isinstance(metal, dict) else []:
             if isinstance(item, dict):
-                metal_ligands.add((str(item.get("chain") or ""), str(item.get("resnum") or "")))
+                metal_ligands.add(site(item))
     moved = []
     seen = set()
     for protein in proteins:
@@ -215,7 +223,7 @@ def _protonation_fact(result: dict, proteins: list) -> Optional[dict]:
             if not isinstance(record, dict):
                 continue
             state = str(record.get("state") or "")
-            chain, resnum = str(record.get("chain") or ""), str(record.get("resnum") or "")
+            chain, resnum = site(record)
             if state not in _NON_FIXED_PROTONATION_NAMES or (chain, resnum) in seen:
                 continue
             # Merged chain letters may now refer to a different assembly copy.

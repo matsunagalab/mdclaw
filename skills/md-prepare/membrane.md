@@ -5,6 +5,9 @@ embedding replaces bulk solvation: use the same `solv` node type but run
 `embed_in_membrane` instead of `solvate_structure`. First complete a `prep` node
 per the `skills/md-prepare/SKILL.md` workflow.
 
+To reuse a prep containing crystal waters, create a new solv branch and
+run `embed_in_membrane --drop-crystal-waters`. Record which waters were removed.
+
 ## Force field and water
 
 Decide these before solvating. A pairing MDClaw refuses is reported at the solv

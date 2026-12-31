@@ -24,20 +24,22 @@ def write_event(
     *,
     success: Optional[bool] = None,
     details: Optional[dict] = None,
+    occurred_at: Optional[datetime] = None,
 ) -> Path:
     """Write a single event file to ``job_dir/events/``.
 
-    Returns the path of the created event file.
+    A caller replaying a committed transition under node.lock may pass
+    its persisted timestamp. Replays identify the same immutable event.
     """
     events_dir = Path(job_dir) / "events"
     events_dir.mkdir(parents=True, exist_ok=True)
 
-    now = datetime.now(timezone.utc)
+    now = occurred_at or datetime.now(timezone.utc)
     ts = now.strftime("%Y%m%dT%H%M%S%f")[:-3] + "Z"  # ms precision
 
     safe_node = re.sub(r"[^a-zA-Z0-9_-]", "_", node_id)
     safe_type = re.sub(r"[^a-zA-Z0-9_-]", "_", event_type)
-    uid = uuid.uuid4().hex[:8]
+    uid = f"t{now.microsecond:06d}" if occurred_at else uuid.uuid4().hex[:8]
     filename = f"{ts}_{safe_node}_{safe_type}_{uid}.json"
 
     event = {
@@ -51,6 +53,13 @@ def write_event(
         event["details"] = details
 
     event_path = events_dir / filename
+    if occurred_at:
+        try:
+            if json.loads(event_path.read_text()) != event:
+                raise ValueError(f"Different event already recorded at {event_path}")
+            return event_path
+        except FileNotFoundError:
+            pass
     # Use atomic write: write to tmp then rename.
     tmp_path = events_dir / f".{filename}.tmp.{os.getpid()}"
     try:

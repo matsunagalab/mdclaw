@@ -21,8 +21,8 @@ Design rules (pmx / GROMACS-style single-residue hybrid):
 - Every A atom keeps its index order; B-only ("unique new") atoms are
   inserted after the mutated residue's last A atom.
 - Bonded terms that touch a dummy atom stay at full strength at every
-  lambda. They are identical in the folded and unfolded legs and cancel in
-  the double difference.
+  lambda. Cancellation assumes compatible dummy Hamiltonians. Compare their
+  signatures before taking the double difference.
 - Bonded terms among shared atoms are copied once when identical in A and
   B; otherwise both versions go into ``Custom*Force`` objects whose energy
   is ``(1-fep_core)*E_A + fep_core*E_B``.
@@ -49,6 +49,9 @@ hybrid energy of groups {0, 3} against the plain A and B systems.
 
 from __future__ import annotations
 
+import hashlib
+import itertools
+import json
 import logging
 import math
 from dataclasses import dataclass, field
@@ -56,7 +59,7 @@ from typing import Any, Optional
 
 import numpy as np
 
-from mdclaw.fep.mapping import HybridMapping, MappingError
+from mdclaw.fep.mapping import CB_HYDROGEN_NAMES, HybridMapping, MappingError
 
 logger = logging.getLogger(__name__)
 
@@ -196,6 +199,67 @@ _BONDED_SPECS: tuple[_BondedSpec, ...] = (
     ),
 )
 _MIX = "; mix = (1-side)*(1-fep_core) + side*fep_core"
+
+
+def dummy_signature(build: HybridBuild, top_a, top_b) -> str:
+    """Fingerprint the always-on dummy Hamiltonian independently of leg size.
+
+    Use WT labels for shared atoms, and the respective end-state labels for
+    dummies. Equivalent beta hydrogens can be renamed between rotamers, so
+    minimize over their permutations within each role, preserving connectivity.
+    Coordinates, absolute indices and PDB collision aliases are irrelevant.
+    """
+    system, mapping = build.system, build.mapping
+    old, new = set(mapping.unique_old_hybrid), set(mapping.unique_new_hybrid)
+    dummy = old | new
+    terms = [("mass", (i,), (system.getParticleMass(i)._value,)) for i in dummy]
+    for idx in range(system.getNumConstraints()):
+        i, j, length = system.getConstraintParameters(idx)
+        if i in dummy or j in dummy:
+            terms.append(("constraint", (i, j), (length._value,)))
+    readers = {spec.plain_force: spec.read for spec in _BONDED_SPECS}
+    for force in system.getForces():
+        group = force.getForceGroup()
+        if group not in (GROUP_DUMMY_OLD, GROUP_DUMMY_NEW):
+            continue
+        name = type(force).__name__
+        tag = f"{group}:{name}"
+        if name == "CMAPTorsionForce":
+            for idx in range(force.getNumTorsions()):
+                grid, *atoms = force.getTorsionParameters(idx)
+                size, values = force.getMapParameters(grid)
+                terms.append((tag, atoms, (size, *values._value)))
+        else:
+            terms.extend((tag, atoms, params) for atoms, params in readers[name](force))
+
+    used = {i for _, atoms, _ in terms for i in atoms}
+    labels, beta = {}, {}
+    for top, remap, side in ((top_a, mapping.old_to_hybrid, "old"), (top_b, mapping.new_to_hybrid, "new")):
+        for atom in top.atoms():
+            i = remap[atom.index]
+            if i not in used or i in labels:
+                continue
+            role = side if i in dummy else "core"
+            offset = atom.residue.index - mapping.residue_index
+            labels[i] = (role, offset, atom.name)
+            if offset == 0 and atom.name in CB_HYDROGEN_NAMES:
+                beta.setdefault(role, []).append(i)
+
+    def canonical(order):
+        for role, indices in zip(beta, order):
+            for slot, i in enumerate(indices):
+                labels[i] = (role, 0, f"HB#{slot}")
+        rows = []
+        for tag, atoms, params in terms:
+            ids = tuple(labels[i] for i in atoms)
+            if len(ids) <= 4:  # Bonds, angles and proper/improper torsions allow full reversal.
+                ids = min(ids, ids[::-1])
+            rows.append((tag, ids, tuple(float(x) for x in params)))
+        return sorted(rows)
+
+    orders = itertools.product(*(itertools.permutations(indices) for indices in beta.values()))
+    payload = json.dumps(min(canonical(order) for order in orders), separators=(",", ":"))
+    return "v1:" + hashlib.sha256(payload.encode()).hexdigest()
 
 
 def kabsch_transform(mobile: np.ndarray, target: np.ndarray):

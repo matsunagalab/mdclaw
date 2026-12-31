@@ -1839,7 +1839,7 @@ def _record_crystal_waters(result: dict, waters_pdb: Optional[str], chain_mappin
                 "classification": "crystal_water", "component_type": "water",
                 "default_action": "retain" if "metal" in w else "exclude", "action_taken": action,
                 "atom_count": 1, "author_chain": w["author_chain"], "resnum": w["resnum"],
-                "residue_name": w["resname"],
+                "residue_name": w["resname"], "icode": w["icode"],
                 "reason": w.get("reason") or (
                     "bound to a retained metal" if "metal" in w else "requested with keep_waters=all"),
             } for w in waters)
@@ -2275,7 +2275,7 @@ def prepare_complex(
         missing_residue_method or "auto"
     ).strip().lower()
     result["solvent_type"] = solvent_type
-    if solvent_type is not None and solvent_type not in SUPPORTED_PREP_SOLVENT_TYPES:
+    if solvent_type is not None and (not isinstance(solvent_type, str) or solvent_type not in SUPPORTED_PREP_SOLVENT_TYPES):
         blocked = {
             **result,
             **create_validation_error(
@@ -2684,7 +2684,15 @@ def prepare_complex(
         retained = set(result["retained_ion_files"])
         ions = {c["chain_id"]: c for c in components if c["file"] in retained}
         for group in split_result.get("ion_altloc_groups", []):
-            selected = [site for site in group if site["chain_id"] in ions]
+            selected = [site for site in group if not site.get("water") and site["chain_id"] in ions]
+            if selected and water_plan["mode"] != "none" and any(site.get("water") for site in group):
+                location = f"{selected[0]['author_chain']}:{selected[0]['residue_id']}"
+                result["code"] = "unsupported_ion_for_water_model"
+                result["errors"].append(f"Conflicting ion and water alternatives at site {location}.")
+                result["next_action"] = (
+                    "Choose one ion or water altloc in the source. Give independent sites distinct residue or chain IDs."
+                )
+                return _refused(result)
             if len(selected) > 1:
                 names = [site["resname"] for site in selected]
                 location = f"{selected[0]['author_chain']}:{selected[0]['residue_id']}"
@@ -3819,10 +3827,6 @@ def prepare_complex(
                         merge_result.get("chain_identity_map", {}),
                         prepared_source_index,
                     )
-                    if ligand_components:
-                        from .ligand_components import audit_converted_merge
-
-                        audit_converted_merge(result["ligands"], chain_identity_map, merge_result["output_file"])
                     if coverage:
                         from .residue_identity import audit_merged_identity
 
@@ -3836,16 +3840,6 @@ def prepare_complex(
                             result["overall_status"] = "failed"
                             return result
                     result["chain_identity_map"] = chain_identity_map
-                    chain_identity_map_json = base_dir / "chain_identity_map.json"
-                    with open(chain_identity_map_json, "w") as f:
-                        json.dump(chain_identity_map, f, indent=2)
-                    result["chain_identity_map_file"] = str(chain_identity_map_json)
-                    logger.info(f"  ✓ Merged: {merge_result['output_file']}")
-                    logger.info(
-                        "  ↳ Wrote chain_identity_map.json "
-                        f"({len(chain_identity_map.get('components', []))} components)"
-                    )
-
                     residue_mapping = _build_nucleic_residue_mapping(
                         split_result=split_result,
                         merge_result=merge_result,
@@ -4063,6 +4057,18 @@ def prepare_complex(
                         result["code"] = "protonation_state_override_failed"
                         result["overall_status"] = "failed"
                         return result
+                    # Cysteine reconciliation edits atom counts after merge.
+                    # Publish and audit only the final serialisation.
+                    if reconcile.get("stripped_hg_from_cyx") or reconcile.get("rebuilt_hg_on_demoted_cys"):
+                        from .derived_identity import rebase_ranges
+
+                        rebase_ranges(chain_identity_map, Path(merge_result["output_file"]))
+                        result["merge_result"]["statistics"]["total_atoms"] = sum(
+                            c["atom_count"] for c in chain_identity_map["components"])
+                    if ligand_components:
+                        from .ligand_components import audit_converted_merge
+
+                        audit_converted_merge(result["ligands"], chain_identity_map, merge_result["output_file"])
                 else:
                     result["warnings"].append(f"Merge failed: {merge_result.get('errors', [])}")
                     result["merge_result"] = {"success": False, "errors": merge_result.get("errors", [])}
@@ -4482,11 +4488,8 @@ def prepare_complex(
             )
             result["confirmation_needed"] = confirmation_items
 
-        # Write ligand_chemistry.json to the job root for auto-detection by
-        # build_amber_system. Prep owns ligand identity, coordinates,
-        # chemistry graph and coordinate provenance; topology owns ligand
-        # partial-charge assignment and GAFFTemplateGenerator force-field
-        # resolution.
+        # Use one set of records in the API result, the node and the on-disk
+        # handoff to topology (which assigns the partial charges).
         ligand_chemistry = []
         if result.get("ligands"):
             ligand_chemistry = [
@@ -4517,15 +4520,33 @@ def prepare_complex(
                 for lig in result["ligands"]
                 if lig.get("success") and lig.get("sdf_file")
             ]
-            if ligand_chemistry:
-                ligand_chemistry_json = base_dir / "ligand_chemistry.json"
-                with open(ligand_chemistry_json, 'w') as f:
-                    json.dump(ligand_chemistry, f, indent=2)
-                result["ligand_chemistry"] = ligand_chemistry
-                logger.info(
-                    f"Wrote ligand_chemistry.json ({len(ligand_chemistry)} ligands) "
-                    f"to {ligand_chemistry_json}"
-                )
+        if result.get("merged_pdb"):
+            # Reconciliation can rewrite the PDB. Bind only its final bytes.
+            from .ligand_identity import bind_map
+
+            merged = Path(result["merged_pdb"])
+            mapping = bind_map(result["chain_identity_map"], merged, ligand_chemistry)
+            map_file = merged.parent / "chain_identity_map.json"
+            map_text = json.dumps(mapping, indent=2)
+            result["merge_result"]["chain_identity_map_file"] = str(map_file)
+            # The merge tool's public sidecar and the prep artifact must
+            # describe the very same final PDB, including post-merge edits.
+            destinations = {map_file, merged.with_suffix(".chain_identity_map.json")}
+            if _node_mode:
+                map_file = base_dir / "chain_identity_map.json"
+                destinations.add(map_file)
+            for destination in destinations:
+                destination.write_text(map_text)
+            result["chain_identity_map"] = mapping
+            result["chain_identity_map_file"] = str(map_file)
+            if not _node_mode:
+                # Even [] masks stale parent chemistry when Amber auto-loads
+                # a ligand-free merge from a reused direct output directory.
+                (merged.parent / "ligand_chemistry.json").write_text(json.dumps(ligand_chemistry, indent=2))
+        if ligand_chemistry:
+            # Keep the prep-node path and the legacy direct-mode copy.
+            (base_dir / "ligand_chemistry.json").write_text(json.dumps(ligand_chemistry, indent=2))
+            result["ligand_chemistry"] = ligand_chemistry
 
         # Persist merged disulfide bond pairs (written even when empty so
         # downstream consumers can distinguish "none" from "not recorded").
@@ -4557,6 +4578,7 @@ def prepare_complex(
     except Exception as e:
         error_msg = f"Error during complex preparation: {type(e).__name__}: {str(e)}"
         result["errors"].append(error_msg)
+        result["success"] = False
         result["overall_status"] = "failed"
         logger.error(error_msg)
 
@@ -4578,34 +4600,8 @@ def prepare_complex(
                 artifacts["merged_pdb"] = _node_relative_artifact(
                     result["merged_pdb"], base_dir, "merge/merged.pdb"
                 )
-            lig_chemistry = [
-                {
-                    "sdf": lig.get("sdf_file"),
-                    "sdf_file": lig.get("sdf_file"),
-                    "pdb": lig.get("prepared_pdb_file") or lig.get("pdb_file"),
-                    "coordinate_file": lig.get("prepared_pdb_file") or lig.get("pdb_file"),
-                    "ligand_instance_id": lig.get("ligand_instance_id"),
-                    "chain_id": lig.get("chain_id"),
-                    "author_chain": lig.get("author_chain"),
-                    "ligand_id": lig.get("ligand_id"),
-                    "residue_name": lig.get("residue_name", lig.get("ligand_id", "LIG")[:3].upper()),
-                    "resnum": lig.get("resnum"),
-                    "net_charge": lig.get("net_charge"),
-                    "charge_source": lig.get("charge_source"),
-                    "mol_formal_charge": lig.get("mol_formal_charge"),
-                    "expected_net_charge": lig.get("expected_net_charge"),
-                    "smiles": lig.get("smiles_used"),
-                    "smiles_original": lig.get("smiles_original"),
-                    "smiles_source": lig.get("smiles_source"),
-                    "protonation_method": lig.get("protonation_method"),
-                    "protonation_ph": lig.get("protonation_ph"),
-                    "smiles_protonated": lig.get("smiles_protonated"),
-                    "protonation_candidates": lig.get("protonation_candidates"),
-                }
-                for lig in ligands if lig.get("success") and lig.get("sdf_file")
-            ]
-            if lig_chemistry:
-                artifacts["ligand_chemistry"] = lig_chemistry
+            if result.get("ligand_chemistry"):
+                artifacts["ligand_chemistry"] = result["ligand_chemistry"]
             # disulfide_bonds.json is always written (see above); register
             # it as a node artifact so build_amber_system / analysis tools
             # can auto-resolve it from the prep ancestor.

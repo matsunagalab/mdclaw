@@ -23,9 +23,9 @@ wall clock to stage runs that should never have started:
 
 Every refusal here comes before ``begin_node``. A pending node stays
 pending (``metadata.last_refusal`` records why), so the corrected command
-runs on the same node. Only workflow (node-mode) runs are checked: the
-non-node calls inside other tools (the lipid-patch equilibration of
-``embed_in_membrane``) keep running where their tool runs.
+runs on the same node. Device selection applies to every MD run.
+Allocation and platform checks apply only to workflow runs so internal
+calls still run where their enclosing tool runs.
 """
 
 from __future__ import annotations
@@ -449,20 +449,19 @@ def _record(job_dir: str, node_id: str, refusal: dict, status: Optional[str]) ->
 
 def md_preflight(fn: Callable, call_args: dict, job_dir: Optional[str], node_id: Optional[str],
                  environ: Optional[dict] = None) -> Optional[dict]:
-    """The refusal of a node-mode MD run before ``begin_node``, or None.
+    """The refusal of an MD run before ``begin_node``, or None.
 
     ``call_args`` are the tool's arguments as called (``dict(locals())`` at
     the top of the tool), used to name the exact command of the fix.
     """
-    if not (job_dir and node_id):
-        return None
+    node_mode = bool(job_dir and node_id)
     env = _env(environ)
-    node = _read(job_dir, node_id) or {}
+    node = (_read(job_dir, node_id) or {}) if node_mode else {}
     status = node.get("status")
     tool = fn.__name__
-    jd = str(Path(job_dir).resolve())
-    evidence = outside_allocation(job_dir, environ)
+    evidence = outside_allocation(job_dir, environ) if node_mode else None
     if evidence:
+        jd = str(Path(job_dir).resolve())
         if status in ("queued", "running"):
             next_action = (f"'{node_id}' is already {status}; wait for the run that owns it: "
                            f"mdclaw wait_node --job-dir {shlex.quote(jd)} --node-id {shlex.quote(node_id)}")
@@ -487,7 +486,9 @@ def md_preflight(fn: Callable, call_args: dict, job_dir: Optional[str], node_id:
     if len(devices) > 1 and not multi_gpu_allowed(env):
         sealed = status in ("queued", "running") and not _owned_by_another_live_run(job_dir, node_id)
         one_gpu = {k: v for k, v in call_args.items() if k != "device_index"}
-        if sealed:
+        if not node_mode:
+            next_action = f"Call {tool} with a single device_index or omit it to use the default GPU."
+        elif sealed:
             next_action = (f"Branch this node and submit the new one on one GPU (submit_job --gpus 1, "
                            f"no --device-index): {_branch_command(job_dir, node)}")
         else:
@@ -503,6 +504,8 @@ def md_preflight(fn: Callable, call_args: dict, job_dir: Optional[str], node_id:
                      "device_count": len(devices), "node_id": node_id, "node_status": status})
         return _record(job_dir, node_id, refusal, status)
 
+    if not node_mode:
+        return None
     problem = platform_problem(call_args.get("platform"), call_args.get("device_index"), env)
     if problem is None:
         return None

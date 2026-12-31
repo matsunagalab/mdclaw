@@ -24,13 +24,12 @@ from typing import Any, Optional
 
 from mdclaw._common import create_validation_error, get_timeout
 from mdclaw.slurm import _base
+from mdclaw.slurm.states import FAILED_STATES, normalize_state
 
 _COVERING_TYPES = {"afterok", "afterany", "aftercorr"}
 _OK_TYPES = {"afterok", "aftercorr"}
 _DEP_PART = re.compile(r"^(after|afterany|afterburstbuffer|aftercorr|afternotok|afterok|singleton)(?::(.+))?$")
 _JOB_ID = re.compile(r"^\d+(?:_\d+)?$")
-FAILED_STATES = {"FAILED", "CANCELLED", "TIMEOUT", "OUT_OF_MEMORY", "NODE_FAIL", "BOOT_FAIL",
-                 "DEADLINE", "PREEMPTED", "REVOKED"}
 QUEUED_STATES = {"PENDING", "RUNNING", "CONFIGURING", "COMPLETING", "SUSPENDED", "REQUEUED",
                  "REQUEUE_HOLD", "REQUEUE_FED", "RESIZING", "SIGNALING", "STAGE_OUT", "STOPPED"}
 
@@ -81,9 +80,11 @@ def slurm_job_states(job_ids, cache: Optional[dict] = None) -> dict[str, Optiona
             proc = _base.run_command(["squeue", "--me", "-h", "-o", "%i|%T|%F"], timeout=timeout)
             for line in (proc.stdout or "").splitlines():
                 parts = line.strip().split("|")
-                if len(parts) < 2 or not re.match(r"^\d", parts[0]) or not re.fullmatch(r"[A-Z_]+", parts[1]):
+                if len(parts) < 2 or not re.match(r"^\d", parts[0]):
                     continue
-                listed, state = parts[0], parts[1]
+                listed, state = parts[0], normalize_state(parts[1]) or ""
+                if not re.fullmatch(r"[A-Z_]+", state):
+                    continue
                 array_parent = parts[2] if len(parts) > 2 else ""
                 for job_id in wanted:
                     parent = job_id.split("_", 1)[0]
@@ -103,7 +104,7 @@ def slurm_job_states(job_ids, cache: Optional[dict] = None) -> dict[str, Optiona
                 parts = line.strip().split("|")
                 if len(parts) < 2 or not re.match(r"^\d", parts[0]):
                     continue
-                state = parts[1].strip().split()[0].rstrip("+").upper() if parts[1].strip() else ""
+                state = normalize_state(parts[1]) or ""
                 if not re.fullmatch(r"[A-Z_]+", state):
                     continue
                 listed = parts[0].strip()
@@ -159,51 +160,134 @@ def _refusal(code: str, message: str, next_action: str, *, hints=None, extra=Non
     return error
 
 
+def with_parent_jobs(dependency: Optional[str], added: list[dict]) -> str:
+    """Join validated prerequisites once, even when several tasks share a parent."""
+    ids = ":".join(dict.fromkeys(item["slurm_job_id"] for item in added))
+    return f"{dependency},afterok:{ids}" if dependency else f"afterok:{ids}"
+
+
+def _waits_for(parsed, job_id: str, array_id: Optional[str], child_index: Optional[int]) -> bool:
+    """Test the actual parent-child edge, including array task correspondence."""
+    if not parsed:
+        return False
+    groups, separator = parsed
+
+    def covers(kind, target):
+        if kind == "aftercorr":
+            return target == array_id and child_index is not None and job_id == f"{target}_{child_index}"
+        return kind in _COVERING_TYPES and target in (job_id, array_id)
+
+    # With OR, each individual alternative must entail this prerequisite.
+    combine = all if separator == "?" else any
+    return combine(covers(kind, target) for kind, ids in groups for target in (ids or [None]))
+
+
+def submission_view(job_dir, members, views):
+    """One validated index and one copy of each member per submission.
+
+    Structural checks and the union of job dependencies must see the same
+    parent edges. Only a bare repair directory may omit both checks.
+    """
+    from pathlib import Path
+
+    from mdclaw.node.progress import _load_progress_v3
+    from mdclaw.node.round_registry import LEGACY_CLOSURES, REGISTRY_NAME
+
+    root = Path(job_dir)
+    if views is None:
+        views = {}
+    try:
+        if root not in views:
+            progress = _load_progress_v3(root / "progress.json")
+            if progress is None:
+                # Cross-check negative lookups against the directory, as
+                # for owner records. Never cache a negative lookup.
+                evidence = {"progress.json", REGISTRY_NAME, LEGACY_CLOSURES}
+                if root.is_dir() and any(p.name in evidence for p in root.iterdir()):
+                    raise ValueError(f"Missing progress.json for an existing job at {root}")
+                return {}, [], None
+            index = progress.get("nodes")
+            if not isinstance(index, dict) or not all(isinstance(n, dict) for n in index.values()):
+                raise ValueError(f"Invalid node index at {root}")
+            views[root] = index, {}
+        index, records = views[root]
+        for member in members:
+            if member not in records:
+                node = _node(job_dir, member)
+                if not isinstance(node, dict) or not node:
+                    raise ValueError(f"Unreadable node record for {member} at {root}")
+                records[member] = node
+        return index, [records[m] for m in members], None
+    except (ValueError, OSError) as exc:
+        message = str(exc)
+        return {}, [], {"success": False, "code": "progress_unreadable", "message": message,
+                        "errors": [message], "next_action": "Verify the job index, sampling registry and node records, then retry."}
+
+
 def dependency_preflight(job_dir: Optional[str], node_id: Optional[str], dependency: Optional[str], *,
-                         state_cache: Optional[dict] = None) -> dict:
-    """``{"error", "dependency", "added", "warnings"}`` for one submitted node.
+                         state_cache: Optional[dict] = None, members: Optional[list[str]] = None,
+                         task_indices: Optional[dict[str, int]] = None, array: bool = False, views=None) -> dict:
+    """``{"error", "dependency", "added", "warnings"}`` for all members of one DAG.
 
     ``dependency`` is the spec the job will carry: the caller's, plus
     ``afterok`` on every unfinished parent's job that it did not name.
     """
-    from mdclaw.node.progress import _load_progress_v3
-    from pathlib import Path
-
     out: dict[str, Any] = {"error": None, "dependency": dependency, "added": [], "warnings": []}
     parsed = parse_dependency(dependency)
     state_cache = {} if state_cache is None else state_cache
-    progress = None
+    members = members or [node_id]
+    index, nodes = {}, []
     if job_dir and node_id:
-        try:
-            progress = _load_progress_v3(Path(job_dir) / "progress.json")
-        except ValueError:
-            progress = None
-    index = (progress or {}).get("nodes") or {}
-    node = _node(job_dir, node_id) if (job_dir and node_id and index) else {}
+        index, nodes, out["error"] = submission_view(job_dir, members, views)
+        if out["error"]:
+            return out
 
     jd = shlex.quote(str(job_dir)) if job_dir else ""
     problems: list[dict] = []  # {code, message, fix}
     to_add: list[tuple[str, str]] = []
     parent_jobs: dict[str, str] = {}  # job id -> node id (ancestors)
 
-    if node:
-        direct = list(dict.fromkeys([*(node.get("parent_node_ids") or node.get("parents") or []),
-                                     *(node.get("dependency_node_ids") or [])]))
-        listed = set(_ids_of(parsed[0], _COVERING_TYPES)) if parsed else set()
-        for pid in direct:
+    if nodes:
+        # One allocation waits for the union. Validating an accumulated
+        # spec separately for each member would reject a sibling's parents.
+        children: dict[str, list[str]] = {}
+        for member, node in zip(members, nodes):
+            for pid in [*(node.get("parent_node_ids") or node.get("parents") or []),
+                        *(node.get("dependency_node_ids") or [])]:
+                children.setdefault(pid, []).append(member)
+        direct = {pid: dependents[0] for pid, dependents in children.items()}
+        missing = set()
+        for pid, child in direct.items():
             entry = index.get(pid) or {}
             status = entry.get("status")
             if not entry or status in ("completed", "failed"):
                 continue  # done, or refused by the structural preflight
-            meta = _node(job_dir, pid).get("metadata") or {}
+            # Freeze edges, not parent liveness. The same record supplies
+            # both the current state and the allocation we would wait for.
+            parent = _node(job_dir, pid)
+            status = parent.get("status")
+            if status == "completed":
+                continue
+            if not status or status == "failed":
+                problems.append({
+                    "code": "parent_not_completed", "child": child,
+                    "message": f"Cannot wait for parent {pid!r} (status {status or 'unavailable'})",
+                    "fix": f"Inspect the parent with mdclaw inspect_job --job-dir {jd} before submitting {child}"})
+                continue
+            meta = parent.get("metadata") or {}
             ptype = entry.get("type")
             job_id, array_parent = meta.get("slurm_job_id"), meta.get("slurm_parent_job_id")
             if job_id:
                 parent_jobs[str(job_id)] = pid
                 if array_parent:
                     parent_jobs[str(array_parent)] = pid
-                if str(job_id) not in listed and not (array_parent and str(array_parent) in listed):
-                    to_add.append((pid, str(job_id)))
+                for dependent in children[pid]:
+                    index_in_array = task_indices[dependent] if array and task_indices else None
+                    if str(job_id) not in missing and not _waits_for(parsed, str(job_id), array_parent, index_in_array):
+                        direct[pid] = dependent
+                        to_add.append((pid, str(job_id)))
+                        missing.add(str(job_id))
+                        break
                 continue
             if meta.get("slurm_submission_intent_id"):
                 problems.append({
@@ -211,23 +295,23 @@ def dependency_preflight(job_dir: Optional[str], node_id: Optional[str], depende
                     "message": f"Parent {pid!r} ({ptype}) has a submission in flight or one whose sbatch answer "
                     "was lost; it has no Slurm job id to depend on yet",
                     "fix": f"mdclaw check_job --job-dir {jd} --node-id {pid} (settles that submission), then "
-                    f"submit {node_id} again"})
+                    f"submit {child} again"})
             elif status == "running":
                 problems.append({
                     "code": "parent_not_submitted",
                     "message": f"Parent {pid!r} ({ptype}) is running outside Slurm (no job id), so no dependency can "
                     "hold this job until it finishes",
-                    "fix": f"mdclaw wait_node --job-dir {jd} --node-id {pid}; then submit {node_id} again"})
+                    "fix": f"mdclaw wait_node --job-dir {jd} --node-id {pid}; then submit {child} again"})
             elif _stage_tool(ptype) is None:
                 problems.append({
                     "code": "parent_not_submitted",
                     "message": f"Parent {pid!r} ({ptype}, {status or 'pending'}) has not run; preparation stages run on "
                     "the login node, not as Slurm jobs, so no dependency can wait for it",
                     "fix": f"Run {pid} to completion first (mdclaw explain_node --job-dir {jd} --node-id {pid} names "
-                    f"its tool), then submit {node_id} again"})
+                    f"its tool), then submit {child} again"})
             else:
                 chain = _unsubmitted_chain(job_dir, index, pid)
-                order = ", then ".join([*chain, node_id])
+                order = ", then ".join([*chain, child])
                 problems.append({
                     "code": "parent_not_submitted",
                     "message": f"Parent {pid!r} ({ptype}, {status or 'pending'}) has not been submitted: this job would "
@@ -236,23 +320,25 @@ def dependency_preflight(job_dir: Optional[str], node_id: Optional[str], depende
                     f"added automatically); first: mdclaw submit_job --job-dir {jd} --node-id {chain[0]} "
                     f"--script {shlex.quote(_example_script(job_dir, chain[0], index))} --gpus 1"})
 
+            problems[-1]["child"] = child
+
     # Jobs the dependency names that belong to a node of this DAG that is
     # neither an ancestor nor a node of this node's own stage (siblings may
     # be chained on purpose, to serialise them).
     offending: list[str] = []
-    if node and parsed:
+    if nodes and parsed:
         named = _ids_of(parsed[0], _COVERING_TYPES)
         unknown = [j for j in named if j not in parent_jobs]
         if unknown:
             owners = _job_owners(job_dir, index)
-            node_type = node.get("node_type") or node.get("type")
-            ancestors = _ancestor_ids(index, node_id)
+            node_types = {node.get("node_type") or node.get("type") for node in nodes}
+            ancestors = set().union(*(_ancestor_ids(index, nid) for nid in members))
             for job_id in unknown:
                 owner = owners.get(job_id) or owners.get(job_id.split("_", 1)[0])
                 if not owner:
                     continue
                 owner_id, owner_type = owner
-                if owner_id in ancestors or owner_type == node_type:
+                if owner_id in ancestors or owner_type in node_types:
                     continue
                 offending.append(job_id)
                 problems.append({
@@ -273,7 +359,7 @@ def dependency_preflight(job_dir: Optional[str], node_id: Optional[str], depende
             if state in FAILED_STATES:
                 if owner:
                     fix = (recovery_for_dead_job(job_dir, owner, job_id, state, owner_status)
-                           + f"; then submit {node_id} again (the afterok on the new job is added automatically)")
+                           + f"; then submit {direct[owner]} again (the afterok on the new job is added automatically)")
                 else:
                     fix = f"Resubmit without afterok:{job_id} (that job can never succeed)"
                 problems.append({
@@ -281,10 +367,11 @@ def dependency_preflight(job_dir: Optional[str], node_id: Optional[str], depende
                     "message": f"afterok:{job_id} can never be satisfied: job {job_id} ended {state}"
                     + (f" (it ran {owner!r})" if owner else "")
                     + "; the scheduler would cancel this job at once",
-                    "fix": fix})
+                    "fix": fix, "child": direct[owner] if owner else None})
             elif state == "COMPLETED" and owner and owner_status not in ("completed", None):
                 problems.append({
                     "code": "dependency_unsatisfiable",
+                    "child": direct[owner],
                     "message": f"Job {job_id} of {owner!r} COMPLETED but the node never recorded completion "
                     f"(status {owner_status}); its children cannot run",
                     "fix": f"mdclaw check_job --job-dir {jd} --node-id {owner} (records it failed), then branch a "
@@ -301,14 +388,19 @@ def dependency_preflight(job_dir: Optional[str], node_id: Optional[str], depende
                 "fix": f"Resubmit with --dependency afterok:{ids} (and any other condition joined with ',')"})
         else:
             ids = ":".join(j for _, j in to_add)
-            new_spec = f"{dependency},afterok:{ids}" if dependency else f"afterok:{ids}"
             out["added"] = [{"node_id": p, "slurm_job_id": j} for p, j in to_add]
+            if task_indices:
+                for item in out["added"]:
+                    item["task_index"] = task_indices[direct[item["node_id"]]]
+            new_spec = with_parent_jobs(dependency, out["added"])
             out["warnings"].append(
                 f"--dependency {new_spec}: added afterok:{ids} for "
                 + ", ".join(f"parent {p} (Slurm job {j})" for p, j in to_add)
                 + "; without it this job would start before its parent finished.")
     out["dependency"] = new_spec
     if problems:
+        if task_indices and problems[0].get("child"):
+            out["task_index"] = task_indices[problems[0]["child"]]
         code, message, fix = problems[0]["code"], problems[0]["message"], problems[0]["fix"]
         if fix == "__dependency_fix__":
             # The caller's spec without the offending jobs, plus the parents'.

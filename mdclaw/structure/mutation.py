@@ -83,7 +83,7 @@ def _hpacker_unsafe_variants() -> dict:
 _HPACKER_UNSAFE_VARIANTS = _hpacker_unsafe_variants()
 
 
-def _canonicalise_variants_for_hpacker(source: Path, target: Path) -> dict:
+def _canonicalise_variants_for_hpacker(source: Path, target: Path, *, content: bytes | None = None) -> dict:
     """Write *source* to *target* with unsafe variants under their parent name.
 
     HPacker's pipeline loses a residue whose name is a variant: measured on a
@@ -97,7 +97,7 @@ def _canonicalise_variants_for_hpacker(source: Path, target: Path) -> dict:
     """
     original = {}
     lines = []
-    for line in source.read_text().splitlines(keepends=True):
+    for line in (content if content is not None else source.read_bytes()).decode().splitlines(keepends=True):
         if line.startswith(("ATOM", "HETATM")):
             name = line[17:20].strip().upper()
             parent = _HPACKER_UNSAFE_VARIANTS.get(name)
@@ -331,13 +331,21 @@ def create_mutated_structure(
             )
         return result
 
-    from mdclaw.structure.crystal_waters import derive_water_record, prepared_water_record, variant_output_path
+    from mdclaw.structure.crystal_waters import prepared_water_record, variant_output_path
 
     water_record = prepared_water_record(pdb_path, job_dir, node_id)
     if "refusal" in water_record:
         from mdclaw._node import fail_node_from_result
 
         return fail_node_from_result(job_dir, node_id, water_record["refusal"])
+
+    from mdclaw.structure.derived_identity import IDENTITY_ERRORS, identity_failure, parent_identity, publish_edit
+
+    try:
+        content = pdb_path.read_bytes()
+        identity = parent_identity(pdb_path, job_dir, node_id, content)
+    except IDENTITY_ERRORS as exc:
+        return identity_failure(result, job_dir, node_id, exc)
 
     # Resolve output base_dir + begin_node
     _node_mode = bool(job_dir and node_id)
@@ -376,7 +384,7 @@ def create_mutated_structure(
     # HPacker drops a residue whose name is a protonation variant, so the file
     # goes in under parent names and comes back out under its own.
     packer_input = (base_dir / f"{pref}hpacker_input.pdb").resolve()
-    variant_names = _canonicalise_variants_for_hpacker(pdb_path, packer_input)
+    variant_names = _canonicalise_variants_for_hpacker(pdb_path, packer_input, content=content)
     if variant_names:
         logger.info("Canonicalised %d protonation variant residue(s) for HPacker",
                     len(variant_names))
@@ -415,11 +423,13 @@ def create_mutated_structure(
                 + " -- the variant name implies the atom set, and the rebuild "
                   "completes the parent residue instead")
         packer_input.unlink(missing_ok=True)
+        try:
+            edit_artifacts = publish_edit(identity, output_path, result, water_record, node_id)
+        except IDENTITY_ERRORS as exc:
+            return identity_failure(result, job_dir, node_id, exc, output=output_path)
         result["success"] = True
         result["output_dir"] = str(base_dir)
         result["output_path"] = str(output_path)
-        water_artifacts = derive_water_record(
-            result, water_record, output_path, base_dir, node_id=node_id)
         logger.info("HPacker successfully generated mutant structure")
     elif not result["errors"]:
         result["errors"].append("HPacker produced no PDB output")
@@ -432,12 +442,12 @@ def create_mutated_structure(
             complete_node(
                 job_dir, node_id,
                 artifacts={
-                    **water_artifacts,
+                    **edit_artifacts,
                     "merged_pdb": rel_out,
                     "mutated_pdb": rel_out,
                 },
                 metadata={
-                    **({"crystal_waters": result["crystal_waters"]} if water_artifacts else {}),
+                    **({"crystal_waters": result["crystal_waters"]} if "crystal_waters" in edit_artifacts else {}),
                     "name": name,
                     "mutation_source_pdb": str(pdb_path),
                     "mutation_backend": "hpacker",

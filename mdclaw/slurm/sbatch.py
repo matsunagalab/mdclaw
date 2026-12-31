@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import os
 import shlex
+import tempfile
 from pathlib import Path
 from typing import Optional
 
@@ -29,6 +30,19 @@ from mdclaw.slurm.config import _build_singularity_command, _container_runtime_p
 # attempts unscored, 2026-09-11). Asked per job, the scheduler cancels it
 # instead, and node sync then records the node failed with the Slurm state.
 _KILL_ON_INVALID_DEPENDENCY = ("#SBATCH --kill-on-invalid-dep=yes",)
+
+
+def write_submission_script(directory: Path, content: str, intent: Optional[str]) -> Path:
+    """Publish one closed, exclusive script per attempt, even without a DAG.
+
+    The job name is a scheduler label. Another submitter can render the same
+    label before either node reservation succeeds.
+    """
+    with tempfile.NamedTemporaryFile(mode="w", dir=directory, prefix=f"mdclaw-{intent or 'job'}-",
+                                     suffix=".sbatch", delete=False) as script:
+        script.write(content)
+        os.fchmod(script.fileno(), 0o500)
+    return Path(script.name)
 
 
 def _generate_sbatch_script(
@@ -417,6 +431,7 @@ def _generate_mps_sbatch_script(
             cmd = _build_singularity_command(
                 cmd, container, output_dir=task["job_dir"],
                 runtime_binds=["$CUDA_MPS_PIPE_DIRECTORY"],
+                runtime_env=("CUDA_MPS_PIPE_DIRECTORY", "CUDA_MPS_ACTIVE_THREAD_PERCENTAGE", "CUDA_VISIBLE_DEVICES"),
             )
         task_stdout, task_stderr = _mps_task_log_paths(output_dir, job_name, idx)
         task_stdout = task_stdout.replace("%j", "${SLURM_JOB_ID:-$$}")
@@ -425,6 +440,7 @@ def _generate_mps_sbatch_script(
         lines.extend([
             f"# slot {idx}: {task['job_dir']} {task['node_id']}",
             "(",
+            f"  export MDCLAW_MPS_SLOT={idx}",
             "  if [ ${#MDCLAW_MPS_DEVICES[@]} -gt 0 ]; then",
             f'    export CUDA_VISIBLE_DEVICES="${{MDCLAW_MPS_DEVICES[$(({idx} % ${{#MDCLAW_MPS_DEVICES[@]}}))]}}"',
             "  fi",

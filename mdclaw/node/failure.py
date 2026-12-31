@@ -272,6 +272,22 @@ def record_node_failure(
     }
 
 
+def record_started_failure(job_dir: str, node_id: str, result: dict, **evidence) -> dict:
+    """Retry a transient failure write under the caller's execution claim.
+
+    A later index or event write may fail after node.json was sealed. Never
+    repeat a terminal transition or replace the original failure evidence.
+    """
+    for _ in range(2):
+        try:
+            record = record_node_failure(job_dir, node_id, result, **evidence)
+        except OSError as exc:
+            record = {"success": False, "node_recording_error": str(exc)}
+        if record.get("success") or read_node(job_dir, node_id).get("status") != "running":
+            break
+    return record
+
+
 def _load_node_artifact_json(node_dir: Path, rel_path: str) -> dict[str, Any] | None:
     try:
         path = node_dir / rel_path

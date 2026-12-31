@@ -1,24 +1,27 @@
 """Node lifecycle: create, status writes, complete/fail, workflow state."""
 
+import hashlib
 import inspect
 import json
 import logging
 import os
 import shlex
+import tempfile
 import traceback
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from functools import partial, wraps
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 from mdclaw._event import write_event
 from mdclaw._lock import file_lock
+from mdclaw.node import publication
 
 logger = logging.getLogger(__name__)
 
-from mdclaw.node.constants import CANONICAL_FORWARD_NODE_TYPE, DAG_GUIDANCE, NODE_STATUSES, NODE_STATUS_ALIASES, NODE_TYPE_ORDER, OPERATIONAL_METADATA_KEYS, SCHEMA_VERSION, STAGE_CHAIN_TEXT, STRUCTURED_NODE_ID_RE, TERMINAL_NODE_STATUSES, _ALLOWED_PARENT_TYPES, _AUTO_PARENT_PREFERENCE, normalize_node_type, suggest_node_type  # noqa: E402
+from mdclaw.node.constants import CANONICAL_FORWARD_NODE_TYPE, DAG_GUIDANCE, NODE_STATUSES, NODE_STATUS_ALIASES, NODE_TYPE_ORDER, OPERATIONAL_METADATA_KEYS, SAMPLING_SCHEMES, SCHEMA_VERSION, STAGE_CHAIN_TEXT, STRUCTURED_NODE_ID_RE, TERMINAL_NODE_STATUSES, _ALLOWED_PARENT_TYPES, _AUTO_PARENT_PREFERENCE, normalize_node_type, suggest_node_type  # noqa: E402
 from mdclaw.node.condition_hints import comparable_condition_values, describe_condition_key, resolve_condition_key  # noqa: E402
 from mdclaw.node.io import _atomic_write_json, _values_match, normalize_artifact_paths  # noqa: E402
 from mdclaw.node.progress import _existing_progress_v3, _load_progress_v3, _next_node_id, _node_progress_summary  # noqa: E402
@@ -32,6 +35,20 @@ class NodeSealedError(ValueError):
 
 class NodeAlreadyRunningError(RuntimeError):
     """Raised by ``begin_node`` when a live process already runs the node."""
+
+
+class SchemeClosedError(NodeAlreadyRunningError):
+    """A round was closed before a worker could claim this node."""
+
+
+def _scheme_id(metadata: Optional[dict]) -> Optional[str]:
+    scheme = (metadata or {}).get("scheme")
+    return scheme.get("scheme_id") if isinstance(scheme, dict) else None
+
+
+def _closed_scheme(progress: dict, scheme_id: str) -> bool:
+    schemes = (progress.get("params") or {}).get(SAMPLING_SCHEMES) or {}
+    return isinstance((schemes.get(scheme_id) or {}).get("closed"), dict)
 
 
 # This process's owner heartbeats, by (job_dir, node_id); stopped when the
@@ -550,6 +567,7 @@ def create_node(
     if screened.get("success") is False:
         return screened
     conditions = screened["conditions"]
+    jd.mkdir(parents=True, exist_ok=True)
     with file_lock(jd / "progress.lock"):
         pj = jd / "progress.json"
         progress = _load_progress_v3(pj, create_if_missing=True)
@@ -559,7 +577,8 @@ def create_node(
             _node_id=_node_id, _metadata=_metadata)
         if not outcome.get("_created"):
             return outcome
-        _atomic_write_json(pj, progress)
+        if conflict := _publish_new_nodes(jd, progress, [outcome]):
+            return conflict
     result = _create_node_finish(job_dir, jd, outcome)
     if screened["warnings"]:
         result["warnings"] = [*result.get("warnings", []), *screened["warnings"]]
@@ -640,7 +659,66 @@ def _screen_conditions(jd: Path, prepared: dict, conditions, label: Optional[str
     }
 
 
-def _create_nodes_bulk(job_dir: str, specs: list[dict]) -> list[dict]:
+def _node_id_conflict(jd: Path, node_id: str, nodes_index: Optional[dict] = None) -> dict:
+    indexed = nodes_index is not None and node_id in nodes_index
+    message = f"Node id '{node_id}' already exists in this job"
+    job_arg = shlex.quote(str(jd))
+    return {
+        "success": False,
+        "code": "node_id_exists",
+        "error": message,
+        "message": message,
+        "errors": [message],
+        "warnings": [],
+        "existing_node_id": node_id,
+        "next_action": (
+            f"Use the existing node: mdclaw explain_node --job-dir {job_arg} --node-id {node_id}"
+            if indexed else
+            f"Check that the original {node_id}/node.json is accessible and complete, "
+            f"then run mdclaw rebuild_progress_index --job-dir {job_arg} before retrying."
+        ),
+        **({"dag": dag_snapshot(nodes_index)} if nodes_index is not None else {}),
+    }
+
+
+def _publish_new_nodes(jd: Path, progress: dict, created: list[dict]) -> Optional[dict]:
+    """Stage before publishing. A round has a durable, replayable decision."""
+    if publication.pending(jd):
+        message = "An earlier node publication has not finished."
+        return {"success": False, "code": "progress_unreadable", "message": message,
+                "errors": [message], "next_action": f"Run mdclaw rebuild_progress_index --job-dir {shlex.quote(str(jd))}."}
+    with tempfile.TemporaryDirectory(dir=jd, prefix=".creating-") as tmp:
+        stage = Path(tmp) / "nodes"
+        records = {entry["node_id"]: entry.pop("_record") for entry in created}
+        for node_id, record in records.items():
+            staged = stage / node_id
+            (staged / "artifacts").mkdir(parents=True)
+            _atomic_write_json(staged / "node.json", record)
+        batch = len(records) > 1 or any(_scheme_id(r["metadata"]) for r in records.values())
+        if batch:
+            publication.publish_batch(jd, stage, records)
+        else:
+            path = created[0]["node_dir"]
+            try:
+                path.mkdir(parents=True)
+            except FileExistsError:
+                return _node_id_conflict(jd, path.name)
+            try:
+                os.rename(stage / path.name, path)
+            except BaseException:
+                try:
+                    path.rmdir()
+                except OSError:
+                    logger.warning("Preserved nonempty or inaccessible node directory %s", path)
+                raise
+        _atomic_write_json(jd / "progress.json", progress)
+        if batch:
+            publication.finish_batch(jd, Path(tmp))
+
+
+def _create_nodes_bulk(
+    job_dir: str, specs: list[dict], *, validate_progress: Optional[Callable[[dict], None]] = None,
+) -> list[dict]:
     """Create several nodes under one ``progress.lock`` with one index write
     and no per-node preflight: a driver creating a round of segments on a
     large DAG (a 26k-node index rewritten per node made the driver's own
@@ -649,7 +727,8 @@ def _create_nodes_bulk(job_dir: str, specs: list[dict]) -> list[dict]:
     ``dependency_node_ids``, ``label``, ``conditions``, ``continue_from``,
     ``_node_id``, ``_metadata``). Stops at the first failure; the nodes made
     before it are registered, and the results (one per spec processed) say
-    which."""
+    which. A planned round must pass validation as a whole. The planner
+    can reject a stale plan under the publication lock via validate_progress."""
     results: list[dict] = []
     prepared_specs: list[tuple[dict, dict]] = []
     for spec in specs:
@@ -663,10 +742,13 @@ def _create_nodes_bulk(job_dir: str, specs: list[dict]) -> list[dict]:
     if not prepared_specs:
         return results
     jd = prepared_specs[0][1]["jd"]
+    jd.mkdir(parents=True, exist_ok=True)
     created: list[dict] = []
     with file_lock(jd / "progress.lock"):
         pj = jd / "progress.json"
         progress = _load_progress_v3(pj, create_if_missing=True)
+        if validate_progress is not None:
+            validate_progress(progress)
         for spec, prepared in prepared_specs:
             outcome = _create_node_in_progress(
                 jd, progress, node_type=prepared["node_type"], parents=prepared["parents"],
@@ -678,8 +760,10 @@ def _create_nodes_bulk(job_dir: str, specs: list[dict]) -> list[dict]:
             else:
                 results.append(outcome)
                 break
-        if created:
-            _atomic_write_json(pj, progress)
+        if results and any(_scheme_id(spec.get("_metadata")) for spec in specs):
+            return results
+        if created and (conflict := _publish_new_nodes(jd, progress, created)):
+            return [conflict]
     finished = [_create_node_finish(job_dir, jd, outcome, preflight=False) for outcome in created]
     return finished + results
 
@@ -815,6 +899,13 @@ def _create_node_in_progress(
     error = fixed_condition_error(node_type, conditions)
     if error:
         return error
+    scheme_id = _scheme_id(_metadata)
+    if scheme_id and _closed_scheme(progress, scheme_id):
+        return {
+            "success": False, "code": "rounds_scheme_closed",
+            "message": f"Scheme {scheme_id!r} was closed before node creation.",
+            "next_action": "Analyze completed segments or set up a new scheme.",
+        }
     nodes_index = progress.get("nodes", {})
 
     # Soft study-first check: the source node is the entry point of a job
@@ -1088,30 +1179,17 @@ def _create_node_in_progress(
                 ),
             }
 
-    if _node_id is not None and (
-        _node_id in nodes_index or (jd / "nodes" / _node_id / "node.json").exists()
-    ):
-        message = f"Node id '{_node_id}' already exists in this job"
-        return {
-            "success": False,
-            "code": "node_id_exists",
-            "error": message,
-            "message": message,
-            "errors": [message],
-            "warnings": [],
-            "existing_node_id": _node_id,
-            "next_action": (
-                f"Use the existing node: mdclaw explain_node --job-dir {jd} "
-                f"--node-id {_node_id}"
-            ),
-            "dag": dag_snapshot(nodes_index),
-        }
-
-    # Allocate ID
+    # Check both id formats before staging. Publication also requires an
+    # exclusive directory claim, even when both cached reads miss the node.
     node_id = _node_id or _next_node_id(nodes_index, node_type)
+    while not _node_id and publication.legacy_lock_only(jd / "nodes" / node_id):
+        node_id = f"{node_type}_{int(node_id.rsplit('_', 1)[1]) + 1:03d}"
     node_dir = jd / "nodes" / node_id
+    indexed = node_id in nodes_index
+    if indexed or os.path.lexists(node_dir):
+        return _node_id_conflict(jd, node_id, nodes_index)
+
     artifacts_dir = node_dir / "artifacts"
-    artifacts_dir.mkdir(parents=True, exist_ok=True)
 
     now = datetime.now(timezone.utc).isoformat()
 
@@ -1134,12 +1212,10 @@ def _create_node_in_progress(
         "metadata": node_metadata,
         "warnings": ([_STUDY_CONTEXT_WARNING] if study_context_missing else []) + creation_warnings,
     }
-    _atomic_write_json(node_dir / "node.json", node_data)
-
-    # Register in progress.json (the caller writes the index)
+    # Reserve the ID in this batch. The caller publishes all prepared records.
     nodes_index[node_id] = _node_progress_summary(node_data)
     progress["nodes"] = nodes_index
-    return {"success": True, "_created": True, "node_id": node_id, "node_dir": node_dir,
+    return {"success": True, "_created": True, "_record": node_data, "node_id": node_id, "node_dir": node_dir,
             "artifacts_dir": artifacts_dir, "parents": parents, "label": label, "node_type": node_type,
             "auto_parent_node_id": auto_parent_node_id, "study_context_missing": study_context_missing,
             "warnings": creation_warnings}
@@ -1204,6 +1280,42 @@ def _create_node_finish(job_dir: str, jd: Path, outcome: dict, *, preflight: boo
 # ── Node JSON helpers ──────────────────────────────────────────────────────
 
 
+def _commit_status_locked(node_dir: Path, data: dict) -> OSError | None:
+    """Publish an already validated transition while its caller holds node.lock.
+
+    Raise before the node commit. Return a persistent index error afterwards
+    so the caller can finalize ownership or audit evidence exactly once.
+    """
+    # Validate the index under both locks before publishing a node
+    # transition. Even failure recording must preserve an unseen index.
+    jd = node_dir.parent.parent
+    node_id = node_dir.name
+    canonical_status = data["status"]
+    with file_lock(jd / "progress.lock"):
+        pj = jd / "progress.json"
+        progress = _existing_progress_v3(pj)
+        nodes = progress.setdefault("nodes", {})
+        nodes[node_id] = _node_progress_summary(data)
+        _atomic_write_json(node_dir / "node.json", data)
+        starts = _RESERVED_STARTS.get()
+        if starts is not None and canonical_status == "running":
+            starts.add(node_dir.resolve())
+        seals = _INVOCATION_SEALS.get()
+        if seals is not None and canonical_status in TERMINAL_NODE_STATUSES:
+            seals.add(node_dir.resolve())
+        # Both locks still protect the exact validated snapshot. A
+        # transient index fault must not cause a second node transition
+        # or the replacement of evidence on an already sealed node.
+        for attempt in range(2):
+            try:
+                _atomic_write_json(pj, progress)
+                break
+            except OSError as exc:
+                if attempt:
+                    return exc
+    return None
+
+
 def _apply_status(
     job_dir: str,
     node_id: str,
@@ -1214,7 +1326,7 @@ def _apply_status(
     artifact_paths_to_verify: Optional[dict] = None,
     observed_slurm_job_id: Optional[str] = None,
 ) -> None:
-    """The sole writer-path for node status.
+    """Check and publish a stage transition using the shared locked writer.
 
     1. Optionally drop stale fields from ``metadata`` (caller-controlled
        via ``clear_metadata_keys``) — used by :func:`begin_node` to wipe
@@ -1228,9 +1340,8 @@ def _apply_status(
        ``progress.lock``.
 
     :func:`update_node_status` (public/CLI), :func:`begin_node`,
-    :func:`complete_node`, and :func:`fail_node` all delegate here so
-    that status edits *cannot* hit one file without the other, and so
-    the invariant is enforceable from a single function.
+    :func:`complete_node`, and :func:`fail_node` all delegate here. Once
+    node.json commits, only the derived index may be retried.
     """
     canonical_status = _normalize_node_status(status)
     if canonical_status is None:
@@ -1275,24 +1386,15 @@ def _apply_status(
                 data["warnings"] = existing
             else:
                 data[key] = value
-        # Validate the index under both locks before publishing a node
-        # transition. Even failure recording must preserve an unseen index.
-        jd = Path(job_dir)
-        with file_lock(jd / "progress.lock"):
-            pj = jd / "progress.json"
-            progress = _existing_progress_v3(pj)
-            nodes = progress.setdefault("nodes", {})
-            nodes[node_id] = _node_progress_summary(data)
-            _atomic_write_json(node_json, data)
-            starts = _RESERVED_STARTS.get()
-            if starts is not None and canonical_status == "running":
-                starts.add(node_dir.resolve())
-            seals = _INVOCATION_SEALS.get()
-            if seals is not None and canonical_status in TERMINAL_NODE_STATUSES:
-                seals.add(node_dir.resolve())
-            _atomic_write_json(pj, progress)
+        index_error = _commit_status_locked(node_dir, data)
     if canonical_status in TERMINAL_NODE_STATUSES:
         _release_owner(job_dir, node_id)
+    if index_error is not None:
+        raise OSError(
+            f"Node {node_id} committed {canonical_status}, but progress.json could not be updated: "
+            f"{index_error}. Restore write access and run mdclaw rebuild_progress_index "
+            f"--job-dir {shlex.quote(str(job_dir))}."
+        ) from index_error
 
 
 def update_node_status(job_dir: str, node_id: str, status: str) -> dict:
@@ -1432,6 +1534,14 @@ def update_workflow_state(
 
     result: dict = {"success": True, "warnings": [], "errors": []}
 
+    # Reject invalid job params before any accompanying node transition.
+    if params is not None:
+        from mdclaw.node.progress import _job_params_error, update_job_params
+
+        invalid = _job_params_error(params)
+        if invalid:
+            return invalid
+
     if (clear_slurm_metadata or abandon) and not node_id:
         return {
             "success": False,
@@ -1476,7 +1586,6 @@ def update_workflow_state(
             return status_result
 
     if params is not None:
-        from mdclaw.node.progress import update_job_params
         params_result = update_job_params(job_dir, params)
         result["params_result"] = params_result
         if not params_result.get("success", True):
@@ -1530,16 +1639,25 @@ def _abandon_node(job_dir: str, node_id: str, reason: Optional[str]) -> dict:
     return {"success": True, "node_id": node_id, "status": "failed", "code": "node_abandoned"}
 
 
-def _release_owner(job_dir: str, node_id: str, *, only_ours: bool = False) -> None:
+def _release_owner(job_dir: str, node_id: str, *, only_ours: bool = False,
+                   stale_owner: Optional[dict] = None) -> None:
     """Stop the heartbeat. A mutable node may already have a new owner."""
-    from mdclaw.node.owner import clear_owner, owner_is_this_process, read_owner
+    from mdclaw.node.owner import clear_owner, owner_is_this_process, owner_path, read_owner
 
     beat = _HEARTBEATS.pop((str(Path(job_dir).resolve()), node_id), None)
     if beat is not None:
         beat.stop()
     with file_lock(Path(job_dir) / "nodes" / node_id / "node.lock"):
-        if not only_ours or owner_is_this_process(read_owner(job_dir, node_id)):
-            clear_owner(job_dir, node_id)
+        record = read_owner(job_dir, node_id) if only_ours else None
+        if only_ours and not owner_is_this_process(record):
+            return
+        if only_ours and read_node(job_dir, node_id).get("status") == "running":
+            # Failed to seal before relinquishing this claim. Keep evidence
+            # that a future driver can verify, even in the same process.
+            released = stale_owner or {**record, "released_at": datetime.now(timezone.utc).isoformat()}
+            _atomic_write_json(owner_path(job_dir, node_id), released)
+            return
+        clear_owner(job_dir, node_id)
 
 
 def cleared_slurm_job_ids(metadata: dict) -> set[str]:
@@ -1565,9 +1683,67 @@ def slurm_submission_matches(metadata: dict, job_id: str) -> bool:
     return str(job_id) in ids or any(job.split("_", 1)[0] == str(job_id) for job in ids)
 
 
+def allocation_end_path(job_dir: str, metadata: dict) -> Optional[Path]:
+    """One local end record per MPS attempt, shared by all its slots.
+
+    The worker may see only its job directory. The leader's receipt stays
+    immutable after the stage seals, even while the allocation is live.
+    """
+    job_id = metadata.get("slurm_job_id")
+    if not job_id or metadata.get("slurm_mps_slot") is None:
+        return None
+    receipt = metadata.get("slurm_registration")
+    if receipt is not None and not isinstance(receipt, dict):
+        raise ValueError("Invalid MPS registration")
+    # Pre-registration wrappers had only a per-slot submission timestamp.
+    identity = (receipt or {}).get("intent") or ["legacy", metadata.get("slurm_submitted_at")]
+    key = hashlib.sha256(json.dumps([identity, job_id]).encode()).hexdigest()
+    return Path(job_dir) / f".mdclaw-mps-ended-{key}.json"
+
+
+def _check_active_allocation(job_dir: str, task: dict, worker: str, leader: Optional[str]) -> None:
+    """Under progress.lock, serialize the final grant check with retirement and clear."""
+    try:
+        if leader:
+            # Only the follower is under node.lock. A clear can have changed
+            # the leader since its registration was validated.
+            current = read_node(job_dir, leader).get("metadata") or {}
+            keys = ("slurm_job_id", "slurm_submitted_at", "slurm_submission_intent_id",
+                    "slurm_mps_slot", "slurm_registration")
+            if any(task.get(key) != current.get(key) for key in keys):
+                raise NodeAlreadyRunningError(f"MPS task '{leader}' changed during claim.")
+        end = allocation_end_path(job_dir, task)
+        if end:
+            try:
+                end.stat()
+            except FileNotFoundError:
+                return
+            raise NodeAlreadyRunningError(f"MPS job {worker} has ended.")
+    except (OSError, ValueError) as exc:
+        raise NodeAlreadyRunningError(f"Cannot verify MPS job {worker}: {exc}") from exc
+
+
+def _check_mps_grant(task: dict, members: tuple[str, ...], worker: Optional[str], slot: Optional[str]) -> None:
+    """Verify one slot's ordered grant, whether it runs one tool or a batch."""
+    leader = members[0]
+    grant = task.get("slurm_job_id")
+    # Slotless hand launches may inherit an interactive allocation. A
+    # tracked or retired task must still have its own grant.
+    managed = grant or (worker and (cleared_slurm_job_ids(task) or task.get("cleared_slurm_intent_id")))
+    if task.get("slurm_submission_intent_id") or (managed and grant != worker):
+        raise NodeAlreadyRunningError(f"Worker does not own MPS task '{leader}'.")
+    registration = task.get("slurm_registration")
+    if slot is not None and (not slot.isdecimal() or not worker or grant != worker
+                             or str(task.get("slurm_mps_slot")) != slot or registration is None):
+        raise NodeAlreadyRunningError(f"Slot {slot} does not own MPS task '{leader}'.")
+    if registration is not None and (
+            not isinstance(registration, dict) or registration.get("members") != list(members)):
+        raise NodeAlreadyRunningError(f"Batch does not match the registration of '{leader}'.")
+
+
 def _claim_node(job_dir: str, node_id: str, *, observe_terminal: bool = False,
                 ended_slurm_job_id: Optional[str] = None, stale_owner: Optional[dict] = None,
-                mps_task: Optional[str] = None, rounds_owner: Optional[tuple[str, str, str]] = None) -> bool:
+                mps_batch: Optional[tuple[str, ...]] = None, rounds_owner: Optional[tuple[str, str, str]] = None) -> bool:
     """Claim execution under node.lock. Return whether this call acquired the owner."""
     from mdclaw.node.owner import (
         OwnerHeartbeat, owner_is_this_process, owner_record_liveness, read_owner, slurm_execution_id, write_owner,
@@ -1612,15 +1788,20 @@ def _claim_node(job_dir: str, node_id: str, *, observe_terminal: bool = False,
         # reserved through registration but intentionally stay pending, so
         # a worker that dies leaves them eligible for a fresh submission.
         # Require the exact task grant even if the first segment has sealed.
+        # --cleanenv also forwards an empty value for non-MPS allocations.
+        slot = os.environ.get("MDCLAW_MPS_SLOT") or None
+        # A tagged direct invocation is the one-member case. Nested stage
+        # calls under a batch claim already hold the full grant, including
+        # for followers that have no individual Slurm stamp.
+        observing = ended_slurm_job_id is not None or stale_owner is not None
+        if slot is not None and not mps_batch and not observing and not ours:
+            mps_batch = (node_id,)
+        mps_task = mps_batch[0] if mps_batch else None
         follower = mps_task and mps_task != node_id
         if mps_task:
             task = (read_node(job_dir, mps_task).get("metadata") or {}) if follower else metadata
             grant = task.get("slurm_job_id")
-            # A hand-launched batch may inherit an interactive allocation.
-            # A tracked task, including a retired task, needs its own grant.
-            managed = grant or (worker and (cleared_slurm_job_ids(task) or task.get("cleared_slurm_intent_id")))
-            if task.get("slurm_submission_intent_id") or (managed and grant != worker):
-                raise NodeAlreadyRunningError(f"Worker does not own MPS task '{mps_task}'.")
+            _check_mps_grant(task, mps_batch, worker, slot)
             # The scheduler can mark a leader running before its process
             # starts. Only its exact worker can claim that transition.
             if data.get("status") == "running" and (follower or not worker or submitted != worker):
@@ -1666,15 +1847,32 @@ def _claim_node(job_dir: str, node_id: str, *, observe_terminal: bool = False,
         if not ours or owner_ended:
             # The scheduler can seal the node from a host outside the job.
             # Its nested failure recorder runs under this same claim.
-            if rounds_owner:
-                executor, scheme_id, role = rounds_owner
-                write_owner(job_dir, node_id, executor=executor, scheme_id=scheme_id, role=role)
-            elif mps_task:
-                scheme_id = metadata["scheme"]["scheme_id"]
-                write_owner(job_dir, node_id, executor="mps", scheme_id=scheme_id, role="segment")
-            else:
-                role = "slurm_observer" if ended_slurm_job_id is not None else "stage"
-                write_owner(job_dir, node_id, executor="stage_tool", scheme_id=None, role=role)
+            scheme_id = _scheme_id(metadata)
+            starting = scheme_id and not observe_terminal and ended_slurm_job_id is None and stale_owner is None
+            # Serialize new claims with close_rounds, in the same node ->
+            # progress lock order as publication. Already claimed work and
+            # scheduler observations can still finish after a close.
+            mps_start = worker and (mps_task or metadata.get("slurm_mps_slot") is not None)
+            with file_lock(Path(job_dir) / "progress.lock") if starting or mps_start else nullcontext():
+                if mps_start:
+                    _check_active_allocation(job_dir, task if follower else metadata, worker, mps_task if follower else None)
+                if starting:
+                    try:
+                        progress = _existing_progress_v3(Path(job_dir) / "progress.json")
+                    except ValueError as exc:
+                        raise NodeAlreadyRunningError(f"Cannot verify scheme {scheme_id!r}: {exc}") from exc
+                    if publication.pending(Path(job_dir)):
+                        raise NodeAlreadyRunningError("Incomplete round publication. Run rebuild_progress_index.")
+                    if _closed_scheme(progress, scheme_id):
+                        raise SchemeClosedError(f"Scheme {scheme_id!r} was closed before claiming {node_id}.")
+                if rounds_owner:
+                    executor, scheme_id, role = rounds_owner
+                    write_owner(job_dir, node_id, executor=executor, scheme_id=scheme_id, role=role)
+                elif mps_task:
+                    write_owner(job_dir, node_id, executor="mps", scheme_id=scheme_id, role="segment")
+                else:
+                    role = "slurm_observer" if ended_slurm_job_id is not None else "stage"
+                    write_owner(job_dir, node_id, executor="stage_tool", scheme_id=None, role=role)
             ours = False
     if not ours:
         key = (str(Path(job_dir).resolve()), node_id)
@@ -1687,16 +1885,16 @@ def _claim_node(job_dir: str, node_id: str, *, observe_terminal: bool = False,
 
 @contextmanager
 def _node_reservation(job_dir, node_id, *, observe_terminal=False, ended_slurm_job_id=None, stale_owner=None,
-                      mps_task=None, rounds_owner=None):
+                      mps_batch=None, rounds_owner=None):
     """Reserve a node for a guarded write and release only this invocation's claim."""
     acquired = _claim_node(job_dir, node_id, observe_terminal=observe_terminal,
-                           ended_slurm_job_id=ended_slurm_job_id, stale_owner=stale_owner, mps_task=mps_task,
+                           ended_slurm_job_id=ended_slurm_job_id, stale_owner=stale_owner, mps_batch=mps_batch,
                            rounds_owner=rounds_owner)
     try:
         yield
     finally:
         if acquired:
-            _release_owner(job_dir, node_id, only_ours=True)
+            _release_owner(job_dir, node_id, only_ours=True, stale_owner=stale_owner)
 
 
 def reserve_during_validation(tool=None, *, observe_terminal: bool = False):
@@ -1747,9 +1945,13 @@ def reserve_during_validation(tool=None, *, observe_terminal: bool = False):
                     return
                 if read_node(job_dir, node_id).get("status") != "running":
                     return
-                from mdclaw.node.failure import record_node_failure
+                from mdclaw.node.failure import record_started_failure
 
-                record_node_failure(job_dir, node_id, result, tool=tool.__name__, traceback_text=trace)
+                record = record_started_failure(job_dir, node_id, result, tool=tool.__name__, traceback_text=trace)
+                if not record.get("success"):
+                    reason = record.get("node_recording_error") or "failure not confirmed"
+                    result["node_recording_error"] = reason
+                    logger.error("Could not record failure of %s: %s", node_id, reason)
 
             try:
                 result = tool(*args, **kwargs)
@@ -2199,6 +2401,13 @@ def _context_fix(job_dir, node_id, node, expected_node_type, blocking_codes, blo
     if any(code.startswith("condition_") for code in blocking_codes):
         hints.append("Declared --conditions are a contract the tool cross-checks; declare "
                      "only values you pass, or pass the declared values.")
+        if node.get("status") == "pending" and blocking_codes == ["condition_mismatch"]:
+            from mdclaw.node.condition_hints import fixed_solvent_flags
+
+            flags = fixed_solvent_flags(node_type, node.get("conditions"))
+            if flags:
+                return (f"Retry pending node {node_id} with {shlex.join(flags)} "
+                        "and the other declared conditions."), hints
         return f"Branch a node whose --conditions match the arguments: {branch}", hints
     return f"mdclaw explain_node --job-dir {job_dir} --node-id {node_id}", hints
 

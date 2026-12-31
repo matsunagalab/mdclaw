@@ -54,6 +54,7 @@ def record_study_plan(
         plan_key = plan_id or "active"
         plan_file = _study_plan_path(sd, plan_key)
         now = _now_iso()
+        sd.mkdir(parents=True, exist_ok=True)
         with file_lock(sd / "study.lock"):
             study = _load_study(sd)
             if plan_file.exists() and not overwrite:

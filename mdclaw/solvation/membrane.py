@@ -2515,7 +2515,10 @@ def embed_in_membrane(
         from mdclaw._node import fail_node_from_result
 
         return fail_node_from_result(job_dir, node_id, {**result, **record["refusal"]})
-    crystal_waters = cw.water_residue_indices(pdb_path) if record.get("kept") else []
+    solute = SolutePositions(pdb_path)
+    # Alternate selection can remove residue blocks before the first water.
+    with solute.path() as selected:
+        crystal_waters = cw.water_residue_indices(selected) if record.get("kept") else []
     if crystal_waters and not drop_crystal_waters:
         blocked = {**result, "error_type": "ValidationError", **cw.kept_waters_unsupported(
             "embed_in_membrane", len(crystal_waters), job_dir=job_dir, node_id=node_id)}
@@ -2525,7 +2528,6 @@ def embed_in_membrane(
             return fail_node_from_result(job_dir, node_id, blocked)
         return blocked
 
-    solute = SolutePositions(pdb_path)
     if not salt:
         # --no-salt places no ions at all. Campaign agents read it as "no bulk
         # salt" for a "neutralised" request, embedded a +6 to +18 e receptor

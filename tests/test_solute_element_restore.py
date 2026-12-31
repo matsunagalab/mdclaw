@@ -160,3 +160,20 @@ def test_packmol_copy_and_restore_preserve_82_insertion_code_series(tmp_path):
     assert [(line[22:26].strip(), line[26:27].strip()) for line in restored_atoms[:3]] == [
         ("82", ""), ("82", "A"), ("82", "B"),
     ]
+
+
+def test_packmol_chain_pool_reuse_preserves_extended_chain_charge(tmp_path):
+    from mdclaw.solvation.preflight import estimate_solute_charge
+    from mdclaw.structure.pdb_utils import PDB_CHAIN_ID_POOL
+    from tests.test_pdb_position_partitions import _site
+
+    # Packmol has one chain column. Preserve distinct segments and globally
+    # numbered residues when all single-character chain names are in use.
+    source = tmp_path / "large.pdb"
+    names = [*PDB_CHAIN_ID_POOL, "A9"]
+    source.write_text("".join(_site(i, i, " ", 1, chain=name) for i, name in enumerate(names, 1)) + "END\n")
+    assert estimate_solute_charge(source)["charge"] == 2 * len(names)
+    safe = tmp_path / "copy.pdb"
+    assert _write_packmol_safe_solute(source, safe) == len(names)
+    assert _restore_packmol_solute_identity(source, safe)["solute_identity_preserved"]
+    assert [line[20:22].strip() for line in safe.read_text().splitlines() if line.startswith("HETATM")] == names

@@ -592,16 +592,20 @@ def blocking_ancestor(node: dict, nodes: dict) -> Optional[tuple[str, str]]:
 
 
 def _solvent_args(tool: Optional[str], params: dict, conditions: Optional[dict] = None) -> str:
-    """A direct prep -> Amber command without a GB model would build vacuum."""
-    if tool != "build_amber_system" or params.get("solvent_regime") != "implicit":
+    """Honor prep and ion choices, adding GB defaults only on a dry prep branch."""
+    from mdclaw.node.condition_hints import fixed_solvent_flags
+
+    if tool == "prepare_complex":
+        return shlex.join(fixed_solvent_flags("prep", conditions))
+    if tool != "build_amber_system":
         return ""
-    fixed = conditions or {}
-    flags = []
-    for name, default in (("forcefield", "ff14SB"), ("implicit_solvent", "GBn2")):
-        value = fixed.get(name) or default
-        if isinstance(value, list) and len(value) == 1:
-            value = value[0]
-        flags.extend(["--" + name.replace("_", "-"), str(value)])
+    flags = fixed_solvent_flags("topo", conditions)
+    if params.get("solvent_regime") == "implicit":
+        for name, default in (("forcefield", "ff14SB"), ("implicit_solvent", "GBn2")):
+            value = (conditions or {}).get(name) or default
+            if isinstance(value, list) and len(value) == 1:
+                value = value[0]
+            flags.extend(["--" + name.replace("_", "-"), str(value)])
     return shlex.join(flags)
 
 
@@ -627,6 +631,8 @@ def _branch_prep(job_dir: str, node: dict, nodes: dict, params: dict) -> tuple[O
                 or (not parents and _job_has_study_context(Path(job_dir), params))):
             raise ValueError(f"Cannot verify the parent of {current} against progress.json.")
         if node_type == "prep":
+            if node.get("status") != entry.get("status"):
+                raise ValueError(f"Conflicting prep status for {current} in node.json and progress.json.")
             prep = prep or node
             meta = node.get("metadata", {})
             if not isinstance(meta, dict):
@@ -853,7 +859,7 @@ def next_step(job_dir: str, node_id: Optional[str], tools: dict,
         step = {"action": "run", "node_id": node_id, "node_type": node_type,
                 "stage_tools": stage_tools,
                 **_command_fields(job_dir, node_id, tool, tools,
-                                  args=_solvent_args(tool, params, node.get("conditions")) if prep else "",
+                                  args=_solvent_args(tool, params if prep else {}, node.get("conditions")),
                                   batch=node_type in _BATCH_STAGES),
                 "inputs": "auto_resolved"}
         return step

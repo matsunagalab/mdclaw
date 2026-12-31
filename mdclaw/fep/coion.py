@@ -27,13 +27,17 @@ the mutation site; it acts identically at every lambda.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from itertools import tee
 from typing import Any, Optional
 
 import numpy as np
 
+from mdclaw._topology_pablo import topology_water_oxygen
+
+from .periodic import geometry_key, minimum_image
+
 CHARGE_CORRECTIONS = ("coalchemical_ion", "none")
 
-WATER_RESIDUE_NAMES = frozenset({"HOH", "WAT", "TIP3", "TIP", "SOL", "H2O", "OPC", "TP3", "SPC"})
 ION_ELEMENT = {1: "Na", -1: "Cl"}
 
 DEFAULT_MIN_SITE_DISTANCE_NM = 1.5
@@ -76,10 +80,10 @@ class CoIonPlan:
 
 
 def _min_image(delta: np.ndarray, box: np.ndarray) -> np.ndarray:
-    """Minimum-image displacement for a reduced (OpenMM-style) box matrix."""
-    frac = delta @ np.linalg.inv(box)
-    frac -= np.round(frac)
-    return frac @ box
+    try:
+        return minimum_image(delta, box)
+    except ValueError as exc:
+        raise CoIonError(code="fep_coion_unsupported", message=str(exc)) from exc
 
 
 def _nonbonded(system):
@@ -103,6 +107,26 @@ def system_net_charge(system) -> float:
     """Sum of the partial charges in the System's ``NonbondedForce`` (e)."""
     nb = _nonbonded(system)
     return float(sum(_particle(nb, i)[0] for i in range(nb.getNumParticles())))
+
+
+def _separated_waters(candidates, count, positions, box, separation):
+    """First feasible singleton or pair in descending site-distance order.
+
+    The first water may block every partner. Replay the eligible suffix
+    lazily so each water is screened against solute and ions only once.
+    Return a singleton for diagnostics if no pair exists.
+    """
+    best = []
+    while (first := next(candidates, None)) is not None:
+        best = [first]
+        if count == 1:
+            break
+        candidates, partners = tee(candidates)
+        for other in partners:
+            delta = positions[first["oxygen"]] - positions[other["oxygen"]]
+            if geometry_key(np.linalg.norm(_min_image(delta, box))) >= separation:
+                return [first, other]
+    return best
 
 
 def plan_coalchemical_ions(
@@ -130,7 +154,7 @@ def plan_coalchemical_ions(
     ion_charge = -1 if charge_change_e > 0 else 1
     preferred = ION_ELEMENT[ion_charge]
     nb = _nonbonded(system)
-    box = np.asarray(box_vectors_nm, dtype=float)
+    box = box_vectors_nm
     pos = np.asarray(positions_nm, dtype=float)
 
     waters: list[tuple[int, list[int], Any]] = []
@@ -140,12 +164,13 @@ def plan_coalchemical_ions(
     element = preferred
     for residue in topology.residues():
         atoms = list(residue.atoms())
-        if residue.name.upper() in WATER_RESIDUE_NAMES:
-            oxygen = [a.index for a in atoms if a.element is not None and a.element.symbol == "O"]
-            if len(oxygen) == 1:
-                waters.append((oxygen[0], [a.index for a in atoms if a.index != oxygen[0]], residue))
+        # Unlike a loader, an alchemical transformation needs a complete,
+        # neutral molecule. Include virtual sites in its net charge.
+        oxygen = topology_water_oxygen(residue, complete=True)
+        if oxygen is not None and abs(sum(_particle(nb, a.index)[0] for a in atoms)) <= 1e-6:
+            waters.append((oxygen.index, [a.index for a in atoms if a.index != oxygen.index], residue))
             continue
-        if len(atoms) == 1:
+        if len(atoms) == 1 and topology_water_oxygen(residue) is None:
             ions.append(atoms[0].index)
             # Any monovalent ion of the right sign in this system will do (the
             # salt may be KCl); Na+ / Cl- win when several species are present.
@@ -162,34 +187,38 @@ def plan_coalchemical_ions(
     if not waters:
         raise CoIonError(code="fep_coion_unsupported", message="no water molecule found to turn into the co-alchemical ion")
 
-    site = pos[list(site_atoms)].mean(axis=0)
+    # A residue may straddle the box. Average its atoms in one local image.
+    site_pos = pos[list(site_atoms)]
+    site = site_pos[0] + _min_image(site_pos - site_pos[0], box).mean(axis=0)
     oxygens = np.array([w[0] for w in waters])
     site_distance = np.linalg.norm(_min_image(pos[oxygens] - site, box), axis=1)
     solute_pos = pos[solute] if solute else np.empty((0, 3))
     ion_pos = pos[ions] if ions else np.empty((0, 3))
 
-    chosen: list[dict] = []
-    for rank in np.argsort(-site_distance):
-        if site_distance[rank] < min_site_distance_nm:
-            break
-        oxygen, others, residue = waters[int(rank)]
-        here = pos[oxygen]
-        d_solute = float(np.linalg.norm(_min_image(solute_pos - here, box), axis=1).min()) if len(solute_pos) else None
-        if d_solute is not None and d_solute < min_solute_distance_nm:
-            continue
-        d_ion = float(np.linalg.norm(_min_image(ion_pos - here, box), axis=1).min()) if len(ion_pos) else None
-        if d_ion is not None and d_ion < min_ion_distance_nm:
-            continue
-        if any(np.linalg.norm(_min_image(pos[c["oxygen"]] - here, box)) < min_solute_distance_nm for c in chosen):
-            continue
-        chosen.append({
-            "oxygen": int(oxygen), "others": [int(i) for i in others],
-            "residue": {"name": residue.name, "id": str(residue.id), "chain": str(residue.chain.id)},
-            "site_distance_nm": float(site_distance[rank]), "solute_distance_nm": d_solute,
-            "nearest_ion_distance_nm": d_ion,
-        })
-        if len(chosen) == n:
-            break
+    by_site = geometry_key(site_distance)
+    site_limit, solute_limit, ion_limit = geometry_key(
+        [min_site_distance_nm, min_solute_distance_nm, min_ion_distance_nm])
+
+    def eligible():
+        for rank in np.argsort(-by_site, kind="stable"):
+            if by_site[rank] < site_limit:
+                break
+            oxygen, others, residue = waters[int(rank)]
+            here = pos[oxygen]
+            d_solute = float(np.linalg.norm(_min_image(solute_pos - here, box), axis=1).min()) if len(solute_pos) else None
+            if d_solute is not None and geometry_key(d_solute) < solute_limit:
+                continue
+            d_ion = float(np.linalg.norm(_min_image(ion_pos - here, box), axis=1).min()) if len(ion_pos) else None
+            if d_ion is not None and geometry_key(d_ion) < ion_limit:
+                continue
+            yield {
+                "oxygen": int(oxygen), "others": [int(i) for i in others],
+                "residue": {"name": residue.name, "id": str(residue.id), "chain": str(residue.chain.id)},
+                "site_distance_nm": float(site_distance[rank]), "solute_distance_nm": d_solute,
+                "nearest_ion_distance_nm": d_ion,
+            }
+
+    chosen = _separated_waters(eligible(), n, pos, box, solute_limit)
     if len(chosen) < n:
         raise CoIonError(code="fep_coion_box_too_small", message=f"found {len(chosen)} of {n} bulk water(s) at least {min_site_distance_nm} nm from the mutation site and "
             f"{min_solute_distance_nm} nm from the solute (farthest water is {float(site_distance.max()):.2f} nm away); "

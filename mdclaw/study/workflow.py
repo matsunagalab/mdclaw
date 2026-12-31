@@ -632,6 +632,7 @@ def add_study_job(
     try:
         sd = _resolve_study_dir(study_dir)
         study_file = sd / "study.json"
+        sd.mkdir(parents=True, exist_ok=True)
         with file_lock(sd / "study.lock"):
             study = _load_study(sd)
             jobs = study.setdefault("jobs", [])

@@ -640,7 +640,8 @@ def solvate_structure(
         from mdclaw.amber.content_detection import _scan_pdb_ion_residue_names
         from mdclaw.node.failure import condition_recovery
 
-        ions = _scan_pdb_ion_residue_names(pdb_path, heterogens_only=False)
+        with solute.path() as selected:
+            ions = _scan_pdb_ion_residue_names(selected, heterogens_only=False)
         guardrail_results = _evaluate_solvation_water_model_guardrails(
             water_model, backend="openmm_fallback",
         )

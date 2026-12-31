@@ -23,6 +23,7 @@ the contract even if this function changes later.
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 from typing import Any, Optional, Sequence
 
@@ -36,6 +37,7 @@ PHASE_BOUNDS = (0.25, 0.75)
 # restraint of an absolute-binding complex leg (mdclaw.fep.boresch).
 RESTRAINT_PARAMETER = "fep_restraint"
 KNOWN_PARAMETERS: tuple[str, ...] = (*FEP_PARAMETERS, RESTRAINT_PARAMETER)
+LAMBDA_ATOL = 1e-9
 
 
 class ProtocolError(ValueError):
@@ -104,7 +106,10 @@ def default_lambdas(n_windows: int = DEFAULT_N_WINDOWS) -> list[float]:
 
 def protocol_parameter_names(protocol: dict) -> tuple[str, ...]:
     """The global parameters a protocol drives (default: the five hybrid ones)."""
-    names = tuple(protocol.get("global_parameters") or FEP_PARAMETERS)
+    raw = protocol.get("global_parameters", FEP_PARAMETERS)
+    if not isinstance(raw, (list, tuple)) or not raw or not all(isinstance(name, str) for name in raw):
+        raise ProtocolError("fep_protocol_invalid", "global_parameters must be a nonempty list of names")
+    names = tuple(raw)
     unknown = sorted(set(names) - set(KNOWN_PARAMETERS))
     if unknown:
         raise ProtocolError(code="fep_protocol_invalid",
@@ -122,7 +127,10 @@ def _validate_parameter_dict(values: dict, index: int, names: Sequence[str] = FE
     for name in names:
         if name not in values:
             raise ProtocolError(code="fep_protocol_invalid", message=f"window {index}: missing parameter {name!r}")
-        v = float(values[name])
+        try:
+            v = float(values[name])
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ProtocolError("fep_protocol_invalid", f"window {index}: {name} is not numeric") from exc
         if not 0.0 <= v <= 1.0:
             raise ProtocolError(code="fep_protocol_invalid", message=f"window {index}: {name}={v} is outside [0, 1]")
         out[name] = v
@@ -152,6 +160,18 @@ def _parse_lambda_list(schedule: Any) -> list[float]:
     return lambdas
 
 
+def _validate_lambda_axis(lambdas: list[float]) -> None:
+    """Window order is used directly for neighbour overlap and phase sums."""
+    if len(lambdas) < 2 or any(not 0 <= value <= 1 for value in lambdas):
+        raise ProtocolError("fep_protocol_invalid", "lambda_schedule requires at least two values in [0, 1]")
+    if lambdas[0] > LAMBDA_ATOL or 1 - lambdas[-1] > LAMBDA_ATOL:
+        raise ProtocolError("fep_protocol_invalid", "lambda_schedule must start at 0 and end at 1")
+    for prev, cur in zip(lambdas, lambdas[1:]):
+        if cur <= prev:
+            raise ProtocolError("fep_protocol_invalid",
+                                f"lambda_schedule must be strictly increasing (found {prev} followed by {cur})")
+
+
 def windows_from_schedule(schedule: Optional[Sequence[Any]] = None, n_windows: Optional[int] = None,
                           phase_bounds: Any = None) -> list[dict]:
     """Resolve the window list from ``--lambda-schedule`` / ``--n-windows``.
@@ -169,18 +189,9 @@ def windows_from_schedule(schedule: Optional[Sequence[Any]] = None, n_windows: O
         lambdas = default_lambdas(n_windows or DEFAULT_N_WINDOWS)
     else:
         lambdas = _parse_lambda_list(schedule)
-    if len(lambdas) < 2:
-        raise ProtocolError(code="fep_protocol_invalid", message="lambda_schedule must have at least two windows")
-    if abs(lambdas[0]) > 1e-9 or abs(lambdas[-1] - 1.0) > 1e-9:
-        raise ProtocolError(
-            code="fep_protocol_invalid",
-            message=f"lambda_schedule must start at 0 (wild type) and end at 1 (mutant), got {lambdas[0]}..{lambdas[-1]}")
-    for prev, cur in zip(lambdas, lambdas[1:]):
-        if cur <= prev:
-            raise ProtocolError(
-                code="fep_protocol_invalid",
-                message=f"lambda_schedule must be strictly increasing (found {prev} followed by {cur}); "
-                "neighbour overlap and phase sums assume index order = lambda order")
+    _validate_lambda_axis(lambdas)
+    # A tiny offset can be amplified by the phase ramps. Build exact A and B.
+    lambdas[0], lambdas[-1] = 0., 1.
     return [
         {"index": i, "lambda": lam, "parameters": lambda_to_parameters(lam, bounds)}
         for i, lam in enumerate(lambdas)
@@ -217,34 +228,52 @@ def load_protocol(path: str | Path) -> dict:
         data = json.loads(p.read_text())
     except (OSError, json.JSONDecodeError) as exc:
         raise ProtocolError(code="fep_protocol_invalid", message=f"cannot read {p}: {exc}") from exc
+    if not isinstance(data, dict):
+        raise ProtocolError("fep_protocol_invalid", f"{p}: expected a JSON object")
+    for key in ("mutation", "transformation", "schedules"):
+        if key in data and not isinstance(data[key], dict):
+            raise ProtocolError("fep_protocol_invalid", f"{p}: expected an object for {key}")
+    if not isinstance(data.get("transformation", {}).get("ligand", {}), dict):
+        raise ProtocolError("fep_protocol_invalid", f"{p}: expected a ligand object")
     windows = data.get("windows")
     if not isinstance(windows, list) or not windows:
         raise ProtocolError(code="fep_protocol_invalid", message=f"{p} has no windows")
     names = protocol_parameter_names(data)
     for i, w in enumerate(windows):
-        w["parameters"] = _validate_parameter_dict(w.get("parameters", {}), i, names)
+        if not isinstance(w, dict) or not isinstance(w.get("parameters"), dict) or w.get("index", i) != i:
+            raise ProtocolError("fep_protocol_invalid", f"{p}: invalid window or index at position {i}")
+        w["parameters"] = _validate_parameter_dict(w["parameters"], i, names)
         w.setdefault("index", i)
-        if not isinstance(w.get("lambda"), (int, float)):
+        if type(w.get("lambda")) not in (int, float) or not 0 <= w["lambda"] <= 1:
             raise ProtocolError(code="fep_protocol_invalid", message=f"{p}: window {i} has no scalar lambda")
         w["lambda"] = float(w["lambda"])
+    _validate_lambda_axis([w["lambda"] for w in windows])
     data["phase_bounds"] = list(parse_phase_bounds(data.get("phase_bounds")))
     return data
 
 
-def protocols_equivalent(a: dict, b: dict) -> bool:
-    """Same windows (lambda + parameters) and mutation label: the samples of
-    two fep nodes may be pooled by MBAR."""
+def parameters_equivalent(left: dict, right: dict) -> bool:
+    """Equality of global parameters within the protocol's endpoint tolerance."""
+    return (left.keys() == right.keys()
+            and all(math.isclose(v, right[k], rel_tol=0, abs_tol=LAMBDA_ATOL) for k, v in left.items()))
+
+
+def schedules_equivalent(a: dict, b: dict) -> bool:
+    """Compare the sampled states independently of leg-specific residue labels."""
     wa, wb = a.get("windows") or [], b.get("windows") or []
     if len(wa) != len(wb):
         return False
     for x, y in zip(wa, wb):
-        if abs(float(x["lambda"]) - float(y["lambda"])) > 1e-9:
+        if not math.isclose(float(x["lambda"]), float(y["lambda"]), rel_tol=0, abs_tol=LAMBDA_ATOL):
             return False
-        if set(x["parameters"]) != set(y["parameters"]):
+        if not parameters_equivalent(x["parameters"], y["parameters"]):
             return False
-        if any(abs(x["parameters"][k] - y["parameters"][k]) > 1e-9 for k in x["parameters"]):
-            return False
-    return (a.get("mutation") or {}).get("label") == (b.get("mutation") or {}).get("label")
+    return True
+
+
+def protocols_equivalent(a: dict, b: dict) -> bool:
+    """Pooling or continuing windows also requires identical mutation labels."""
+    return schedules_equivalent(a, b) and (a.get("mutation") or {}).get("label") == (b.get("mutation") or {}).get("label")
 
 
 def parse_lambda_indices(spec: Any, n_windows: int) -> list[int]:

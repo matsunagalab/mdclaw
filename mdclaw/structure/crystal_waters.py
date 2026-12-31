@@ -22,13 +22,15 @@ from typing import Any, Iterable, Optional
 
 from mdclaw.chemistry_constants import (
     BARE_ION_CHARGES,
+    CHARMM_MONATOMIC_IONS,
     is_water_residue,
     standard_bare_ion_name,
-    water_resnames,
 )
 
 from mdclaw.structure.source_io import (
-    cif_quality_value, position_quality, read_indexed_source, select_pdb_ion_positions, solute_altlocs,
+    cif_quality_value, is_water_block, pdb_residue_key,
+    pdb_residues, position_quality, read_indexed_source,
+    indexed_water_sites, solute_altlocs,
 )
 
 KEEP_WATERS_MODES = ("none", "metal-site", "all")
@@ -59,33 +61,17 @@ MAX_LISTED = 50
 
 def multivalent_metal(resname: str) -> Optional[str]:
     """The force-field template name of a bare ion of charge +2 or more, else None."""
+    name = resname.strip()
+    if name in CHARMM_MONATOMIC_IONS and CHARMM_MONATOMIC_IONS[name][1] >= 2:
+        return name
     canonical = standard_bare_ion_name(resname)
     if canonical is None or BARE_ION_CHARGES.get(canonical, 0) < 2:
         return None
     return canonical
 
 
-def is_water_block(lines, block) -> bool:
-    """Classify a whole PDB residue, including four-column OpenMM aliases."""
-
-    def element(line):
-        symbol = line[76:78].strip()
-        if symbol:
-            return symbol
-        # Unspecified extra points have no chemical element. Resolve the
-        # leading atom letter just as for an O/H record, treating unknown
-        # symbols as X independently of the virtual site's particular name.
-        import gemmi
-
-        name = line[12:16].strip().strip("0123456789").upper()
-        return gemmi.Element(name[:1]).name if name else "X"
-
-    return is_water_residue(lines[block[0]][17:21], (element(lines[i]) for i in block))
-
-
 def _water_key(line: str) -> tuple[str, str, str]:
-    padded = line.ljust(27)
-    return padded[21], padded[22:26].strip(), padded[26].strip()
+    return pdb_residue_key(line)[:3]
 
 
 # ---------------------------------------------------------------------------
@@ -181,12 +167,15 @@ def resolve_keep_waters(requested: Optional[str], *, solvent_type: Optional[str]
     fixed_solvent = fixed_mode = None
     declared = {}
     if job_dir and node_id:
-        from mdclaw.node.io import _read_node_json, _values_match
+        from mdclaw.node.io import _read_node_json
+        from mdclaw.structure.pdb_utils import _normalize_prepare_solvent_type
 
         # This step infers arguments for the execution guard. It can run
         # before the node exists, in which case no conditions are fixed.
         declared = (_read_node_json(job_dir, node_id) or {}).get("conditions") or {}
-        fixed_solvent = next((s for s in (*dry, "explicit") if _values_match(declared.get("solvent_type"), s)), None)
+        fixed_solvent = _normalize_prepare_solvent_type(declared.get("solvent_type"))
+        if fixed_solvent not in (*dry, "explicit"):
+            fixed_solvent = None
         fixed_mode = normalize_keep_waters(declared.get("keep_waters"))
         if fixed_mode not in KEEP_WATERS_MODES:
             fixed_mode = None
@@ -210,7 +199,9 @@ def resolve_keep_waters(requested: Optional[str], *, solvent_type: Optional[str]
     # Only a plan or fixed solvent makes the dry route unavoidable. A
     # mistaken dry invocation can still satisfy fixed retention in explicit
     # solvent. Check the whole correction against both immutable conditions.
-    solvent = planned_solvent or fixed_solvent or solvent_type
+    # A fixed dry branch can override either dry plan. An explicit
+    # preparation still cannot override a plan that skips solvation.
+    solvent = fixed_solvent if fixed_solvent in dry else planned_solvent or fixed_solvent or solvent_type
     if not planned and fixed_solvent not in dry and fixed_mode in ("all", "metal-site"):
         solvent = "explicit"
     keep = (fixed_mode or mode or DEFAULT_KEEP_WATERS) if not planned and solvent == "explicit" else "none"
@@ -255,66 +246,6 @@ def resolve_keep_waters(requested: Optional[str], *, solvent_type: Optional[str]
 # ---------------------------------------------------------------------------
 
 
-def read_source_pdb(path: Path, *, split_chain_on_ter: bool = False, preserve_ion_positions: bool = False,
-                    pdb_rows=None):
-    """Give Gemmi unambiguous residue and chain columns for extended water names.
-
-    Gemmi treats column 21 as part of a two-character chain. After parsing,
-    TIP3 with a blank chain and TIP on chain 3 would be indistinguishable.
-    Substitute unused three-column names only for recognized water blocks
-    and restore them before inspecting chains or recording their identities.
-    """
-    from itertools import product
-    from string import ascii_uppercase, digits
-
-    import gemmi
-
-    from mdclaw.structure.pdb_utils import _pdb_residue_blocks
-
-    aliases = {name for name in water_resnames() if len(name) == 4}
-    if pdb_rows is None and path.suffix.lower() not in (".pdb", ".ent"):
-        return gemmi.read_pdb(str(path), split_chain_on_ter=split_chain_on_ter)
-    content = path.read_bytes()
-    upper = content.upper()
-    # Keep byte offsets even for files with non-ASCII comments. Select
-    # before parsing to distinguish missing PDB quality fields from zero.
-    lines = [line.decode("latin-1") for line in content.splitlines(keepends=True)]
-    selected = not preserve_ion_positions and select_pdb_ion_positions(lines, clear_altloc=False)
-    if pdb_rows is not None:
-        from mdclaw.structure.source_io import index_pdb_rows
-
-        index_pdb_rows(lines, pdb_rows)
-    if pdb_rows is None and not selected and not any(name.encode() in upper for name in aliases):
-        return gemmi.read_pdb(str(path), split_chain_on_ter=split_chain_on_ter)
-    blocks = _pdb_residue_blocks(lines)
-    used = {lines[block[0]][17:20] for block in blocks}
-    tokens = ("".join(chars) for chars in product(digits + ascii_uppercase, repeat=3))
-    replacements = {}
-    for block in blocks:
-        name = lines[block[0]][17:21].upper()
-        if name not in aliases or not is_water_block(lines, block):
-            continue
-        if name not in replacements:
-            token = next((t for t in tokens if t not in used), None)
-            if token is None:
-                raise ValueError(f"No unused three-column PDB residue name to represent water {name}.")
-            replacements[name] = token
-        for i in block:
-            lines[i] = lines[i][:17] + replacements[name] + " " + lines[i][21:]
-    if pdb_rows is None and not replacements and not selected:
-        return gemmi.read_pdb(str(path), split_chain_on_ter=split_chain_on_ter)
-    structure = gemmi.read_pdb_string("".join(lines).encode("latin-1"), split_chain_on_ter=split_chain_on_ter)
-    if structure.name == "string":
-        structure.name = path.stem
-    original = {token: name for name, token in replacements.items()}
-    for model in structure:
-        for chain in model:
-            for residue in chain:
-                if residue.name in original:
-                    residue.name = original[residue.name]
-    return structure
-
-
 def _position_quality(position: dict) -> tuple[float, float]:
     return position_quality(position["occupancy"], position["b_iso"])
 
@@ -344,6 +275,8 @@ def _read_deposit(structure_file: str | Path) -> tuple[list[dict], list[tuple[fl
     waters: list[dict] = []
     deposited: list[tuple[float, float, float]] = []
     for chain in model:
+        # Each chain here is still one TER part or CIF label partition.
+        water_coords = {}
         for residue in chain:
             atoms = [(a, next(coords)) for a in residue]
             name = residue.name.strip().upper()
@@ -354,28 +287,15 @@ def _read_deposit(structure_file: str | Path) -> tuple[list[dict], list[tuple[fl
                 deposited.extend(xyz for a, xyz in atoms
                                  if not a.element.is_hydrogen and a.altloc in selected_altlocs)
                 continue
-            # A single residue can still contain several water sites. Each
-            # blank oxygen or repeated altloc starts a new set of alternatives.
-            groups: list[dict] = []
-            for atom, xyz in atoms:
-                if atom.element.name != "O":
-                    continue
-                alt = atom.altloc.strip("\0 ")
-                if not groups or not alt or "" in groups[-1] or alt in groups[-1]:
-                    groups.append({})
-                groups[-1][alt] = {
-                    "altloc": alt, "xyz": xyz,
-                    "occupancy": cif_quality_value(occupancy, atom.serial),
-                    "b_iso": cif_quality_value(b_iso, atom.serial),
-                }
-            for positions in groups:
-                waters.append({
-                    "author_chain": chain.name,
-                    "resnum": residue.seqid.num,
-                    "icode": str(residue.seqid.icode or "").strip(),
-                    "resname": name,
-                    "positions": list(positions.values()),
-                })
+            water_coords.update((a.serial, xyz) for a, xyz in atoms if a.element.name == "O")
+        for number, icode, group in indexed_water_sites(chain):
+            positions = [{
+                "resname": name, "altloc": label, "xyz": water_coords[row],
+                "occupancy": cif_quality_value(occupancy, row),
+                "b_iso": cif_quality_value(b_iso, row),
+            } for label, (name, row) in group.items()]
+            waters.append({"author_chain": chain.name, "resnum": number, "icode": icode,
+                           "resname": positions[0]["resname"], "positions": positions})
     # Disambiguate before filtering so even excluded sites retain stable IDs.
     keys = [(w["author_chain"], w["resnum"], w["icode"]) for w in waters]
     counts = Counter(keys)
@@ -388,17 +308,14 @@ def _read_deposit(structure_file: str | Path) -> tuple[list[dict], list[tuple[fl
 def _read_solute(pdb_files: Iterable[str | Path]) -> dict[str, list]:
     """Prepared atoms by the role they play for a water: heavy, hydrogen, ion, metal."""
     from mdclaw.chemistry_constants import is_bare_ion_residue
-    from mdclaw.structure.pdb_utils import _pdb_residue_blocks
-
     atoms: dict[str, list] = {"heavy": [], "hydrogen": [], "ion": [], "metal": []}
     for pdb_file in pdb_files:
         lines = Path(pdb_file).read_text(errors="ignore").splitlines()
-        for block in _pdb_residue_blocks(lines):
+        for (chain, _, _, resname), block, _ in pdb_residues(lines):
             first = lines[block[0]].ljust(80)
             if is_water_block(lines, block):
                 continue
-            resname = first[17:21].strip()
-            ion = is_bare_ion_residue(resname, len(block))
+            ion = is_bare_ion_residue(resname, len(block), element=first[76:78].strip())
             for index in block:
                 line = lines[index].ljust(80)
                 xyz = (float(line[30:38]), float(line[38:46]), float(line[46:54]))
@@ -407,7 +324,7 @@ def _read_solute(pdb_files: Iterable[str | Path]) -> dict[str, list]:
                     atoms["ion"].append(xyz)
                     if multivalent_metal(resname):
                         atoms["metal"].append({
-                            "resname": resname, "chain": first[21].strip(),
+                            "resname": resname, "chain": chain,
                             "resnum": first[22:26].strip(), "icode": first[26].strip(),
                             "file": str(pdb_file), "xyz": xyz})
                 elif element in ("H", "D"):
@@ -654,7 +571,10 @@ def source_water_id(entry: dict) -> str:
     number = entry["resnum"]
     if number is None:
         number = f"site-{entry['source_water_index'] + 1}"
-    identity = f"{entry['author_chain']}:{number}{entry['icode']}"
+    # As in prep receipts, distinguish a numeric insertion (10^6) from 106.
+    icode = entry["icode"]
+    suffix = f"^{icode}" if icode.isdigit() else icode
+    identity = f"{entry['author_chain']}:{number}{suffix}"
     if entry["resnum"] is not None and "source_water_index" in entry:
         identity += f"@site-{entry['source_water_index'] + 1}"
     return identity

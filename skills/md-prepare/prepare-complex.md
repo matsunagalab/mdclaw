@@ -110,6 +110,31 @@ first):
 - `residue_mapping`: source-to-merged nucleic residue mapping.
 - `glycan_metadata` and `glycan_linkages`: GLYCAM topology inputs.
 
+## Chain identity and component selection
+
+Use `chain_ranges` from inspection to check chain labels, gaps and insertion
+codes against the requested residues. See `inspection-and-chains.md` for
+ambiguous selections. For copies with the same author chain, use the full
+chain label for protonation overrides and add `source_label_asym_id` to the
+author chain and residue number for ambiguous disulfides. See
+`prep-chemistry.md` for caps and fixed ionisation states, `branches.md` for
+mutation and PTM variants, and `peptide-ligands.md` to declare a peptide as
+one ligand residue without editing its atoms.
+
+## Metal sites and crystal waters
+
+Verify conflicting ion species and charges against the source before prep.
+Preserve `REMARK 999 MDCLAW Q` records in converted PDBs so alternate
+positions retain their measured precision.
+
+The default `--keep-waters metal-site` keeps waters within 3.2 Å of retained
+multivalent metals. Choose `all` to retain other structural waters or `none`
+for implicit, vacuum, membrane and FEP/ABFE workflows. Keep the planned
+solvent type when revising water retention. Check `metal_coordination` for
+changes in donor atoms, residues and crystal waters after each stage.
+For ambiguous water hydrogens, check altloc labels, assign distinct IDs to
+independent waters and keep each molecule in one periodic image.
+
 ## What the rebuild can and cannot see
 
 Unresolved termini stay unmodeled by default. Build them only when the request

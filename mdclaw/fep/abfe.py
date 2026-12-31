@@ -27,9 +27,9 @@ import logging
 import math
 import shutil
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, NamedTuple, Optional
 
-from mdclaw._common import create_unique_subdir
+from mdclaw._common import create_unique_subdir, sha256_file
 from mdclaw._tool_meta import node_tool
 from mdclaw.fep.boresch import (
     DEFAULT_K_ANGLE,
@@ -40,12 +40,18 @@ from mdclaw.fep.boresch import (
     BoreschRestraint,
     bonded_pairs,
     boresch_force,
+    positive_parameter,
     select_boresch_restraint,
     standard_state_restraint_free_energy,
 )
 from mdclaw.fep.decouple import COUPLED, decouple_ligand, validate_decoupling
+from mdclaw.fep.ensemble import compare_ensembles
 from mdclaw.fep.hybrid import DEFAULT_SOFTCORE_ALPHA, FEP_PARAMETERS, HybridBuildError
-from mdclaw.fep.protocol import PROTOCOL_SCHEMA_VERSION, ProtocolError
+from mdclaw.fep.identity import (
+    FepRunError, compare_environments, leg_identity, read_manifest, unsupported_restraint, write_manifest,
+)
+from mdclaw.fep.protocol import LAMBDA_ATOL, PROTOCOL_SCHEMA_VERSION, ProtocolError, load_protocol, parameters_equivalent
+from mdclaw.fep.samples import KB_KJ_MOL_K, SamplingClock
 
 logger = logging.getLogger(__name__)
 
@@ -54,7 +60,6 @@ ABFE_KIND = "abfe_decouple"
 LEG_COMPLEX, LEG_SOLVENT = "complex", "solvent"
 BINDING_ANALYSIS = "abfe_binding"
 _KJ_PER_KCAL = 4.184
-_KB = 0.008314462618
 
 DEFAULT_ELEC_LAMBDAS = (1.0, 0.75, 0.5, 0.25, 0.0)
 DEFAULT_STERICS_LAMBDAS = (1.0, 0.9, 0.8, 0.7, 0.6, 0.5, 0.4, 0.3, 0.25, 0.2, 0.15, 0.1, 0.05, 0.0)
@@ -83,14 +88,24 @@ def _parse_lambdas(value: Any, default: tuple, name: str, *, start: float, end: 
         items = json.loads(value) if isinstance(value, str) and value.strip().startswith("[") else (
             [v for v in value.split(",") if v.strip()] if isinstance(value, str) else list(value))
         out = [float(v) for v in items]
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, OverflowError) as exc:
         raise ProtocolError(code="fep_protocol_invalid", message=f"{name}: cannot read {value!r} as a list of numbers") from exc
     step = 1 if end > start else -1
-    if len(out) < 2 or abs(out[0] - start) > 1e-9 or abs(out[-1] - end) > 1e-9:
+    if len(out) < 2 or abs(out[0] - start) > LAMBDA_ATOL or abs(out[-1] - end) > LAMBDA_ATOL:
         raise ProtocolError(code="fep_protocol_invalid", message=f"{name} must run from {start:g} to {end:g}, got {out}")
     if any((b - a) * step <= 0 for a, b in zip(out, out[1:])) or any(not 0.0 <= v <= 1.0 for v in out):
         raise ProtocolError(code="fep_protocol_invalid", message=f"{name} must be strictly monotonic within [0, 1], got {out}")
+    # Write exact endpoint values into both the schedule and its digest.
+    out[0], out[-1] = start, end
     return out
+
+
+def _declared_phase(schedules: dict, name: str) -> list[float]:
+    values = schedules.get(name)
+    if not isinstance(values, list) or any(type(v) not in (int, float) for v in values):
+        raise ProtocolError("fep_protocol_invalid", f"missing or invalid {name}")
+    start, end = (0., 1.) if name == "restraint_lambdas" else (1., 0.)
+    return _parse_lambdas(values, (), name, start=start, end=end)
 
 
 def abfe_windows(elec: list[float], sterics: list[float], restraint: Optional[list[float]] = None) -> tuple[list[dict], list[dict]]:
@@ -118,6 +133,21 @@ def abfe_windows(elec: list[float], sterics: list[float], restraint: Optional[li
                        "first_window": lo, "last_window": last})
         lo = last
     return windows, phases
+
+
+def verify_abfe_schedule(protocol: dict, schedules: dict, leg: str) -> None:
+    """Replay the writer against the declared phases without rewriting the evidence."""
+    expected, _ = abfe_windows(
+        _declared_phase(schedules, "elec_lambdas"),
+        _declared_phase(schedules, "sterics_lambdas"),
+        _declared_phase(schedules, "restraint_lambdas") if leg == LEG_COMPLEX else None,
+    )
+    windows = protocol["windows"]
+    if len(windows) != len(expected) or any(
+        not parameters_equivalent(actual["parameters"], planned["parameters"])
+        for actual, planned in zip(windows, expected)
+    ):
+        raise ProtocolError("fep_protocol_invalid", "decoupling windows disagree with their declared phases")
 
 
 def _protocol(ligand: dict, leg: str, windows: list[dict], phases: list[dict], softcore_alpha: float, schedules: dict) -> dict:
@@ -194,19 +224,38 @@ def _ligand_summary(record: dict) -> dict:
                                        "net_charge")}
 
 
-def ligand_atoms_in_topology(topology, ligand: dict) -> list[int]:
-    """Atom indices of the one residue that is the ligand."""
+class _LigandSite(NamedTuple):
+    """Identity across projections where solvent row counts can change."""
+    key: tuple[str, str, str, str]
+    names: tuple[str, ...]
+
+    @classmethod
+    def from_block(cls, block, lines):
+        return cls(block.key, tuple(lines[i][12:16].strip() for i in block.rows))
+
+
+def ligand_atoms_in_topology(topology, ligand: dict, *, block=None, chain_map=None) -> list[int]:
+    """Require the prepared address, projected only by the builder's chain map."""
     name = str(ligand["residue_name"]).upper()
-    residues = [r for r in topology.residues() if r.name.upper() == name]
+    chain = ligand.get("pdb_chain_id") or ligand.get("author_chain") or ligand.get("chain_id")
     resnum = ligand.get("resnum")
-    if len(residues) > 1 and resnum is not None:
-        narrowed = [r for r in residues if str(r.id).strip() == str(resnum)]
-        residues = narrowed or residues
+    insertion = ligand.get("insertion_code")
+    if block is not None:
+        chain, resnum, insertion, _ = block.key
+        chain = (chain_map or {}).get(chain, chain)
+    residues = [r for r in topology.residues() if r.name.upper() == name
+                and (chain is None or r.chain.id.strip() == chain)
+                and (resnum is None or str(r.id).strip() == str(resnum))
+                and (insertion is None or r.insertionCode.strip() == insertion)]
+    action = {"next_action": "Rebuild from the matching preparation and solvated coordinates."}
     if len(residues) != 1:
         raise AbfeError(code="abfe_ligand_not_found" if not residues else "abfe_ligand_ambiguous",
-                        message=f"ligand residue {name} matched {len(residues)} residues in the built topology; one "
-                        "copy of the ligand is decoupled (pass --ligand CHAIN:RESNAME:RESNUM)")
-    return [a.index for a in residues[0].atoms()]
+                        message=f"Ligand {chain}:{name}:{resnum} matched {len(residues)} residues in the built topology.",
+                        extra=action)
+    atoms = list(residues[0].atoms())
+    if block is not None and tuple(a.name for a in atoms) != block.names:
+        raise AbfeError("abfe_ligand_not_found", "The built ligand's atoms differ from the input.", action)
+    return [a.index for a in atoms]
 
 
 def _leg_of(topology, ligand_atoms: set[int]) -> str:
@@ -222,6 +271,113 @@ def _leg_of(topology, ligand_atoms: set[int]) -> str:
 # --------------------------------------------------------------------------- #
 # extract_ligand: the solvent leg's prep node                                   #
 # --------------------------------------------------------------------------- #
+
+def _ligand_component_matches(identity_map: dict, record: dict, block) -> bool:
+    """Bind one chemistry record to the exact component in the merged PDB.
+
+    A one-letter PDB chain can be reused. A ligand is a complete component
+    in prepare_complex, so a partial range or overlapping owner is invalid.
+    """
+    components = identity_map.get("components") if isinstance(identity_map, dict) else None
+    if not isinstance(components, list):
+        return False
+    start, stop = block.atom_start, block.atom_start + len(block.rows)
+    owners = []
+    for entry in components:
+        if not isinstance(entry, dict):
+            return False
+        left, right = entry.get("atom_index_start"), entry.get("atom_index_end_exclusive")
+        if type(left) is not int or type(right) is not int or not 0 <= left < right:
+            return False
+        if left < stop and right > start:
+            if (left, right) != (start, stop) or entry.get("atom_count", stop - start) != stop - start:
+                return False
+            owners.append(entry)
+    if len(owners) != 1:
+        return False
+    owner = owners[0]
+    if owner.get("pdb_chain_id") != block.key[0] or owner.get("prepared_fragment_role", "ligand") != "ligand":
+        return False
+    # The split fragment's source_chain_id can be truncated. Prefer the
+    # original label and author IDs attached by prepare_complex.
+    identifiers = [("source_label_asym_id", "chain_id"), ("source_auth_asym_id", "author_chain"),
+                   ("ligand_instance_id", "ligand_instance_id")]
+    if not any(owner.get(k) for k, _ in identifiers):
+        # A raw fragment can retain either its original label or the author
+        # chain. Resolve the same address against every competing record.
+        address = owner.get("source_chain_id")
+        if not address or address not in (record.get("chain_id"), record.get("author_chain")):
+            return False
+        identifiers = [("source_chain_id", "chain_id" if address == record.get("chain_id") else "author_chain")]
+    evidence = [(owner.get(k), record.get(v)) for k, v in identifiers if owner.get(k) and record.get(v)]
+    if not evidence or any(actual != declared for actual, declared in evidence):
+        return False
+    return all(str(owner[k]) == str(record[v]) for k, v in (
+        ("source_resnum", "resnum"), ("source_residue_name", "residue_name"), ("ligand_id", "ligand_id"))
+        if owner.get(k) is not None and record.get(v) is not None)
+
+
+def _ligand_chain_matches(record: dict, block, *, parent_map, legacy_prep: bool,
+                          warnings: list[str]) -> bool:
+    """Require a matching chain or an explicit, verifiable relabelling."""
+    if parent_map is not None:
+        return _ligand_component_matches(parent_map, record, block)
+
+    chain = block.key[0]
+    label, author = str(record.get("chain_id") or ""), str(record.get("author_chain") or "")
+    if chain and chain in (author, label):
+        return True
+    # Older single-copy prep nodes stored only Gemmi's generated subchain
+    # label (<author>x<number>) and the author ID before merge relabelled it.
+    # Neither a direct PDB nor a two-column chain uses this encoding.
+    prefix = author + "x"
+    if (legacy_prep and len(chain) == len(author) == 1 and len(label) > 2
+            and label.startswith(prefix) and label[len(prefix):].isdigit()):
+        warnings.append("Legacy prep has no chain map. Matched the only ligand with this name and number "
+                        f"after merge relabelled author chain {author} to {chain}.")
+        return True
+    return False
+
+
+def select_ligand_block(path: Path, record: dict, *, records=None, parent_map=None,
+                        legacy_prep=False, warnings=None, content: Optional[bytes] = None, subset=False):
+    """Resolve a single component for both extraction and decoupling."""
+    from mdclaw.structure.ligand_identity import read_map
+    from mdclaw.structure.source_io import pdb_component_blocks, topology_residue_number
+
+    action = {"next_action": "Use the merged PDB, chain identity map and ligand chemistry from one prep "
+                             "containing the requested ligand. Re-prepare the complex if the records disagree."}
+    name = str(record["residue_name"]).upper()
+    if content is None:
+        content = Path(path).read_bytes()
+    rows = content.decode().splitlines()
+    blocks = pdb_component_blocks(rows, name, record.get("resnum"))
+    if not blocks:
+        raise AbfeError("abfe_ligand_not_found", f"No atoms of ligand {_describe(record)} in {path}", action)
+    if len(blocks) != 1:
+        raise AbfeError("abfe_ligand_ambiguous", f"Ligand {_describe(record)} matches several residues in {path}", action)
+    block = blocks[0]
+    candidates = [r for r in (records or [record]) if isinstance(r, dict)
+                  and str(r.get("residue_name")).upper() == name
+                  and (r.get("resnum") is None or topology_residue_number(r["resnum"]) == block.key[1])
+                  and (r.get("insertion_code") is None or str(r["insertion_code"]).strip() == block.key[2])]
+    try:
+        mapping = read_map(path, parent_map, records=records or [record], content=content, subset=subset)
+    except ValueError as exc:
+        raise AbfeError("abfe_ligand_not_found", str(exc), action) from exc
+    matches = [r for r in candidates if _ligand_chain_matches(
+        r, block, parent_map=mapping, legacy_prep=legacy_prep and len(candidates) == 1,
+        warnings=warnings if warnings is not None else [])]
+    if len(matches) > 1:
+        raise AbfeError("abfe_ligand_ambiguous", "The merged component matches more than one ligand record.", action)
+    if not matches or matches[0] != record:
+        raise AbfeError("abfe_ligand_not_found",
+                        f"Cannot associate ligand {_describe(record)} with chain {block.key[0]!r} "
+                        f"and its atom range in {path}.", action)
+    if len({rows[i][12:16].strip() for i in block.rows}) != len(block.rows):
+        raise AbfeError("abfe_ligand_ambiguous", f"Ligand {_describe(record)} has repeated atom names.", action)
+    return block
+
 
 @node_tool(node_type="prep")
 def extract_ligand(
@@ -262,9 +418,9 @@ def extract_ligand(
     def _fail(code: str, message: str, extra: Optional[dict] = None) -> dict:
         return fail_tool(result, code, message, job_dir=job_dir, node_id=node_id, extra=extra)
 
-    parent_prep_id = None
+    parent_prep_id = parent_map = None
     if node_mode:
-        from mdclaw._node import _find_ancestor_node_id, find_ancestor_artifact, validate_node_execution_context
+        from mdclaw._node import _find_ancestor_node_id, find_ancestor_artifact, read_node, validate_node_execution_context
 
         ctx = validate_node_execution_context(job_dir, node_id, "prep", actual_conditions={"ligand": ligand})
         if not ctx["success"]:
@@ -287,6 +443,11 @@ def extract_ligand(
                          {"next_action": "Omit --pdb-file or create a child of the intended prep."})
         pdb_file = resolved
         ligand_chemistry = find_ancestor_artifact(job_dir, node_id, "prep", "ligand_chemistry")
+        # Only this prep owns these atom offsets. A prior prep's map may
+        # describe a different fragment or a different ordering.
+        parent_map = read_node(job_dir, parent_prep_id)["artifacts"].get("chain_identity_map")
+        if isinstance(parent_map, str):
+            parent_map = Path(job_dir) / "nodes" / parent_prep_id / parent_map
     if not pdb_file or not Path(pdb_file).is_file():
         return _fail(code="file_not_found", message=f"pdb_file not found: {pdb_file}")
     try:
@@ -294,22 +455,30 @@ def extract_ligand(
     except AbfeError as exc:
         return _fail(exc.code, str(exc), exc.extra)
 
-    # merge_structures relabels chains, so the residue is found by name and
-    # number; two copies under one name and number cannot be told apart.
-    name, resnum = str(record["residue_name"]).upper(), record.get("resnum")
-    lines = [ln for ln in Path(pdb_file).read_text().splitlines()
-             if ln.startswith(("ATOM  ", "HETATM")) and ln[17:20].strip().upper() == name
-             and (resnum is None or ln[22:26].strip() == str(resnum))]
-    if not lines:
-        return _fail(code="abfe_ligand_not_found",
-                     message=f"no atoms of ligand {_describe(record)} in {pdb_file}")
-    if len({(ln[21], ln[22:27]) for ln in lines}) != 1:
-        return _fail(code="abfe_ligand_ambiguous",
-                     message=f"ligand {_describe(record)} matches several residues in {pdb_file}; one copy is decoupled")
+    from copy import deepcopy
+
+    from mdclaw.solvation.pdb_identity import project_topology_chains
+    from mdclaw.structure.derived_identity import shift_conversion
+    from mdclaw.structure.ligand_identity import bind_map
+
+    source = Path(pdb_file)
+    content = source.read_bytes()
     try:
+        block = select_ligand_block(source, record, records=ligand_chemistry, parent_map=parent_map,
+                                    legacy_prep=node_mode, warnings=result["warnings"], content=content, subset=True)
         _refuse_charged(record, record.get("net_charge"))
     except AbfeError as exc:
-        return _fail(exc.code, str(exc))
+        return _fail(exc.code, str(exc), exc.extra)
+    rows = content.decode().splitlines()
+    lines = [rows[i] for i in block.rows]
+    chain_map = project_topology_chains(lines, component_name=str(record["residue_name"]).upper())
+    # This prep owns a new, zero-based range. Keep the parent's chemistry
+    # and files unchanged when translating the converted heavy atoms.
+    record = deepcopy(record)
+    try:
+        shift_conversion(record, block.atom_start, block.atom_start + len(lines), 0)
+    except (TypeError, KeyError, ValueError) as exc:
+        return _fail("abfe_ligand_not_found", f"Invalid ligand atom correspondence: {exc}")
 
     from mdclaw.structure.crystal_waters import derive_water_record, prepared_water_record
 
@@ -332,7 +501,20 @@ def extract_ligand(
     merged_pdb = merge_dir / "merged.pdb"
     merged_pdb.write_text("\n".join([f"REMARK   1 MDCLAW extract_ligand {_describe(record)} from {Path(pdb_file).name}",
                                      *lines, "TER", "END", ""]))
-    (out_dir / "chain_identity_map.json").write_text(json.dumps(_chain_identity_map(merged_pdb, Path(pdb_file)), indent=2))
+    identity_map = _chain_identity_map(merged_pdb, Path(pdb_file))
+    identity_map["components"][0].update(
+        source_label_asym_id=record.get("chain_id"), source_auth_asym_id=record.get("author_chain"),
+        ligand_instance_id=record.get("ligand_instance_id"), prepared_fragment_role="ligand")
+    if chain_map:
+        # Exactly one matched component. Preserve its input chain alongside
+        # the projected chain read back from the one-column PDB.
+        identity_map["components"][0]["source_chain_id"] = next(iter(chain_map))
+        identity_map["pdb_chain_id_policy"] = "projected_from_parent_prep"
+    if record.get("source_conversion"):
+        identity_map["components"][0]["source_conversion"] = record["source_conversion"]
+    identity_map = bind_map(identity_map, merged_pdb, [record])
+    (out_dir / "chain_identity_map.json").write_text(json.dumps(identity_map, indent=2))
+    (merge_dir / "ligand_chemistry.json").write_text(json.dumps([record], indent=2))
     (out_dir / "disulfide_bonds.json").write_text("[]")
     # The record's file paths come back absolute from the DAG and are stored
     # relative to this node again (``../<parent prep>/artifacts/...``), so both
@@ -340,6 +522,7 @@ def extract_ligand(
     water_artifacts = derive_water_record(
         result, water_record, merged_pdb, out_dir, node_id=node_id, extraction="extract_ligand")
     summary = _ligand_summary(record)
+    summary["pdb_chain_id"] = chain_map.get(block.key[0], block.key[0])
     result.update({"success": True, "output_dir": str(out_dir), "merged_pdb": str(merged_pdb), "ligand": summary,
                    "n_atoms": len(lines), "leg_role": LEG_SOLVENT})
     if node_mode:
@@ -366,6 +549,67 @@ def extract_ligand(
 # --------------------------------------------------------------------------- #
 # build_decoupled_system: topo node of either leg                               #
 # --------------------------------------------------------------------------- #
+
+def _build_ligand_block(inputs, record: dict, job_dir, node_id):
+    """Follow the nearest prep's component through solvation's restored solute prefix."""
+    from mdclaw._node import _find_ancestor_node_id, _read_artifact_from_node
+    from mdclaw.structure.source_io import pdb_component_blocks
+
+    source, parent_map = inputs.pdb_file, None
+    action = {"next_action": "Use the ligand chemistry and coordinates from the same prep. "
+                             "Repeat solvation from that prep if the solute changed."}
+    if job_dir and node_id:
+        prep = _find_ancestor_node_id(job_dir, node_id, "prep")
+        solv = _find_ancestor_node_id(job_dir, node_id, "solv")
+        merged = _read_artifact_from_node(job_dir, prep, "merged_pdb") if prep else None
+        expected = _read_artifact_from_node(job_dir, solv, "solvated_pdb") if solv else merged
+        if (not merged or not Path(merged).is_file() or not expected or Path(expected) != inputs.pdb_file
+                or _read_artifact_from_node(job_dir, prep, "ligand_chemistry") != inputs.ligand_chemistry):
+            raise AbfeError("input_resolution_blocked", "ABFE inputs differ from the parent artifacts.", action)
+        source = Path(merged)
+        parent_map = _read_artifact_from_node(job_dir, prep, "chain_identity_map")
+    elif inputs.solvated and record.get("merged_pdb_sha256"):
+        from mdclaw.structure.crystal_waters import _solvation_bundle
+
+        # A direct solvation receipt names the PDB it consumed. Only a
+        # receipt bound to this box can point us back to the stamped prep.
+        try:
+            bundle = _solvation_bundle(inputs.pdb_file) or {}
+            merged = bundle.get("input_file")
+            if not bundle.get("output_pdb_sha256") or not isinstance(merged, str) or not Path(merged).is_file():
+                raise ValueError("Missing the original prepared PDB or its solvation receipt.")
+            source = Path(merged).resolve()
+        except (OSError, ValueError) as exc:
+            raise AbfeError("abfe_ligand_not_found", f"Cannot verify the solvated ligand: {exc}", action) from exc
+
+    content = source.read_bytes()
+    block = select_ligand_block(source, record, records=inputs.ligand_chemistry, parent_map=parent_map,
+                                legacy_prep=bool(job_dir and node_id), warnings=inputs.warnings, content=content)
+    site = _LigandSite.from_block(block, content.decode().splitlines())
+    if source == inputs.pdb_file:
+        return site
+
+    # Solvation restores the selected solute prefix. Only those two PDBs
+    # share absolute offsets. The original may contain alternate positions.
+    from mdclaw.solvation.preflight import SolutePositions
+
+    try:
+        selected = SolutePositions(source, content=content).selected
+    except ValueError as exc:
+        raise AbfeError("abfe_ligand_not_found", str(exc), action) from exc
+    expected_start = None if selected else block.atom_start
+    for text in (selected, inputs.pdb_file.read_text()):
+        if text is None:
+            continue
+        rows = text.splitlines()
+        copies = pdb_component_blocks(rows, block.key[3], block.key[1])
+        if (len(copies) != 1 or _LigandSite.from_block(copies[0], rows) != site
+                or (expected_start is not None and copies[0].atom_start != expected_start)):
+            raise AbfeError("abfe_ligand_ambiguous" if len(copies) > 1 else "abfe_ligand_not_found",
+                            f"Solvation did not preserve the prepared ligand {_describe(record)}.", action)
+        expected_start = copies[0].atom_start
+    return site
+
 
 def _ligand_charges(built: dict, record: dict, requested: str) -> dict:
     """What the build did to the decoupled ligand's charges. ``model`` is what
@@ -498,6 +742,7 @@ def build_decoupled_system(
         record = select_ligand_record(inputs.ligand_chemistry, ligand)
         _refuse_charged(record, record.get("net_charge"))   # before the build, so the node stays pending
         inputs.validate_box()
+        block = _build_ligand_block(inputs, record, job_dir, node_id)
     except BuildStepError as exc:
         if exc.recorded:
             return {**result, **exc.extra, "success": False, "code": exc.code}
@@ -537,7 +782,8 @@ def build_decoupled_system(
         state = openmm.XmlSerializer.deserialize(Path(built["state_xml"]).read_text())
         positions = np.asarray(state.getPositions(asNumpy=True).value_in_unit(unit.nanometer))
         system.setDefaultPeriodicBoxVectors(*state.getPeriodicBoxVectors())
-        atoms = ligand_atoms_in_topology(topology, record)
+        atoms = ligand_atoms_in_topology(topology, record, block=block,
+                                         chain_map=(built.get("parameters") or {}).get("pdb_chain_map"))
         leg = _leg_of(topology, set(atoms))
 
         alchemical, report = decouple_ligand(system, atoms, softcore_alpha=softcore_alpha)
@@ -567,13 +813,15 @@ def build_decoupled_system(
         "schema_version": 1, "kind": ABFE_KIND, "leg": leg, "ligand": ligand_info, "ligand_atom_indices": atoms,
         "decoupling_report": report, "endpoint_validation": validation, "schedules": schedules,
         "forcefield": inputs.forcefield, "water_model": inputs.water_model if inputs.box_dimensions else None,
+        "solvent_type": "explicit" if inputs.box_dimensions else "vacuum",
+        "is_periodic": alchemical.usesPeriodicBoundaryConditions(),
         "hmr": bool(hmr), "softcore_alpha": float(softcore_alpha), "charge_correction": "none",
         "ligand_charges": _ligand_charges(built, record, ligand_charge_method),
         "restraint_required": leg == LEG_COMPLEX,
         "endstates": {"coupled": {k: built.get(k) for k in ("system_xml", "topology_pdb", "state_xml", "system_net_charge_e")}},
         "statistics": {"num_atoms": alchemical.getNumParticles(), "num_residues": n_residues},
     }
-    files["hybrid_manifest"].write_text(json.dumps(manifest, indent=2, default=str))
+    protocol = None
     artifacts = {"system_xml": f"artifacts/{output_name}.system.xml", "topology_pdb": f"artifacts/{output_name}.topology.pdb",
                  "state_xml": f"artifacts/{output_name}.state.xml", "hybrid_manifest": "artifacts/hybrid_manifest.json",
                  "amber_metadata": "artifacts/amber_metadata.json"}
@@ -581,10 +829,10 @@ def build_decoupled_system(
     if leg == LEG_SOLVENT:
         windows, phases = abfe_windows(elec, sterics)
         files["fep_protocol"] = out_dir / "fep_protocol.json"
-        files["fep_protocol"].write_text(json.dumps(
-            _protocol(ligand_info, leg, windows, phases, softcore_alpha, schedules), indent=2))
+        protocol = _protocol(ligand_info, leg, windows, phases, softcore_alpha, schedules)
         artifacts["fep_protocol"] = "artifacts/fep_protocol.json"
         n_windows = len(windows)
+    write_manifest(files, manifest, protocol)
     files["amber_metadata"].write_text(json.dumps({
         "success": True, "tool": "build_decoupled_system", "solvent_type": built.get("solvent_type"),
         "parameters": {**(built.get("parameters") or {}), "ligand": ligand_info, "leg": leg,
@@ -635,8 +883,37 @@ def build_decoupled_system(
 # add_boresch_restraint: topo child of the complex leg's eq node                #
 # --------------------------------------------------------------------------- #
 
-def _sample_frames(system, positions, box_vectors, *, temperature_kelvin: float, sampling_time_ps: float,
-                   frame_interval_ps: float, platform_name: Optional[str], platform_properties: dict,
+def _selection_grid(sampling_time_ps: float, frame_interval_ps: float, temperature_kelvin: float):
+    """Preserve the requested frame count and quantize its spacing once, as in run_fep."""
+    import numpy as np
+
+    duration = positive_parameter("sampling_time_ps", sampling_time_ps)
+    interval = positive_parameter("frame_interval_ps", frame_interval_ps)
+    temperature = positive_parameter("temperature_kelvin", temperature_kelvin)
+    # Compute the grid in binary64. At the lower bound preserve the
+    # original scalar division, including NumPy's promotion of Python
+    # arguments. Widening each operand first can lose a ten-frame input.
+    count = duration / interval
+    if count < 10 - 2 * math.ulp(10.):
+        with np.errstate(all="ignore"):
+            requested = np.divide(sampling_time_ps, frame_interval_ps)
+        if not (np.isfinite(requested) and requested >= 10):
+            raise ValueError("sampling_time_ps / frame_interval_ps must give at least 10 frames")
+    n_frames = round(count)
+    clock = SamplingClock.from_request(2.0, 0, interval)
+    timing = clock.record(n_frames)
+    if clock.sample_interval_steps >= 2**31 or timing["steps"] >= 2**63:
+        raise ValueError("the requested frame interval or total step count exceeds OpenMM's integer range")
+    return clock, {
+        "requested_sampling_time_ps": duration, "requested_frame_interval_ps": interval,
+        "sampling_time_ps": timing["sampling_time_ns"] * 1000, "frame_interval_ps": timing["sample_interval_ps"],
+        "n_frames": n_frames, "steps": timing["steps"], "timestep_fs": clock.timestep_fs,
+        "sample_interval_steps": clock.sample_interval_steps, "temperature_kelvin": temperature,
+    }
+
+
+def _sample_frames(system, positions, box_vectors, *, temperature_kelvin: float, clock: SamplingClock,
+                   n_frames: int, platform_name: Optional[str], platform_properties: dict,
                    random_seed: Optional[int]):
     """Short NVT run of the coupled complex; returns ``(frames_nm, boxes_nm, final_state)``."""
     import numpy as np
@@ -644,7 +921,7 @@ def _sample_frames(system, positions, box_vectors, *, temperature_kelvin: float,
     from openmm import unit
 
     integrator = openmm.LangevinMiddleIntegrator(temperature_kelvin * unit.kelvin, 1.0 / unit.picosecond,
-                                                 2.0 * unit.femtoseconds)
+                                                 clock.timestep_fs * unit.femtoseconds)
     if random_seed is not None:
         integrator.setRandomNumberSeed(int(random_seed))
     if platform_name:
@@ -656,11 +933,9 @@ def _sample_frames(system, positions, box_vectors, *, temperature_kelvin: float,
         context.setPeriodicBoxVectors(*box_vectors)
     context.setPositions(positions)
     context.setVelocitiesToTemperature(temperature_kelvin * unit.kelvin)
-    steps = max(1, int(round(frame_interval_ps / 0.002)))
-    n_frames = max(1, int(round(sampling_time_ps / frame_interval_ps)))
     frames, boxes = [], []
     for _ in range(n_frames):
-        integrator.step(steps)
+        integrator.step(clock.sample_interval_steps)
         state = context.getState(getPositions=True)
         frames.append(np.asarray(state.getPositions(asNumpy=True).value_in_unit(unit.nanometer)))
         boxes.append(np.asarray(state.getPeriodicBoxVectors(asNumpy=True).value_in_unit(unit.nanometer)))
@@ -709,11 +984,13 @@ def add_boresch_restraint(
     Args:
         restraint_lambdas: ``fep_restraint`` from 0 to 1
             (default ``0,0.02,0.04,0.08,0.2,0.5,1``).
-        sampling_time_ps / frame_interval_ps: length and stride of the
-            selection run (default 200 ps, one frame every 2 ps).
+        sampling_time_ps / frame_interval_ps: requested length and stride
+            (default 200 ps, one frame every 2 ps). Keep the nearest frame
+            count and round the stride to whole 2 fs steps (minimum one).
+            selection_run records executed times and both requested values.
         temperature_kelvin: temperature of the selection run and of the
             thermal widths used for scoring.
-        k_distance / k_angle: force constants (kJ/mol/nm^2, kJ/mol/rad^2;
+        k_distance / k_angle: finite positive force constants (kJ/mol/nm^2, kJ/mol/rad^2;
             defaults 10 kcal/mol/A^2 and 20 kcal/mol/rad^2).
         system_xml_file / topology_pdb_file / state_xml_file /
             hybrid_manifest_file: direct mode.
@@ -741,17 +1018,24 @@ def add_boresch_restraint(
     node_mode = bool(job_dir and node_id)
 
     def _fail(code: str, message: str) -> dict:
+        if code == "invalid_parameter_value":
+            result["next_action"] = "Correct the indicated parameter and rerun add_boresch_restraint."
+        elif code == "abfe_restraint_unstable":
+            result["next_action"] = ("Check the equilibrated pose, selection timing and restraint parameters. "
+                                     "Repeat selection on a new topo branch if running a workflow.")
         return fail_tool(result, code, message, job_dir=job_dir, node_id=node_id)
 
     try:
         lambdas = _parse_lambdas(restraint_lambdas, DEFAULT_RESTRAINT_LAMBDAS, "restraint_lambdas", start=0.0, end=1.0)
+        k_distance = positive_parameter("k_distance", k_distance)
+        k_angle = positive_parameter("k_angle", k_angle)
+        clock, selection = _selection_grid(sampling_time_ps, frame_interval_ps, temperature_kelvin)
+        temperature_kelvin = selection["temperature_kelvin"]
         platform_name, platform_properties = resolve_platform_name(platform, device_index)
     except ProtocolError as exc:
         return _fail(exc.code, str(exc))
-    except ValueError as exc:
+    except (ValueError, OverflowError) as exc:
         return _fail(code="invalid_parameter_value", message=str(exc))
-    if sampling_time_ps <= 0 or frame_interval_ps <= 0 or sampling_time_ps / frame_interval_ps < 10:
-        return _fail(code="invalid_parameter_value", message="sampling_time_ps / frame_interval_ps must give at least 10 frames")
 
     parent_topo_id = None
     if node_mode:
@@ -780,9 +1064,9 @@ def add_boresch_restraint(
         if not path or not Path(path).is_file():
             return _fail(code="abfe_topology_required", message=f"{label} not found ({path}); it comes from build_decoupled_system")
     try:
-        manifest = json.loads(Path(hybrid_manifest_file).read_text())
-    except (OSError, json.JSONDecodeError) as exc:
-        return _fail(code="abfe_topology_required", message=f"cannot read {hybrid_manifest_file}: {exc}")
+        manifest = read_manifest(Path(hybrid_manifest_file), system_sha256=sha256_file(system_xml_file))
+    except (OSError, FepRunError) as exc:
+        return _fail(code="abfe_topology_required", message=f"cannot verify {hybrid_manifest_file}: {exc}")
     if manifest.get("kind") != ABFE_KIND or manifest.get("leg") != LEG_COMPLEX or manifest.get("boresch"):
         return _fail(code="abfe_topology_required", message=f"the topology is not an unrestrained complex leg (kind={manifest.get('kind')!r}, "
                      f"leg={manifest.get('leg')!r}, restrained={bool(manifest.get('boresch'))}); only the complex leg of "
@@ -790,14 +1074,13 @@ def add_boresch_restraint(
     if not str(state_xml_file).endswith(".xml"):
         return _fail(code="abfe_topology_required", message=f"the eq parent's restart artifact is not a portable XML state: {state_xml_file}")
 
+    # Apply device policy for both direct and workflow calls before writing artifacts.
+    refusal = md_preflight(add_boresch_restraint, _call, job_dir, node_id)
+    if refusal is not None:
+        return refusal
     if node_mode:
         from mdclaw._node import begin_node
 
-        # The selection run integrates the complex (200 ps by default):
-        # refused before begin_node where MD must not run.
-        refusal = md_preflight(add_boresch_restraint, _call, job_dir, node_id)
-        if refusal is not None:
-            return refusal
         out_dir = (Path(job_dir) / "nodes" / node_id / "artifacts").resolve()
         out_dir.mkdir(parents=True, exist_ok=True)
         begin_node(job_dir, node_id)
@@ -805,7 +1088,15 @@ def add_boresch_restraint(
         out_dir = create_unique_subdir(Path(output_dir) if output_dir else WORKING_DIR, "boresch_topology")
     result["output_dir"] = str(out_dir)
 
+    if (not math.isclose(selection["sampling_time_ps"], sampling_time_ps, rel_tol=1e-12)
+            or not math.isclose(selection["frame_interval_ps"], frame_interval_ps, rel_tol=1e-12)):
+        result["warnings"].append(
+            f"Boresch selection rounded to {selection['n_frames']} frames at {selection['frame_interval_ps']:g} ps "
+            f"({selection['sampling_time_ps']:g} ps total) on the {clock.timestep_fs:g} fs integration grid.")
+
     try:
+        from openmm import unit
+
         topology = PDBFile(str(topology_pdb_file)).topology
         system = openmm.XmlSerializer.deserialize(Path(system_xml_file).read_text())
         state = openmm.XmlSerializer.deserialize(Path(state_xml_file).read_text())
@@ -813,14 +1104,28 @@ def add_boresch_restraint(
         box = state.getPeriodicBoxVectors() if periodic else None
         frames, boxes, final = _sample_frames(
             system, state.getPositions(), box, temperature_kelvin=temperature_kelvin,
-            sampling_time_ps=sampling_time_ps, frame_interval_ps=frame_interval_ps,
+            clock=clock, n_frames=selection["n_frames"],
             platform_name=platform_name or fastest_platform_name(), platform_properties=platform_properties,
             random_seed=random_seed)
+        if (len(frames) != selection["n_frames"] or final.getStepCount() != selection["steps"]
+                or not math.isclose(final.getTime().value_in_unit(unit.picosecond), selection["sampling_time_ps"])):
+            raise BoreschError("abfe_restraint_unstable", "selection frames or final state disagree with the integration grid")
         if not np.all(np.isfinite(frames)):
             raise BoreschError(code="abfe_restraint_unstable", message="the selection run produced non-finite coordinates")
         restraint = select_boresch_restraint(topology, frames, boxes, manifest["ligand_atom_indices"],
                                              temperature_kelvin=temperature_kelvin, k_distance=k_distance, k_angle=k_angle,
                                              bonds=bonded_pairs(system))
+        try:
+            definition = restraint.to_json()
+            json.dumps(definition, allow_nan=False)
+            restraint = BoreschRestraint.from_json(definition)
+            if restraint.statistics["n_frames"] != selection["n_frames"]:
+                raise ValueError("restraint statistics disagree with the selection frame count")
+            dg_restraint = standard_state_restraint_free_energy(restraint, temperature_kelvin)
+            if not math.isfinite(dg_restraint):
+                raise ValueError("non-finite standard-state correction")
+        except (ValueError, KeyError, TypeError, ArithmeticError) as exc:
+            raise BoreschError("abfe_restraint_unstable", f"invalid selected restraint: {exc}") from exc
         if periodic:
             system.setDefaultPeriodicBoxVectors(*final.getPeriodicBoxVectors())
         system.addForce(boresch_force(restraint, periodic=periodic, default_scale=1.0))
@@ -836,15 +1141,13 @@ def add_boresch_restraint(
         a = atoms[index]
         return f"{a.residue.chain.id}:{a.residue.name}{a.residue.id}:{a.name}"
 
-    boresch = {**restraint.to_json(), "receptor_atom_names": [_name(i) for i in restraint.receptor_atoms],
+    boresch = {**definition, "receptor_atom_names": [_name(i) for i in restraint.receptor_atoms],
                "ligand_atom_names": [_name(i) for i in restraint.ligand_atoms],
-               "selection_run": {"sampling_time_ps": sampling_time_ps, "frame_interval_ps": frame_interval_ps,
-                                 "temperature_kelvin": temperature_kelvin}}
-    dg_restraint = standard_state_restraint_free_energy(restraint, temperature_kelvin)
+               "selection_run": selection}
     if restraint.statistics.get("reorients"):
         turning = ", ".join(restraint.statistics.get("reorienting_coordinates") or [])
         result["warnings"].append(
-            f"the ligand stays in the site but turns there during the {sampling_time_ps:.0f} ps selection run "
+            f"the ligand stays in the site but turns there during the {selection['sampling_time_ps']:g} ps selection run "
             f"(angular std above {MAX_ANGLE_STD_DEG:.0f} deg in {turning}); the restraint holds its most populated "
             "orientation, and the restrain phase of the FEP pays for confining it. Do not add a ligand symmetry "
             "number for orientations sampled here: estimate_binding_dg refuses --ligand-symmetry-number > 1 on this leg")
@@ -858,10 +1161,8 @@ def add_boresch_restraint(
     files["system_xml"].write_text(openmm.XmlSerializer.serialize(system))
     shutil.copyfile(topology_pdb_file, files["topology_pdb"])
     files["state_xml"].write_text(openmm.XmlSerializer.serialize(final))
-    files["hybrid_manifest"].write_text(json.dumps(new_manifest, indent=2, default=str))
-    files["fep_protocol"].write_text(json.dumps(
-        _protocol(manifest["ligand"], LEG_COMPLEX, windows, phases, manifest.get("softcore_alpha", DEFAULT_SOFTCORE_ALPHA),
-                  schedules), indent=2))
+    write_manifest(files, new_manifest, _protocol(
+        manifest["ligand"], LEG_COMPLEX, windows, phases, manifest.get("softcore_alpha", DEFAULT_SOFTCORE_ALPHA), schedules))
     parent_meta: dict = {}
     parent_amber = Path(hybrid_manifest_file).parent / "amber_metadata.json"
     if parent_amber.is_file():
@@ -910,16 +1211,31 @@ def add_boresch_restraint(
 # --------------------------------------------------------------------------- #
 
 def _leg_manifest(leg: dict, label: str) -> dict:
-    path = leg.get("hybrid_manifest_file")
+    protocol = leg.get("protocol_file")
     try:
-        manifest = json.loads(Path(path).read_text())
-    except (TypeError, OSError, json.JSONDecodeError) as exc:
-        raise AbfeError(code="abfe_legs_invalid", message=f"{label}: cannot read the leg's hybrid manifest ({path}): {exc}") from exc
+        manifest = leg_identity(leg, load_protocol(protocol) if protocol and Path(protocol).is_file() else None)
+    except (FepRunError, ProtocolError) as exc:
+        raise AbfeError(code="abfe_legs_invalid", message=f"{label}: {exc}") from exc
+    if not manifest.get("schedules"):
+        raise AbfeError(code="abfe_legs_invalid", message=f"{label}: missing the leg's schedules")
     if manifest.get("kind") != ABFE_KIND:
         raise AbfeError(code="abfe_legs_invalid",
                         message=f"{label}: not a ligand-decoupling leg (kind={manifest.get('kind')!r}); "
                         "estimate_binding_dg takes legs built by build_decoupled_system (a mutation ddG uses estimate_ddg)")
+    if reason := unsupported_restraint(manifest, leg.get("restraint")):
+        raise AbfeError("abfe_legs_incompatible", f"{label}: {reason}")
     return manifest
+
+
+def _decoupling_schedules(manifest: dict) -> dict:
+    """Compare only the shared phases, after validating each leg's original evidence."""
+    result = {}
+    for key in ("elec_lambdas", "sterics_lambdas"):
+        try:
+            result[key] = _declared_phase(manifest["schedules"], key)
+        except ProtocolError as exc:
+            raise AbfeError("abfe_legs_invalid", f"{manifest['leg']}: {exc}") from exc
+    return result
 
 
 @node_tool(node_type="analyze")
@@ -963,7 +1279,10 @@ def estimate_binding_dg(
         ``fep_result_invalid``, ``file_not_found``.
     """
     from mdclaw._node import fail_tool
-    from mdclaw.fep.analysis import FEP_LEG_ANALYSIS, FepAnalysisError, _load_leg, _study_dir_from_job
+    from mdclaw.fep.analysis import (
+        FEP_LEG_ANALYSIS, FepAnalysisError, _load_leg, _study_dir_from_job, compare_temperatures,
+        cycle_difference, cycle_summary, parent_recovery,
+    )
 
     result: dict = {"success": False, "tool": "estimate_binding_dg", "errors": [], "warnings": []}
     node_mode = bool(job_dir and node_id)
@@ -971,7 +1290,7 @@ def estimate_binding_dg(
     def _fail(code: str, message: str) -> dict:
         return fail_tool(result, code, message, job_dir=job_dir, node_id=node_id)
 
-    if not isinstance(ligand_symmetry_number, int) or ligand_symmetry_number < 1:
+    if type(ligand_symmetry_number) is not int or ligand_symmetry_number < 1:
         return _fail(code="invalid_parameter_value", message=f"ligand_symmetry_number must be an integer >= 1, got {ligand_symmetry_number!r}")
     leg_nodes: dict[str, Optional[str]] = {LEG_COMPLEX: None, LEG_SOLVENT: None}
     try:
@@ -1023,29 +1342,43 @@ def estimate_binding_dg(
             raise AbfeError(code="abfe_legs_invalid",
                             message="the complex leg carries no Boresch restraint; it must be sampled on the topology "
                             "written by add_boresch_restraint")
-        reorients = bool((man_c["boresch"].get("statistics") or {}).get("reorients"))
+        try:
+            restraint = BoreschRestraint.from_json(man_c["boresch"])
+        except (ValueError, KeyError, TypeError, OverflowError) as exc:
+            raise AbfeError("abfe_legs_invalid", f"invalid Boresch restraint: {exc}") from exc
+        reorients = bool(restraint.statistics.get("reorients"))
         if reorients and ligand_symmetry_number > 1:
             raise AbfeError(code="abfe_symmetry_already_sampled",
                             message=f"ligand_symmetry_number={ligand_symmetry_number} would count orientations twice: the "
                             "ligand turned in its site during the restraint selection run, so the restrain phase of the "
                             "complex leg already contains the cost of confining it to one orientation. Rerun with "
                             "--ligand-symmetry-number 1 (orientations the ligand did not visit remain uncorrected)")
-        mismatches = []
+        mismatches = compare_ensembles(leg_c, leg_s, result["warnings"])
+        mismatches.extend(compare_environments(man_c, man_s, result["warnings"]))
+        mismatches.extend(compare_temperatures(leg_c, leg_s, (LEG_COMPLEX, LEG_SOLVENT), result["warnings"],
+                                               standard_state=True))
+        schedules_c, schedules_s = _decoupling_schedules(man_c), _decoupling_schedules(man_s)
         for key, a, b in [("ligand", (man_c.get("ligand") or {}).get("residue_name"), (man_s.get("ligand") or {}).get("residue_name")),
                           ("ligand smiles", (man_c.get("ligand") or {}).get("smiles"), (man_s.get("ligand") or {}).get("smiles")),
                           ("ligand charge model", (man_c.get("ligand_charges") or {}).get("model"),
                            (man_s.get("ligand_charges") or {}).get("model")),
-                          *[(k, man_c.get(k), man_s.get(k)) for k in ("forcefield", "water_model", "hmr", "softcore_alpha")],
-                          ("temperature_kelvin", leg_c.get("temperature_kelvin"), leg_s.get("temperature_kelvin")),
-                          ("elec_lambdas", man_c["schedules"].get("elec_lambdas"), man_s["schedules"].get("elec_lambdas")),
-                          ("sterics_lambdas", man_c["schedules"].get("sterics_lambdas"), man_s["schedules"].get("sterics_lambdas"))]:
+                          *[(k, man_c.get(k), man_s.get(k)) for k in ("forcefield", "softcore_alpha")],
+                          *[(k, schedules_c[k], schedules_s[k]) for k in schedules_c]]:
             if a is not None and b is not None and a != b:
                 mismatches.append(f"{key}: complex={a!r}, solvent={b!r}")
         if mismatches:
             raise AbfeError(code="abfe_legs_incompatible",
-                            message="the two legs do not describe one thermodynamic cycle: " + "; ".join(mismatches)
-                            + ". Rebuild the solvent leg's build_decoupled_system with the complex leg's options.")
+                            message="cannot verify one thermodynamic cycle: " + "; ".join(mismatches))
+        temperature = float(leg_c["temperature_kelvin"])
+        try:
+            dg_restraint = standard_state_restraint_free_energy(restraint, temperature)
+            dg_symmetry = -KB_KJ_MOL_K * temperature * math.log(ligand_symmetry_number)
+        except (ArithmeticError, ValueError) as exc:
+            raise AbfeError("abfe_legs_invalid", f"invalid standard-state correction: {exc}") from exc
+        dg, err = cycle_difference(leg_s, leg_c, dg_restraint + dg_symmetry)
     except (AbfeError, FepAnalysisError) as exc:
+        if exc.code in ("abfe_legs_incompatible", "abfe_legs_invalid", "fep_result_invalid"):
+            result.update(parent_recovery(node_mode, comparison=True))
         return _fail(exc.code, str(exc))
 
     if node_mode:
@@ -1055,12 +1388,6 @@ def estimate_binding_dg(
         out_dir.mkdir(parents=True, exist_ok=True)
         begin_node(job_dir, node_id)
 
-    temperature = float(leg_c.get("temperature_kelvin") or 300.0)
-    restraint = BoreschRestraint.from_json(man_c["boresch"])
-    dg_restraint = standard_state_restraint_free_energy(restraint, temperature)
-    dg_symmetry = -_KB * temperature * math.log(ligand_symmetry_number)
-    dg = leg_s["dG_kj_mol"] - leg_c["dG_kj_mol"] + dg_restraint + dg_symmetry
-    err = math.sqrt(leg_s.get("dG_error_kj_mol", 0.0) ** 2 + leg_c.get("dG_error_kj_mol", 0.0) ** 2)
     for label, leg in ((LEG_COMPLEX, leg_c), (LEG_SOLVENT, leg_s)):
         result["warnings"].extend(f"[{label}] {w}" for w in leg.get("warnings") or [])
     if reorients:
@@ -1081,7 +1408,7 @@ def estimate_binding_dg(
         "quantity": "dG_bind (1 M standard state) = dG_solvent - dG_complex + dG_restraint - kT ln(sigma)",
         "sign_convention": "dG_bind < 0: binding is favourable",
         "dG_bind_kj_mol": dg, "dG_bind_error_kj_mol": err,
-        "dG_bind_kcal_mol": dg / _KJ_PER_KCAL, "dG_bind_error_kcal_mol": err / _KJ_PER_KCAL,
+        "dG_bind_kcal_mol": dg / _KJ_PER_KCAL, "dG_bind_error_kcal_mol": err / _KJ_PER_KCAL if err is not None else None,
         "terms_kj_mol": {"solvent_leg": leg_s["dG_kj_mol"], "complex_leg": leg_c["dG_kj_mol"],
                          "restraint_standard_state": dg_restraint, "ligand_symmetry": dg_symmetry},
         "temperature_kelvin": temperature, "ligand_symmetry_number": ligand_symmetry_number,
@@ -1109,8 +1436,7 @@ def estimate_binding_dg(
 
             record_study_log(
                 study_dir=study_dir, record_type="decision", phase="analysis",
-                decision=(f"estimate_binding_dg {ligand_name}: dG_bind = {dg / _KJ_PER_KCAL:+.2f} +/- "
-                          f"{err / _KJ_PER_KCAL:.2f} kcal/mol"),
+                decision=f"estimate_binding_dg {ligand_name}: dG_bind = {cycle_summary(dg, err)}",
                 reason="double decoupling: solvent leg - complex leg + analytic Boresch restraint term",
                 inputs=[str(Path(complex).resolve()), str(Path(solvent).resolve())], outputs=[str(out)],
                 metadata={"dG_bind_kj_mol": dg, "dG_bind_error_kj_mol": err, "job_dir": report["job_dir"], "node_id": node_id})
@@ -1123,7 +1449,7 @@ def estimate_binding_dg(
             job_dir, node_id, artifacts={"binding_dg": f"artifacts/{output_name}.json"},
             metadata={"analysis": BINDING_ANALYSIS, "ligand": ligand_name, "dG_bind_kj_mol": dg,
                       "dG_bind_error_kj_mol": err, "dG_bind_kcal_mol": dg / _KJ_PER_KCAL,
-                      "dG_bind_error_kcal_mol": err / _KJ_PER_KCAL, "terms_kj_mol": report["terms_kj_mol"],
+                      "dG_bind_error_kcal_mol": report["dG_bind_error_kcal_mol"], "terms_kj_mol": report["terms_kj_mol"],
                       "ligand_symmetry_number": ligand_symmetry_number,
                       "legs": {role: {"node_id": leg_nodes[role], "dG_kj_mol": leg["dG_kj_mol"],
                                       "dG_error_kj_mol": leg.get("dG_error_kj_mol")}

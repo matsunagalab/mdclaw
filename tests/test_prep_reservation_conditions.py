@@ -61,16 +61,19 @@ def test_missing_record_never_calls_producer_or_creates_node_directory(tmp_path)
     assert not (tmp_path / "nodes").exists()
 
 
-@pytest.mark.parametrize("value", ["alll", "", ["all", "none"], True])
-def test_invalid_fixed_water_choice_rejected_before_creation(tmp_path, value, capsys):
+@pytest.mark.parametrize("field,choices,value", [
+    *(("keep_waters", "metal-site", v) for v in ("alll", "", ["all", "none"], True, None)),
+    *(("solvent_type", "vacuum", v) for v in ("unknown", ["explicit", "implicit"], True, None)),
+])
+def test_invalid_fixed_water_choice_rejected_before_creation(tmp_path, field, choices, value, capsys):
     job = _zinc_study(tmp_path, "explicit")["job_dir"]
     index = Path(job, "progress.json")
     before = index.read_bytes()
     status, response = _cli(["create_node", "--job-dir", job, "--node-type", "prep",
                              "--parent-node-ids", "source_001", "--conditions",
-                             json.dumps({"keep_waters": value})], capsys)
+                             json.dumps({field: value})], capsys)
     assert status == 1 and response["code"] == "invalid_parameter_value"
-    assert "keep_waters" in response["next_action"] and "metal-site" in response["next_action"]
+    assert field in response["next_action"] and choices in response["next_action"]
     assert not Path(job, "nodes", "prep_002").exists()
     assert index.read_bytes() == before
 

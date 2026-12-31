@@ -15,6 +15,7 @@ import re
 import shlex
 import subprocess
 import uuid
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
@@ -34,9 +35,9 @@ from mdclaw._common import (
 from mdclaw.slurm import _base
 from mdclaw.slurm.config import validate_container_flags
 from mdclaw.slurm._base import _SUBMITTED_BATCH_JOB_RE
-from mdclaw.slurm.config import container_bind_error, ensure_gpu_passthrough, normalize_partition, resolve_container_runtime, resolve_container_source, uncontained_mdclaw_warning, _command_requests_gpu, _get_container_config, _get_policy, _is_partition_allowed, _load_cluster_config, _resolve_job_command, _validate_against_policy, _validate_sbatch_directive_values
+from mdclaw.slurm.config import container_bind_error, ensure_gpu_passthrough, normalize_partition, resolve_container_runtime, resolve_container_source, uncontained_mdclaw_warning, _get_container_config, _get_policy, _is_partition_allowed, _load_cluster_config, _resolve_job_command, _validate_against_policy, _validate_sbatch_directive_values
 from mdclaw.slurm.node_sync import _clear_slurm_submission_intent, _mark_slurm_submission_uncertain, _reserve_slurm_submission_on_node, _rollback_slurm_stamp_on_node, _stamp_slurm_on_node, _try_scancel_submitted_job, _validate_node_ready_for_slurm_submit, find_marked_job, sbatch_outcome_uncertain, submission_marker
-from mdclaw.slurm.sbatch import _generate_array_sbatch_script, _generate_sbatch_script
+from mdclaw.slurm.sbatch import _generate_array_sbatch_script, _generate_sbatch_script, write_submission_script
 from mdclaw.slurm.tracker import _append_job_record
 
 
@@ -308,7 +309,7 @@ def submit_job(
         result["warnings"].append(container_message)
     script_file = _script_file(script)
     preflight = submission_preflight(command, job_dir, node_id, time_limit=time_limit,
-                                     dependency=dependency, script_file=script_file)
+                                     dependency=dependency, script_file=script_file, gpu_allocated=bool(gpus or gres))
     if preflight["condition_preflight"] is not None:
         result["condition_preflight"] = preflight["condition_preflight"]
     if preflight["error"]:
@@ -363,7 +364,7 @@ def submit_job(
     # Auto-request a GPU when the run command asks for a GPU OpenMM platform
     # but no GPU resource was specified. Keeps --platform CUDA and --gpus in
     # sync so a CUDA run never silently lands on a CPU-only node.
-    if gpus == 0 and not gres and _command_requests_gpu(command):
+    if gpus == 0 and not gres and preflight["requests_gpu"]:
         gpus = 1
         result["warnings"].append(
             "Auto-set --gpus 1 because the run command requests a GPU platform "
@@ -500,9 +501,7 @@ def submit_job(
     )
 
     # Write the sbatch script
-    script_file = out_dir / f"{job_name}.sbatch"
-    script_file.write_text(sbatch_content)
-    script_file.chmod(0o755)
+    script_file = write_submission_script(out_dir, sbatch_content, submission_intent_id)
     result["script_file"] = str(script_file)
 
     if job_dir and node_id:
@@ -626,18 +625,44 @@ def _sbatch_error_detail(exc: Exception, timeout) -> str:
     return tail_for_agent(str(text)).strip()
 
 
+@dataclass
+class _SchedulerReply:
+    """Keep controller evidence in the scope responsible for registration."""
+
+    output: str | bytes | None = None
+    marker_job: str | None = None
+
+    def match(self):
+        output = self.output or ""
+        return _SUBMITTED_BATCH_JOB_RE.match(output.decode(errors="replace") if isinstance(output, bytes) else output)
+
+    @property
+    def job_id(self):
+        match = self.match()
+        if match:
+            return match.group(1)
+        parent = (self.marker_job or "").split("_", 1)[0]
+        return parent if parent.isdigit() else None
+
+
 def _submit_sbatch(script_file: Path, result: dict, timeout: int, intent: Optional[str],
-                   reserved: list[tuple[str, str]], *, group: bool = False) -> Optional[str]:
+                   reserved: list[tuple[str, str]], *, group: bool = False,
+                   reply: Optional[_SchedulerReply] = None) -> Optional[str]:
     """Resolve an sbatch reply for one scheduler request and all its node reservations.
 
     The job comment identifies the submission. The array index or MPS slot
     already stored under each node lock identifies the task within it.
     """
+    shared = reply is not None
+    if not shared:
+        reply = _SchedulerReply()
     try:
-        return _resolve_sbatch(script_file, result, timeout, intent, reserved, group)
+        return _resolve_sbatch(script_file, result, timeout, intent, reserved, group, reply)
     except BaseException as exc:
         # Interrupting the submitter (including a queue lookup) says
         # nothing about whether Slurm already accepted the script.
+        if shared and reply.job_id:
+            raise
         if intent and reserved and result.get("code") != "slurm_submit_uncertain":
             _retain_submission(result, reserved, intent, f"{type(exc).__name__}: {exc}")
             if isinstance(exc, OSError):
@@ -645,10 +670,10 @@ def _submit_sbatch(script_file: Path, result: dict, timeout: int, intent: Option
         raise
 
 
-def _resolve_sbatch(script_file, result, timeout, intent, reserved, group):
+def _resolve_sbatch(script_file, result, timeout, intent, reserved, group, reply):
     error = None
     try:
-        output = _base.run_command(["sbatch", str(script_file)], timeout=timeout).stdout
+        reply.output = _base.run_command(["sbatch", str(script_file)], timeout=timeout).stdout
     except (FileNotFoundError, PermissionError) as exc:
         # exec failed before sbatch could send the request.
         result["code"] = "slurm_submit_failed"
@@ -656,12 +681,8 @@ def _resolve_sbatch(script_file, result, timeout, intent, reserved, group):
         return None
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
         error = exc
-        output = exc.stdout
-    # The client can die after receiving a complete controller reply.
-    # TimeoutExpired carries bytes even when the client ran in text mode.
-    if isinstance(output, bytes):
-        output = output.decode(errors="replace")
-    match = _SUBMITTED_BATCH_JOB_RE.match(output or "")
+        reply.output = exc.stdout
+    match = reply.match()
     if match:
         if error:
             result["warnings"].append(f"sbatch reported job {match.group(1)} before exiting: {error}")
@@ -675,7 +696,7 @@ def _resolve_sbatch(script_file, result, timeout, intent, reserved, group):
             result["errors"].append(f"sbatch failed: {detail}")
             return None
     else:
-        detail = f"Could not parse sbatch output: {output}"
+        detail = f"Could not parse sbatch output: {reply.output}"
         if not intent:
             result["code"] = "slurm_submit_failed"
             result["errors"].append(detail)
@@ -683,14 +704,12 @@ def _resolve_sbatch(script_file, result, timeout, intent, reserved, group):
 
     # A worker may already be waiting. For a group, try one immediate
     # lookup, then let each task or check_job confirm its own identity.
-    found, _ = find_marked_job(submission_marker(intent), wait_seconds=0 if group else None)
-    if found:
-        parent = found.split("_", 1)[0]
-        if parent.isdigit():
-            result["warnings"].append(
-                f"sbatch answered '{detail}', but the queue holds job {parent} with this submission's marker."
-            )
-            return parent
+    reply.marker_job, _ = find_marked_job(submission_marker(intent), wait_seconds=0 if group else None)
+    if parent := reply.job_id:
+        result["warnings"].append(
+            f"sbatch answered '{detail}', but the queue holds job {parent} with this submission's marker."
+        )
+        return parent
 
     _retain_submission(result, reserved, intent, detail)
     return None
@@ -854,7 +873,8 @@ def submit_array_job(
 
     # Resolve job_dirs to absolute and check node.json existence
     normalized_tasks: list[dict] = []
-    task_errors = preflight_tasks(tasks, result, time_limit=time_limit, dependency=dependency)
+    task_errors, requests_gpu = preflight_tasks(tasks, result, time_limit=time_limit, dependency=dependency,
+                                               gpu_allocated=bool(gpus or gres))
     if task_errors:
         return {**result, **task_errors}
     dependency = result.get("dependency", dependency)
@@ -894,9 +914,7 @@ def submit_array_job(
     # Auto-request a GPU when any task command asks for a GPU OpenMM platform
     # but no GPU resource was specified. All array tasks share gpus/gres, so a
     # single GPU-platform task is enough to flip the whole array to --gpus 1.
-    if gpus == 0 and not gres and any(
-        _command_requests_gpu(t["command"]) for t in normalized_tasks
-    ):
+    if gpus == 0 and not gres and requests_gpu:
         gpus = 1
         result["warnings"].append(
             "Auto-set --gpus 1 because at least one task command requests a GPU "
@@ -1015,9 +1033,7 @@ def submit_array_job(
         container=container,
     )
 
-    script_file = out_dir / f"{job_name}.sbatch"
-    script_file.write_text(sbatch_content)
-    script_file.chmod(0o755)
+    script_file = write_submission_script(out_dir, sbatch_content, intent_id)
     result["script_file"] = str(script_file)
 
     last_idx = len(normalized_tasks) - 1
@@ -1164,50 +1180,66 @@ def submit_array_job(
 
 
 def preflight_tasks(tasks: list[dict], result: dict, *, time_limit: Optional[str],
-                    dependency: Optional[str]) -> Optional[dict]:
+                    dependency: Optional[str], mps: bool = False, gpu_allocated: bool = False
+                    ) -> tuple[Optional[dict], bool]:
     """Per-task pre-sbatch checks of an array or MPS submission; the refusal
     of the first task that fails (its message prefixed ``tasks[i]: ``), or
-    None. On success ``result`` carries each task's ``condition_preflight``
+    None, and whether any effective command requests a GPU. On success ``result`` carries each task's ``condition_preflight``
     and, when a queued parent's job was missing from ``dependency``, the
     widened ``dependency`` (one spec holds the whole job)."""
-    from mdclaw.slurm.preflight import submission_preflight
+    from mdclaw.slurm.dependency import dependency_preflight, with_parent_jobs
+    from mdclaw.slurm.preflight import task_preflight
     from mdclaw.slurm.script_check import find_placeholders, placeholder_error
 
     if dependency and find_placeholders(dependency):
-        return placeholder_error("dependency", find_placeholders(dependency))
-    state_cache: dict = {}
-    added: list[dict] = []
+        return placeholder_error("dependency", find_placeholders(dependency)), False
+    requests_gpu = False
+    by_dag: dict[str, dict[str, int]] = {}
+    views = {}
     for idx, task in enumerate(tasks):
         jd = Path(task["job_dir"]).resolve()
         nid = task["node_id"]
-        node_error = _validate_node_ready_for_slurm_submit(str(jd), nid)
-        if node_error:
-            node_error["message"] = f"tasks[{idx}]: {node_error.get('message', '')}"
-            return node_error
-        preflight = submission_preflight(str(task["command"]), str(jd), nid, time_limit=time_limit,
-                                         dependency=dependency, state_cache=state_cache,
-                                         field_name=f"tasks[{idx}].command")
+        members = task.get("batch_node_ids", [nid]) if mps else [nid]
+        for member in members:
+            node_error = _validate_node_ready_for_slurm_submit(str(jd), member)
+            if node_error:
+                node_error["message"] = f"tasks[{idx}]: {node_error.get('message', '')}"
+                return node_error, False
+            by_dag.setdefault(str(jd), {}).setdefault(member, idx)
+        preflight = task_preflight(str(task["command"]), str(jd), nid, time_limit=time_limit, views=views,
+                                   gpu_allocated=gpu_allocated, mps_members=members if mps else None,
+                                   field_name=f"tasks[{idx}].command")
         if preflight["condition_preflight"] is not None:
             result.setdefault("condition_preflight", []).append(
                 {"task_index": idx, **preflight["condition_preflight"]})
         if preflight["error"]:
             error = dict(preflight["error"])
             error["message"] = f"tasks[{idx}]: {error.get('message') or ''}"
-            return error
+            return error, False
+        requests_gpu |= preflight["requests_gpu"]
         result["warnings"].extend(f"tasks[{idx}]: {w}" for w in preflight["warnings"])
-        added.extend({"task_index": idx, **a} for a in preflight["dependency_added"])
-        dependency = preflight["dependency"]
+
+    # sbatch receives one condition. Resolve node identities within each
+    # DAG, checking the original condition against all of its members.
+    state_cache: dict = {}
+    added: list[dict] = []
+    for job_dir, indices in by_dag.items():
+        leader = next(iter(indices))
+        dep = dependency_preflight(job_dir, leader, dependency, state_cache=state_cache,
+                                   members=list(indices), task_indices=indices, array=not mps, views=views)
+        if dep["error"]:
+            error = dep["error"]
+            prefix = f"tasks[{dep['task_index']}]" if "task_index" in dep else "Shared dependency"
+            error["message"] = f"{prefix}: {error.get('message') or ''}"
+            return error, False
+        result["warnings"].extend(dep["warnings"])
+        added.extend(dep["added"])
     if added:
+        dependency = with_parent_jobs(dependency, added)
         result["dependency_added"] = added
     if dependency:
-        from mdclaw.slurm.dependency import unsatisfiable_without_node
-
-        if not added:
-            error = unsatisfiable_without_node(dependency, state_cache)
-            if error:
-                return error
         result["dependency"] = dependency
-    return None
+    return None, requests_gpu
 
 
 def tasks_path_error(tasks: list[dict], out_dir: Path) -> Optional[dict]:

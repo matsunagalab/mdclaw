@@ -538,6 +538,8 @@ def _apply_phosphorylation_to_pdb(
     in_path: Path,
     out_path: Path,
     sites: list[dict],
+    *,
+    content: bytes | None = None,
 ) -> dict:
     """Rename target residues to SEP/TPO/PTR and strip hydroxyl hydrogens.
 
@@ -551,6 +553,11 @@ def _apply_phosphorylation_to_pdb(
                   expected source residue for the requested target
         not_found: list of sites whose (chain, resnum) was not found in the PDB
     """
+    from io import StringIO
+
+    # All passes use the same bytes as the identity check.
+    text = (content if content is not None else in_path.read_bytes()).decode()
+
     # Resolve sites to chain-BLOCK indices (0-based position of each chain run
     # in file order). merge writes chains in topology order as contiguous
     # blocks, so block index == topology_chain_index — this lets >62-chain
@@ -561,7 +568,7 @@ def _apply_phosphorylation_to_pdb(
     # reported as ``ambiguous`` rather than silently applied to the first match.
     blocks: list[str] = []
     _prev_c: Optional[str] = None
-    with in_path.open() as fin:
+    with StringIO(text, newline=None) as fin:
         for line in fin:
             if not line.startswith(("ATOM  ", "HETATM")):
                 continue
@@ -601,7 +608,7 @@ def _apply_phosphorylation_to_pdb(
     site_geometry: dict[tuple, dict[str, tuple[float, float, float]]] = {}
     blk = -1
     _prev_c = None
-    with in_path.open() as fin:
+    with StringIO(text, newline=None) as fin:
         for line in fin:
             if not line.startswith(("ATOM  ", "HETATM")):
                 continue
@@ -671,14 +678,13 @@ def _apply_phosphorylation_to_pdb(
 
     blk = -1
     _prev_c = None
-    from io import StringIO
 
     from mdclaw.sidechain_packer import _renumber_pdb_lines
 
     # Assign serials once the complete stream is known, including later chains,
     # heterogens and TER. Blank serial fields identify newly generated atoms.
     fout = StringIO()
-    with in_path.open() as fin:
+    with StringIO(text, newline=None) as fin:
         for line in fin:
             if line.startswith(("ATOM  ", "HETATM")):
                 chain = line[21:22].strip()
@@ -980,13 +986,21 @@ def phosphorylate_residues(
         result["errors"].append(f"Input PDB file not found: {pdb_file}")
         return result
 
-    from mdclaw.structure.crystal_waters import derive_water_record, prepared_water_record, variant_output_path
+    from mdclaw.structure.crystal_waters import prepared_water_record, variant_output_path
 
     water_record = prepared_water_record(pdb_path, job_dir, node_id)
     if "refusal" in water_record:
         from mdclaw._node import fail_node_from_result
 
         return fail_node_from_result(job_dir, node_id, water_record["refusal"])
+
+    from mdclaw.structure.derived_identity import IDENTITY_ERRORS, identity_failure, parent_identity, publish_edit
+
+    try:
+        content = pdb_path.read_bytes()
+        identity = parent_identity(pdb_path, job_dir, node_id, content)
+    except IDENTITY_ERRORS as exc:
+        return identity_failure(result, job_dir, node_id, exc)
 
     _node_mode = bool(job_dir and node_id)
     if _node_mode:
@@ -1005,7 +1019,7 @@ def phosphorylate_residues(
 
     try:
         edit_result = _apply_phosphorylation_to_pdb(
-            pdb_path, output_path, resolved_sites
+            pdb_path, output_path, resolved_sites, content=content
         )
     except ValueError as exc:
         result["errors"].append(f"Cannot write phosphorylated PDB: {exc}")
@@ -1083,11 +1097,14 @@ def phosphorylate_residues(
             fail_node(job_dir, node_id, errors=result["errors"])
         return result
 
+    try:
+        edit_artifacts = publish_edit(identity, output_path, result, water_record, node_id)
+    except IDENTITY_ERRORS as exc:
+        return identity_failure(result, job_dir, node_id, exc, output=output_path)
+
     result["success"] = True
     result["output_dir"] = str(base_dir)
     result["output_path"] = str(output_path)
-    water_artifacts = derive_water_record(
-        result, water_record, output_path, base_dir, node_id=node_id)
     result["applied_sites"] = edit_result["applied"]
     logger.info(
         "Phosphorylation applied: %s sites -> %s",
@@ -1111,12 +1128,12 @@ def phosphorylate_residues(
         complete_node(
             job_dir, node_id,
             artifacts={
-                **water_artifacts,
+                **edit_artifacts,
                 "merged_pdb": rel_out,
                 "phosphorylated_pdb": rel_out,
             },
             metadata={
-                **({"crystal_waters": result["crystal_waters"]} if water_artifacts else {}),
+                **({"crystal_waters": result["crystal_waters"]} if "crystal_waters" in edit_artifacts else {}),
                 "name": name,
                 "phosphorylation_source_pdb": str(pdb_path),
                 "ptm_residues": ptm_residues_meta,

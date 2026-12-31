@@ -89,6 +89,9 @@ def _tasks(tmp_path, kind):
     if kind == "mps":
         follower = create_node(jobs[0], "prod")["node_id"]
         tasks[0]["batch_node_ids"] = ["prod_001", follower]
+        tasks[0]["command"] = (
+            f"mdclaw run_segment_batch --job-dir {jobs[0]} --node-ids prod_001 {follower} --platform CUDA"
+        )
         nodes.append((jobs[0], follower))
     return tasks, nodes
 
@@ -243,8 +246,9 @@ def test_adopted_mps_preserves_wrapper_evidence_for_silent_slot(tmp_path, monkey
     result = submit_mps_job(tasks=tasks, output_dir=str(tmp_path))
     assert result["code"] == "slurm_submit_uncertain"
     slurm.queue = f"88888|{slurm.marker()}\n"
-    for node in nodes[:2]:
-        assert node_sync.settle_uncertain_submission(*node)["outcome"] == "adopted"
+    assert node_sync.settle_uncertain_submission(*nodes[0])["outcome"] == "adopted"
+    assert all(read_node(*target)["metadata"]["slurm_job_id"] == "88888" for target in nodes[:2])
+    assert node_sync.settle_uncertain_submission(*nodes[1])["outcome"] == "settled"
     records = _find_records_by_job_id("88888")
     for stream in ("stdout", "stderr"):
         key = f"{stream}_log"
@@ -257,3 +261,30 @@ def test_adopted_mps_preserves_wrapper_evidence_for_silent_slot(tmp_path, monkey
         for (job, node), expected in zip(nodes, ("slot zero", "wrapper")):
             evidence = Path(job, "nodes", node, "artifacts", "failure", "latest", f"{stream}_tail.txt")
             assert evidence.read_text().strip() == f"{expected} {stream}"
+
+
+def test_terminal_job_id_check_releases_only_its_packed_followers(tmp_path, monkeypatch):
+    from mdclaw.slurm.monitor import check_job
+
+    tasks, nodes = _tasks(tmp_path, "mps")
+    slurm = _Slurm(None)
+    monkeypatch.setattr("mdclaw.slurm._base.run_command", slurm)
+
+    def interrupt(*args, **kwargs):
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as patch:
+        patch.setattr("mdclaw.slurm.mps._clear_slurm_submission_intent", interrupt)
+        with pytest.raises(KeyboardInterrupt):
+            submit_mps_job(tasks=tasks, output_dir=str(tmp_path))
+    # The tracker survived, but the submitter never released the follower.
+    before = read_node(*nodes[2])
+    assert before["metadata"]["slurm_submission_intent_id"]
+    assert node_sync._sync_slurm_state_to_node(*nodes[0], "FAILED", slurm_job_id="99999")
+    assert read_node(*nodes[2]) == before
+    slurm.states["141980"] = "TIMEOUT"
+    assert check_job(job_id="141980")["state"] == "TIMEOUT"
+    assert read_node(*nodes[0])["status"] == "failed"
+    follower = read_node(*nodes[2])
+    assert follower["status"] == "pending"
+    assert "slurm_submission_intent_id" not in follower["metadata"]

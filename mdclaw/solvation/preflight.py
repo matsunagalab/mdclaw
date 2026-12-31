@@ -97,14 +97,23 @@ class SolutePositions:
     the unselected alternate positions. Most inputs need no extra file.
     """
 
-    def __init__(self, source: Path, *, custom_xml: bool = False):
-        from mdclaw.structure.source_io import select_pdb_ion_positions, select_pdb_water_positions
+    def __init__(self, source: Path, *, custom_xml: bool = False, topology: bool = False,
+                 content: bytes | None = None):
+        from mdclaw.solvation.pdb_identity import project_topology_chains, project_water_bond_names
+        from mdclaw.structure.source_io import (
+            SelectedWaters, select_pdb_ion_positions, select_pdb_water_positions,
+        )
 
         self.source = source
-        lines = source.read_text(errors="replace").splitlines(keepends=True)
+        lines = (content if content is not None else source.read_bytes()).decode(errors="replace").splitlines(True)
         ions = select_pdb_ion_positions(lines, custom_xml=custom_xml)
-        waters = select_pdb_water_positions(lines)
-        self.selected = "".join(lines) if ions or waters else None
+        waters, blocks = select_pdb_water_positions(lines)
+        self.chain_map = project_topology_chains(lines) if topology else {}
+        bonds = False
+        if topology:
+            self.waters = SelectedWaters.from_blocks(lines, blocks)
+            bonds = project_water_bond_names(lines, blocks)
+        self.selected = "".join(lines) if ions or waters or self.chain_map or bonds else None
 
     @contextmanager
     def path(self):
@@ -115,6 +124,22 @@ class SolutePositions:
             path = Path(directory) / self.source.name
             path.write_text(self.selected)
             yield path
+
+
+def topology_positions(source: Path, *, xml_requests: Optional[dict] = None):
+    """Validate original declarations, then select and project one loader input."""
+    from mdclaw._common import create_validation_error
+    from mdclaw.amber.content_detection import validate_pdb_ion_identities
+
+    refusal = validate_pdb_ion_identities(source, xml_requests=xml_requests)
+    if refusal:
+        return None, refusal
+    try:
+        return SolutePositions(source, custom_xml=xml_requests is not None, topology=True), None
+    except ValueError as exc:
+        refusal = create_validation_error("pdb_file", str(exc), code="invalid_parameter_value")
+        refusal["next_action"] = "Use distinct single-character chain IDs and check the PDB site assignments."
+        return None, refusal
 
 
 def declared_water_model(job_dir: Optional[str], node_id: Optional[str]) -> Optional[str]:
@@ -203,6 +228,8 @@ def _packmol_table_charge(packmol_pdb: Path) -> float:
     number (unique in the Packmol-facing copy), by the first three characters
     of its name; ``DUM`` atoms are skipped.
     """
+    from mdclaw.structure.source_io import pdb_residue_key
+
     charge = 0.0
     track: Optional[str] = None
     for line in packmol_pdb.read_text(encoding="utf-8", errors="ignore").splitlines():
@@ -210,8 +237,8 @@ def _packmol_table_charge(packmol_pdb: Path) -> float:
             continue
         if line[17:20].strip() == "DUM":
             continue
-        resname = line[17:21].strip().ljust(4)[:3].strip()
-        resseq = line[22:26].strip()
+        _, resseq, _, name = pdb_residue_key(line)
+        resname = name[:3]
         if resname in PACKMOL_MEMGEN_RESIDUE_CHARGES and track != resseq:
             charge += PACKMOL_MEMGEN_RESIDUE_CHARGES[resname]
             track = resseq

@@ -49,8 +49,21 @@ def test_progress_loader_does_not_reinitialize_on_a_transient_miss(tmp_path, mon
         raise AssertionError("init_progress_v3 must not run for a file that is only hidden for a moment")
 
     monkeypatch.setattr(progress_module, "init_progress_v3", boom)
-    with patch.object(Path, "read_text", side_effect=[FileNotFoundError(path), TEXT]):
+    # Only the index is briefly absent. Keep the real filesystem for
+    # independent scheme records and subsequent consistency reads.
+    original = Path.read_text
+    missed = False
+
+    def miss_index_once(target, *args, **kwargs):
+        nonlocal missed
+        if target == path and not missed:
+            missed = True
+            raise FileNotFoundError(path)
+        return original(target, *args, **kwargs)
+
+    with patch.object(Path, "read_text", miss_index_once):
         data = _load_progress_v3(path, create_if_missing=True)
+    assert missed
     assert data["nodes"] == {"a": {"status": "completed"}}
     with patch.object(Path, "read_text", side_effect=FileNotFoundError(path)):
         assert _load_progress_v3(path) is None
@@ -67,3 +80,38 @@ def test_read_node_retries_then_reports_a_missing_node(tmp_path):
         assert read_node(str(tmp_path), "prod_001")["status"] == "pending"
     with pytest.raises(FileNotFoundError):
         read_node(str(tmp_path), "prod_404")
+
+
+@pytest.mark.parametrize("outcome", ["registry", "transient", "absent"])
+def test_optional_reads_release_the_callers_resources(tmp_path, outcome):
+    import gc
+    import weakref
+
+    class Resource:
+        pass
+
+    path = tmp_path / "progress.json"
+    path.write_text(TEXT)
+
+    def read():
+        owned = Resource()
+        if outcome == "registry":
+            assert _load_progress_v3(path)["nodes"]["a"]["status"] == "completed"
+        elif outcome == "absent":
+            assert _load_json_settled(tmp_path / "missing.json", attempts=1) is None
+        else:
+            arriving = tmp_path / "arriving.json"
+            # Publish between reads. Pre-creating an exception in a mock
+            # would itself keep a reference to the traceback being tested.
+            with patch.object(io_module.time, "sleep", lambda _: arriving.write_text(TEXT)):
+                assert _load_json_settled(arriving) == json.loads(TEXT)
+        return weakref.ref(owned)
+
+    enabled = gc.isenabled()
+    gc.disable()
+    try:
+        ref = read()
+        assert ref() is None
+    finally:
+        if enabled:
+            gc.enable()

@@ -224,3 +224,125 @@ class TestSolvatedChargeChangingBuild:
         # D -> A needs a Cl-; a box neutralised with Na+ only has none to copy.
         res = build_hybrid_system(**self._solvated(tmp_path, 0.0), output_dir=str(tmp_path / "out"))
         assert res["success"] is False and res["code"] == "fep_coion_parameters_unavailable"
+
+
+@pytest.mark.parametrize("ligand_name", ["OPC", "LIG"])
+@pytest.mark.parametrize("image", [0, 1])
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("water", ["HOH", "OPC", "TIP3", None])
+def test_coion_selection_preserves_same_named_solutes(ligand_name, image, reverse, water):
+    """Work across a box seam and check the particles that actually change."""
+    top = app.Topology()
+    chain = top.addChain("A")
+    system = openmm.System()
+    nb = openmm.NonbondedForce()
+    system.addForce(nb)
+    xyz = []
+
+    def add(name, atoms):
+        residue = top.addResidue(name, chain)
+        for element, x, y, q in atoms:
+            top.addAtom(element or "EP", app.Element.getBySymbol(element) if element else None, residue)
+            xyz.append([x, y, 0])
+            system.addParticle(12 if element else 0)
+            nb.addParticle(q, .3, .1 if element else 0.)
+        return [a.index for a in residue.atoms()]
+
+    site = add("ALA", [("C", .05, 0, 0), ("N", -.05 + 6*image, 0, 0)])
+    components = [(ligand_name, [("C", 2.68, 0, .3), ("O", 2.8, 0, -.3)])]
+    if water:
+        atoms = [("O", 0, 1.8, -.8), ("H", .09, 1.8, .4), ("H", 0, 1.89, .4)]
+        if water == "OPC":
+            atoms.append((None, .01, 1.81, 0.))
+        components.append((water, atoms))
+    groups = [add(*component) for component in components[::(-1 if reverse else 1)]]
+    add("CL", [("Cl", 4.5, 0, -1)])
+    args = top, system, np.array(xyz), np.eye(3)*6, site, 1.
+    if not water:
+        with pytest.raises(CoIonError) as error:
+            plan_coalchemical_ions(*args)
+        assert error.value.code == "fep_coion_unsupported"
+        return
+    ligand, solvent = groups[::-1] if reverse else groups
+    before = [nb.getParticleParameters(i) for i in ligand]
+    plan = plan_coalchemical_ions(*args)
+    # A water clear of the mutation site but too close to the ligand.
+    near = args[2].copy()
+    near[solvent] += [2.3, -1.8, 0]
+    with pytest.raises(CoIonError) as error:
+        plan_coalchemical_ions(top, system, near, args[3], site, 1.)
+    assert error.value.code == "fep_coion_box_too_small"
+    apply_coion_to_endstate(system, plan)
+    assert before == [nb.getParticleParameters(i) for i in ligand]
+    assert plan.atoms == set(solvent)
+
+
+@pytest.mark.parametrize("name", ["WAT", "HOH", "OPC", "DOD"])
+def test_water_isotope_does_not_change_coion_selection(name):
+    top, system, positions, box = _box(spacing=1.)
+    reference = plan_coalchemical_ions(top, system, positions, box, [0, 1], 1.)
+    for residue in top.residues():
+        if residue.name == "HOH":
+            residue.name = name
+            for atom in residue.atoms():
+                if atom.element == app.element.hydrogen:
+                    atom.element = app.element.deuterium
+    selected = plan_coalchemical_ions(top, system, positions, box, [0, 1], 1.)
+    assert selected.atoms == reference.atoms
+
+
+@pytest.mark.parametrize("alias", ["T5P", "OPC"])
+@pytest.mark.parametrize("charges", [(-1.4, .4), (-.4, .4), (-1.8, .4, .4)])
+def test_only_complete_neutral_water_can_supply_the_charge_correction(alias, charges):
+    top, system, positions, box = _box(spacing=1.)
+    nb = system.getForce(0)
+    reference = plan_coalchemical_ions(top, system, positions, box, [0, 1], 1.)
+    # Put the invalid candidate farther from the site than any grid water.
+    residue = top.addResidue(alias, top.addChain())
+    for symbol, q in zip(("O", "H", "H"), charges):
+        top.addAtom(symbol, app.Element.getBySymbol(symbol), residue)
+        system.addParticle(12.)
+        nb.addParticle(q, .3, .1)
+    xyz = np.concatenate([positions, [[3.95, 3.95, 3.95]] * len(charges)])
+    selected = plan_coalchemical_ions(top, system, xyz, box, [0, 1], 1., min_ion_distance_nm=0.)
+    assert selected.atoms.isdisjoint({a.index for a in residue.atoms()})
+    assert selected.ion_element == reference.ion_element
+    before = sum(nb.getParticleParameters(i)[0]._value for i in range(system.getNumParticles()))
+    apply_coion_to_endstate(system, selected)
+    after = sum(nb.getParticleParameters(i)[0]._value for i in range(system.getNumParticles()))
+    assert after - before == pytest.approx(-1.)
+
+
+def _water_candidates(points, image=0):
+    top, system, pos, _ = _box(spacing=1., ions=("Cl",))
+    box = np.eye(3) * 7.2
+    pos[:2] = [[.2, 1., 1.925], [.2, 1., 2.075]]
+    pos[-1] = [.2, 2.5, 2.]
+    waters = [list(r.atoms()) for r in top.residues() if r.name == "HOH"]
+    for i, atoms in enumerate(waters):
+        xyz = points[i] if i < len(points) else [.3, 1., 2.]
+        indices = [a.index for a in atoms]
+        pos[indices] += np.array(xyz) - pos[indices[0]] + image * box[i % 3]
+    return (top, system, pos, box, [0, 1]), [atoms[0].index for atoms in waters]
+
+
+@pytest.mark.parametrize("order", ["ABC", "ACB", "BAC", "BCA", "CAB", "CBA"])
+@pytest.mark.parametrize("image", [0, 1])
+def test_two_waters_are_selected_as_a_feasible_pair(order, image):
+    # All three are at 2 nm. Only B and C are 1 nm apart or more.
+    points = {"A": [2.2, 1., 2.], "B": [2.12, 1.56, 2.], "C": [2.12, .44, 2.]}
+    args, oxygens = _water_candidates([points[x] for x in order], image)
+    plan = plan_coalchemical_ions(*args, 2.)
+    assert {w["oxygen"] for w in plan.waters} == {oxygens[order.index(x)] for x in "BC"}
+    with pytest.raises(CoIonError) as err:
+        plan_coalchemical_ions(*args, 2., min_solute_distance_nm=1.2)
+    assert err.value.code == "fep_coion_box_too_small"
+
+
+def test_double_charge_keeps_the_farthest_water_when_it_has_a_partner():
+    # B and C form a pair before D is considered. A is farther
+    # from the site than either of them and can pair with D.
+    xyz = [[2.3, 1., 2.], [2.12, 1.56, 2.], [2.12, .44, 2.], [5.5, 1., 2.]]
+    args, oxygens = _water_candidates(xyz)
+    plan = plan_coalchemical_ions(*args, 2.)
+    assert [w["oxygen"] for w in plan.waters] == [oxygens[0], oxygens[3]]

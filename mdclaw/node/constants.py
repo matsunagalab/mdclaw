@@ -6,6 +6,8 @@ import re
 
 logger = logging.getLogger(__name__)
 
+# Owned by setup_rounds and close_rounds, never by generic job summaries.
+SAMPLING_SCHEMES = "sampling_schemes"
 
 NODE_TYPES = frozenset({
     "source", "prep", "solv", "topo", "min", "eq", "prod", "fep", "analyze",

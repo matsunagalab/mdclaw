@@ -14,23 +14,101 @@ nodes the driver retries — never phantoms. Segments a task did not reach stay
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from mdclaw._common import setup_logger
 from mdclaw.node.io import _read_node_json
-from mdclaw.node.lifecycle import NodeAlreadyRunningError, NodeSealedError, _node_reservation
+from mdclaw.node.lifecycle import NodeAlreadyRunningError, NodeSealedError, SchemeClosedError, _node_reservation
 from mdclaw.rounds.scheme import (
+    SEGMENT_ID_RE,
     RoundsError,
     _error,
     read_scheme,
     resolve_tool,
     scheme_segment_temperature,
-    segment_scheme_metadata,
     stage_takes_temperature,
 )
 
 logger = setup_logger(__name__)
+
+
+def _check_legacy_worker(job_dir: str, leader: str) -> None:
+    """Distinguish an older MPS wrapper from an interactive allocation.
+
+    New wrappers pass their slot directly to the claim under node.lock.
+    For a slotless worker, a tracker record can disprove a manual launch,
+    but never grants ownership. Only the node can grant that.
+    """
+    from mdclaw.node.lifecycle import cleared_slurm_job_ids
+    from mdclaw.node.owner import slurm_execution_id
+    from mdclaw.rounds.scheme import _read_progress
+    from mdclaw.slurm.tracker import _find_records_by_job_id
+
+    worker = slurm_execution_id()
+    if not worker or os.environ.get("MDCLAW_MPS_SLOT"):
+        return
+    task = (_read_node_json(job_dir, leader) or {}).get("metadata") or {}
+    if task.get("slurm_mps_slot") is not None and task.get("slurm_job_id") == worker:
+        return  # The locked claim checks this worker against the actual grant.
+    try:
+        records = _find_records_by_job_id(worker, job_dir=job_dir)
+    except (OSError, ValueError) as exc:
+        raise RoundsError(code="rounds_batch_invalid", message=f"Cannot verify batch for job {worker}: {exc}") from exc
+    if any(r.get("mps_slot") is not None for r in records):
+        raise RoundsError(code="rounds_batch_invalid", message=f"Job {worker} has no batch led by {leader} here.")
+    # A missing tracker is inconclusive. Only a slotless, apparently
+    # interactive launch needs this scan. Registered tasks do not pay it.
+    for node_id in _read_progress(job_dir)["nodes"]:
+        node = _read_node_json(job_dir, node_id)
+        if node is None:
+            raise RoundsError(code="rounds_batch_invalid", message=f"Cannot verify the grant of {node_id}.")
+        meta = node.get("metadata") or {}
+        if worker in cleared_slurm_job_ids(meta):
+            raise RoundsError(code="node_already_running", message=f"Job {worker} has been released from {node_id}.")
+        if meta.get("slurm_job_id") == worker and meta.get("slurm_mps_slot") is not None:
+            raise RoundsError(code="rounds_batch_invalid", message=f"{leader} is not a leader for MPS job {worker}.")
+
+
+def _batch_temperatures(job_dir: str, members: dict[str, dict], stage_tool: str, fn: Callable,
+                        requested: Optional[float]) -> dict[str, float]:
+    """Resolve the entire batch before its first claim, including explicit MPS arguments."""
+    required: dict[str, bool] = {}
+    for node_id, meta in members.items():
+        name = meta.get("scheme_id")
+        match = SEGMENT_ID_RE.fullmatch(node_id)
+        if not isinstance(name, str) or not name or (match and match["scheme"] != name):
+            raise RoundsError("rounds_batch_invalid", f"{node_id}: missing or inconsistent scheme_id")
+        # Independent prod nodes can carry just a segment label. A planned
+        # walker always requires its registration, even alongside such a node.
+        planned = bool(match) or any(key in meta for key in ("round", "replica"))
+        required[name] = required.get(name, False) or planned
+
+    temperatures = {}
+    takes_temperature = stage_takes_temperature(stage_tool, fn)
+    for name, planned in required.items():
+        try:
+            spec = read_scheme(job_dir, name)
+        except RoundsError as exc:
+            if not planned and exc.code == "rounds_scheme_missing":
+                continue
+            raise
+        except (ValueError, OSError) as exc:
+            raise RoundsError("rounds_job_invalid", f"Cannot read scheme {name!r}: {exc}") from exc
+        if isinstance(spec.get("closed"), dict):
+            raise RoundsError("rounds_scheme_closed", f"Scheme {name!r} is closed.")
+        if spec.get("stage_tool") != stage_tool:
+            raise RoundsError("rounds_batch_invalid", f"Stage tool {stage_tool!r} differs from scheme {name!r}.")
+        temperature = scheme_segment_temperature(spec, fn)
+        if takes_temperature != (temperature is not None):
+            raise RoundsError("rounds_scheme_invalid", f"Cannot resolve the temperature of scheme {name!r}.")
+        if requested is not None and requested != temperature:
+            raise RoundsError("rounds_batch_invalid",
+                              f"Requested {requested!r} K conflicts with scheme {name!r} ({temperature!r} K).")
+        if temperature is not None:
+            temperatures[name] = temperature
+    return temperatures
 
 
 def run_segment_batch(
@@ -47,9 +125,9 @@ def run_segment_batch(
     --mps-segments-per-task k`` (one MPS task, ``k`` segments); it can also
     run by hand. Each segment is run by ``stage_tool`` with the scheme's
     ``stage_args``, its own recorded seed, and ``platform`` /
-    ``device_index`` when given; without ``temperature_kelvin`` in
-    ``stage_args`` it runs at its scheme's segment temperature (what
-    ``run_rounds`` passes); the node carries an owner record with a
+    ``device_index`` when given. Each segment runs at its scheme's
+    temperature. An explicit temperature must agree with every active
+    scheme before any segment starts. The node carries an owner record with a
     heartbeat while it runs. The driver retries individual failures and
     resubmits pending segments. Loss of the task's execution rights stops
     the batch before another segment is started.
@@ -72,6 +150,8 @@ def run_segment_batch(
     try:
         if not isinstance(node_ids, list) or not node_ids or not all(isinstance(n, str) and n for n in node_ids):
             raise RoundsError(code="rounds_batch_invalid", message="node_ids must be a non-empty list of node ids")
+        if len(set(node_ids)) != len(node_ids):
+            raise RoundsError(code="rounds_batch_invalid", message="Each batch segment must be unique")
         if stage_args is None:
             stage_args = {}
         elif isinstance(stage_args, str):
@@ -84,14 +164,18 @@ def run_segment_batch(
         if not Path(job_dir).is_dir():
             raise RoundsError(code="rounds_job_dir_unreachable",
                               message=f"job_dir {job_dir} does not exist from this process")
+        _check_legacy_worker(job_dir, node_ids[0])
+        members = {}
         for node_id in node_ids:
             node = _read_node_json(job_dir, node_id)
             if node is None:
                 raise RoundsError(code="rounds_batch_invalid", message=f"{node_id}: no such node in {job_dir}")
-            meta = segment_scheme_metadata(job_dir, node_id)
-            if meta.get("role") != "segment":
+            meta = (node.get("metadata") or {}).get("scheme")
+            if not isinstance(meta, dict) or meta.get("role") != "segment":
                 raise RoundsError(code="rounds_batch_invalid",
                                   message=f"{node_id} is not a segment of a rounds scheme (metadata.scheme.role)")
+            if node.get("status") in ("pending", "queued", "running"):
+                members[node_id] = meta
         try:
             fn, _ = resolve_tool(stage_tool)
         except RoundsError:
@@ -101,54 +185,43 @@ def run_segment_batch(
     except RoundsError as exc:
         return _error(exc, job_dir=job_dir, node_ids=node_ids)
 
-    from mdclaw._node import fail_node
+    from mdclaw.rounds.driver import _seal_failure
 
     jd = str(Path(job_dir).resolve())
+    batch = tuple(node_ids)
     results: list[dict] = []
     counts = {"completed": 0, "failed": 0, "refused": 0, "skipped": 0}
-    # The driver puts the scheme's segment temperature in stage_args; a batch
-    # run by hand with the scheme's bare stage_args gets it here, so its
-    # segments run where the scheme's other segments do (see
-    # scheme_segment_temperature).
-    temperatures: dict[str, Optional[float]] = {}
-    takes_temperature = stage_takes_temperature(stage_tool, fn)
-
-    def _segment_temperature(scheme_id: str) -> Optional[float]:
-        if not takes_temperature:
-            return None
-        if scheme_id not in temperatures:
-            try:
-                temperatures[scheme_id] = scheme_segment_temperature(read_scheme(jd, scheme_id), fn)
-            except RoundsError:
-                temperatures[scheme_id] = None
-        return temperatures[scheme_id]
+    try:
+        temperatures = _batch_temperatures(jd, members, stage_tool, fn, stage_args.get("temperature_kelvin"))
+    except RoundsError as exc:
+        return _error(exc, job_dir=jd, node_ids=node_ids, results=results, **counts,
+                      next_action="Use inspect_rounds to check each scheme. Retry only open schemes with run_rounds.")
 
     for node_id in node_ids:
         status = (_read_node_json(jd, node_id) or {}).get("status")
-        if status not in ("pending", "queued", "running"):
+        if node_id not in members or status not in ("pending", "queued", "running"):
             # Completed or sealed by another run (a resubmission after a
             # partial batch). A running leader needs an ownership check:
             # the scheduler may have reported RUNNING before task launch.
             results.append({"node_id": node_id, "status": status, "code": "batch_segment_skipped"})
             counts["skipped"] += 1
             continue
-        meta = segment_scheme_metadata(jd, node_id)
-        scheme_id = str(meta.get("scheme_id") or "")
+        meta = members[node_id]
         kwargs: dict[str, Any] = dict(stage_args)
         kwargs.pop("platform", None)
         kwargs.pop("device_index", None)
         kwargs.update(job_dir=jd, node_id=node_id, random_seed=meta.get("random_seed"))
-        if kwargs.get("temperature_kelvin") is None and scheme_id:
-            temperature = _segment_temperature(scheme_id)
-            if temperature is not None:
-                kwargs["temperature_kelvin"] = temperature
+        if meta["scheme_id"] in temperatures:
+            kwargs["temperature_kelvin"] = temperatures[meta["scheme_id"]]
+        elif kwargs.get("temperature_kelvin") is None:
+            kwargs.pop("temperature_kelvin", None)
         if platform:
             kwargs["platform"] = platform
         if device_index:
             kwargs["device_index"] = device_index
         logger.info("rounds batch: %s <- %s", node_id, stage_tool)
         try:
-            with _node_reservation(jd, node_id, mps_task=node_ids[0]):
+            with _node_reservation(jd, node_id, mps_batch=batch):
                 try:
                     result = fn(**kwargs)
                 except (NodeAlreadyRunningError, NodeSealedError):
@@ -156,12 +229,26 @@ def run_segment_batch(
                 except Exception as exc:  # noqa: BLE001 - isolate individual stage failures
                     logger.error("rounds batch: %s raised %s: %s", node_id, type(exc).__name__, exc)
                     result = {"success": False, "code": "unhandled_exception", "message": f"{type(exc).__name__}: {exc}"}
+                except BaseException as exc:
+                    if (_read_node_json(jd, node_id) or {}).get("status") == "running":
+                        try:
+                            _seal_failure(jd, node_id, str(exc) or type(exc).__name__, code="unhandled_exception")
+                        except Exception:
+                            logger.exception("Could not seal interrupted segment %s", node_id)
+                    raise
                 if not isinstance(result, dict):
                     result = {"success": False, "code": "unhandled_exception",
                               "message": f"tool returned {type(result).__name__}, not a result dict"}
                 if (_read_node_json(jd, node_id) or {}).get("status") == "running":
-                    fail_node(jd, node_id, errors=[result.get("message") or "stage tool exited without sealing the node"],
-                              code=result.get("code"))
+                    _seal_failure(jd, node_id, result.get("message") or "stage tool exited without sealing the node",
+                                  code=result.get("code"))
+        except RoundsError as exc:
+            return _error(exc, job_dir=jd, node_ids=node_ids, results=results, **counts,
+                          next_action="Restore access to the node files and resume with run_rounds.")
+        except SchemeClosedError as exc:
+            return _error(RoundsError(code="rounds_scheme_closed", message=str(exc)), job_dir=jd,
+                          node_ids=node_ids, results=results, **counts,
+                          next_action="Inspect the closed scheme with inspect_rounds and analyze the completed segments.")
         except (NodeAlreadyRunningError, NodeSealedError) as exc:
             code = "node_already_running" if isinstance(exc, NodeAlreadyRunningError) else "node_terminal"
             return _error(RoundsError(code=code, message=str(exc)), job_dir=jd, node_ids=node_ids,

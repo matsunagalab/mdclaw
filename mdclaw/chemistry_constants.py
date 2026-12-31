@@ -114,7 +114,7 @@ def water_resnames() -> frozenset[str]:
     return frozenset(names)
 
 
-def is_water_residue(name: str, elements) -> bool:
+def is_water_residue(name: str, elements, *, allow_fragment: bool = False) -> bool:
     """Recognise OpenMM solvent aliases without treating a same-named ligand as water.
 
     Deposits may contain alternate oxygen positions, deuterium or extra sites.
@@ -126,7 +126,9 @@ def is_water_residue(name: str, elements) -> bool:
     if name not in water_resnames():
         return False
     symbols = {element.upper() for element in elements}
-    return "O" in symbols and symbols <= {"O", "H", "D", "M", "EP", "LP", "MW", "X", ""}
+    # Only site assembly accepts companion-only runs. A complete alias
+    # always needs an oxygen, even when every companion is water-like.
+    return (allow_fragment or "O" in symbols) and symbols <= {"O", "H", "D", "M", "EP", "LP", "MW", "X", ""}
 
 
 def pdb_formal_charge(field: str) -> int | None:
@@ -348,6 +350,9 @@ def bare_ion_template_request(resname: str) -> str | None:
 
 ION_ELEMENTS = frozenset(ion_element_symbol(name) for name in BARE_ION_CHARGES)
 
+# CHARMM-only identities are not evidence of Amber water-model coverage.
+CHARMM_MONATOMIC_IONS = {"HO3": ("Ho", 3), "CAL": ("Ca", 2)}
+
 
 def is_bare_ion_residue(resname: str, atom_count: int, *, element: str = "",
                         formal_charge: int | None = None) -> bool:
@@ -395,6 +400,8 @@ METAL_ELEMENTS = {
     "Li", "Be", "Na", "Mg", "Al", "K", "Ca", "Sc", "Ti", "V", "Cr", "Mn",
     "Fe", "Co", "Ni", "Cu", "Zn", "Ga", "Rb", "Sr", "Y", "Zr", "Nb", "Mo",
     "Tc", "Ru", "Rh", "Pd", "Ag", "Cd", "In", "Sn", "Cs", "Ba", "La",
+    "Ce", "Pr", "Nd", "Pm", "Sm", "Eu", "Gd", "Tb", "Dy", "Ho", "Er",
+    "Tm", "Yb", "Lu",
     "Hf", "Ta", "W", "Re", "Os", "Ir", "Pt", "Au", "Hg", "Tl", "Pb",
     "Bi",
 }

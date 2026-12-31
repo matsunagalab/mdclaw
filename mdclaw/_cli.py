@@ -344,10 +344,10 @@ def _publish_stage_result(payload: dict, job_dir: str, node_id: str) -> str | No
                 # node. A queued or running stage has a different owner.
                 meta = node.get("metadata") or {}
                 if (node.get("status") != "pending" or meta.get("slurm_submission_intent_id")
-                        or meta.get("slurm_job_id") or read_owner(job_dir, node_id)):
+                        or meta.get("slurm_job_id") or read_owner(job_dir, node_id, strict=True)):
                     return None
             return write_result_file(payload, job_dir, node_id)
-    except OSError:
+    except (OSError, ValueError):
         return None
 
 

@@ -682,6 +682,7 @@ def _build_singularity_command(
     container: dict,
     output_dir: str,
     runtime_binds: Optional[list[str]] = None,
+    runtime_env: tuple[str, ...] = (),
 ) -> str:
     """Wrap a command with singularity exec.
 
@@ -694,6 +695,8 @@ def _build_singularity_command(
             once the job runs. They are appended after the sorted static
             binds and are never quoted, so they must expand to a single
             path without spaces.
+        runtime_env: Names exported by this job's launcher that a clean
+            container needs only when set on the worker.
 
     Returns:
         The singularity exec ... command string.
@@ -739,48 +742,17 @@ def _build_singularity_command(
     if set(shlex.split(extra_flags or "")) & {"--cleanenv", "-e", "--containall", "-C"}:
         # Expand on the compute host. The numeric job id in a container's
         # cgroup alone cannot identify which array element owns this node.
-        for key in ("SLURM_JOB_ID", "SLURM_ARRAY_JOB_ID", "SLURM_ARRAY_TASK_ID"):
+        for key in ("SLURM_JOB_ID", "SLURM_ARRAY_JOB_ID", "SLURM_ARRAY_TASK_ID", "MDCLAW_MPS_SLOT"):
             parts.append(f'--env "{key}=${{{key}:-}}"')
+        for key in runtime_env:
+            # An empty CUDA_VISIBLE_DEVICES would hide every available GPU.
+            parts.append(f'${{{key}:+--env "{key}=${key}"}}')
     if source_root:
         parts.append(f"--env PYTHONPATH={Path(source_root).resolve()}")
     parts.append(image)
     parts.append(command.strip())
 
     return " ".join(parts)
-
-
-# Matches an OpenMM GPU platform request in a job command, e.g.
-# ``--platform CUDA``, ``--platform=OpenCL``. ``auto`` is intentionally
-# excluded: on a compute node without an allocated GPU it falls back to CPU,
-# so GPU intent on HPC must be expressed explicitly as CUDA/OpenCL.
-
-
-_GPU_PLATFORM_RE = re.compile(r"--platform[=\s]+(?:cuda|opencl)\b", re.IGNORECASE)
-
-
-def _command_requests_gpu(command: Optional[str]) -> bool:
-    """Return True if a job command requests a GPU OpenMM platform.
-
-    Used to auto-request a GPU allocation when the caller specified a GPU
-    platform (``--platform CUDA`` / ``OpenCL``) but forgot ``--gpus`` / ``--gres``.
-    """
-    if not command:
-        return False
-    return bool(_GPU_PLATFORM_RE.search(command))
-
-
-# NVIDIA MPS serves CUDA contexts only. An OpenCL or CPU run inside an MPS job
-# would occupy a slot without sharing the GPU through the server, and
-# ``--platform auto`` cannot be checked at submission time, so an MPS task must
-# say ``--platform CUDA`` explicitly.
-_CUDA_PLATFORM_RE = re.compile(r"--platform[=\s]+cuda\b", re.IGNORECASE)
-
-
-def _command_requests_cuda(command: Optional[str]) -> bool:
-    """Return True if a job command explicitly requests the CUDA platform."""
-    if not command:
-        return False
-    return bool(_CUDA_PLATFORM_RE.search(command))
 
 
 # Upper bound on processes sharing one GPU through ``submit_mps_job``. The MPS

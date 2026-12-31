@@ -25,11 +25,12 @@ from mdclaw._common import (
 )
 
 from mdclaw._node import read_node
-from mdclaw.slurm import _base
+from mdclaw.slurm import _base, mps_group
 from mdclaw.slurm._base import logger
 from mdclaw.slurm.config import _validate_slurm_job_id
+from mdclaw.slurm.states import TERMINAL_STATES, normalize_state
 from mdclaw.slurm.node_sync import _slurm_job_in_queue, _sync_slurm_state_to_node
-from mdclaw.slurm.tracker import _candidate_job_paths, _find_job_metadata, _find_record_by_job_id, _find_records_by_job_id, _get_jobs_path, _read_job_records, _update_job_record
+from mdclaw.slurm.tracker import _candidate_job_paths, _find_job_metadata, _find_record_by_job_id, _find_records_by_job_id, _get_jobs_path, _read_job_records, _tracker_io, _update_job_record
 
 
 _STATUS_QUERY_ERRORS = (subprocess.SubprocessError, OSError, ValueError, TypeError, AttributeError)
@@ -43,20 +44,6 @@ def _normalize_reason(value) -> Optional[str]:
         return None
     text = str(value).strip()
     return None if text in ("", "None", "none") else text
-
-
-def _normalize_state(state) -> Optional[str]:
-    """Slurm's state word, as every comparison in MDClaw expects it.
-
-    Text ``sacct`` writes who cancelled a job and a ``+`` for a state it
-    truncated: on 2026-09-26 a job the owner cancelled came back as
-    ``CANCELLED by 100160``, no terminal set matched it, and its DAG node stayed
-    ``running``. The raw text is kept as ``state_detail``.
-    """
-    if state is None:
-        return None
-    words = str(state).strip().split()
-    return words[0].rstrip("+").upper() if words else ""
 
 
 def _controller_job(stdout: str, job_id: str) -> dict:
@@ -76,7 +63,7 @@ def _controller_job(stdout: str, job_id: str) -> dict:
     raise ValueError(f"No matching controller record for job {job_id}")
 
 
-def _status_unavailable(result: dict, job_id: str, *, clients: dict, job_dir, output_dir) -> dict:
+def _status_unavailable(result: dict, job_id: str, *, clients: dict, job_dir, output_dir, settled) -> dict:
     if any(clients.values()):
         message = f"Cannot determine current Slurm state for job {job_id}; no usable scheduler record."
         next_action = "Retry if Slurm is unavailable; if records expired, inspect DAG and logs separately."
@@ -87,18 +74,20 @@ def _status_unavailable(result: dict, job_id: str, *, clients: dict, job_dir, ou
                   elapsed=None, code="slurm_status_unavailable", message=message, next_action=next_action,
                   checked_at=datetime.now(timezone.utc).isoformat())
     result["errors"] = result["errors"] or [message]
-    rec = _find_record_by_job_id(job_id, job_dir=job_dir, output_dir=output_dir)
+    vanished = clients.get("squeue") and _slurm_job_in_queue(job_id) is False
+    records = _job_records(result, job_id, job_dir=job_dir, output_dir=output_dir, settled=settled)
+    rec = records[0] if records else None
     if rec and rec.get("checked_at"):
         result["last_observation"] = {
             "state": rec.get("status"), "exit_code": rec.get("exit_code"),
             "checked_at": rec["checked_at"], "state_source": rec.get("state_source"),
         }
-    if clients.get("squeue") and _slurm_job_in_queue(job_id) is False:
-        _report_vanished_job(result, job_id, job_dir=job_dir, output_dir=output_dir)
+    if vanished and records:
+        _report_vanished_job(result, job_id, records, output_dir=output_dir)
     return result
 
 
-def _report_vanished_job(result: dict, job_id: str, *, job_dir, output_dir) -> None:
+def _report_vanished_job(result: dict, job_id: str, recs: list[dict], *, output_dir) -> None:
     """The job left the queue, no scheduler record says how it ended, and a
     node it was meant to run is still open.
 
@@ -106,11 +95,13 @@ def _report_vanished_job(result: dict, job_id: str, *, job_dir, output_dir) -> N
     controller record. A node whose tool finished is already terminal and the
     result stays ``slurm_status_unavailable``; a node still queued/running
     under this job id was stranded (the job died before or outside the tool)
-    and nothing else will ever move it. Reported, never sealed: the tracker
-    and the node are left as they are.
+    and nothing else will ever move it. Retire the allocation, including
+    grants on sealed leaders, but leave stage failures to the caller.
     """
-    recs = _find_records_by_job_id(job_id, job_dir=job_dir, output_dir=output_dir)
+    from mdclaw.slurm.node_sync import retire_allocation
+
     stranded = []
+    retirement_failed = False
     for linked in recs:
         if not (linked.get("job_dir") and linked.get("node_id")):
             continue
@@ -120,12 +111,19 @@ def _report_vanished_job(result: dict, job_id: str, *, job_dir, output_dir) -> N
             continue
         node_status = node.get("status")
         # A node since freed and resubmitted carries another job's id.
-        if (node_status in ("completed", "failed")
-                or str((node.get("metadata") or {}).get("slurm_job_id")) != str(job_id)):
+        metadata = node.get("metadata") or {}
+        if str(metadata.get("slurm_job_id")) != job_id:
+            continue
+        try:
+            retire_allocation(linked["job_dir"], metadata, job_id, "VANISHED")
+        except (OSError, ValueError) as exc:
+            retirement_failed = True
+            result["warnings"].append(f"Cannot retire allocation {job_id}: {exc}. Retry check_job.")
+        if node_status in ("completed", "failed"):
             continue
         stranded.append({"job_dir": linked["job_dir"], "node_id": linked["node_id"],
                          "node_status": node_status, "stderr_log": linked.get("stderr_log")})
-    if not stranded:
+    if retirement_failed or not stranded:
         return
     result["code"] = "slurm_job_vanished"
     result["stranded_nodes"] = stranded
@@ -310,6 +308,7 @@ def check_job(
         "errors": [],
         "warnings": [],
     }
+    settled = None
     if not job_id:
         if not (job_dir and node_id):
             return {**result, **create_validation_error(
@@ -319,6 +318,7 @@ def check_job(
         from mdclaw.slurm.node_sync import settle_uncertain_submission
 
         settled = settle_uncertain_submission(job_dir, node_id)
+        result["warnings"].extend(settled.get("warnings", ()))
         result["checked_at"] = datetime.now(timezone.utc).isoformat()
         if settled["outcome"] == "adopted":
             result["warnings"].append(
@@ -326,6 +326,12 @@ def check_job(
                 f"submission of {node_id} whose sbatch answer was lost.")
             result["adopted_slurm_job_id"] = settled["slurm_job_id"]
         elif settled["outcome"] == "not_submitted":
+            if revoked := settled.get("revoked"):
+                message = (f"Registration of MPS job {revoked} stopped before all slots were stamped. "
+                           "The group's grants were revoked and its reservations released.")
+                return {**result, "code": "slurm_submit_failed", "message": message, "errors": [message],
+                        "job_id": str(revoked),
+                        "next_action": f"Cancel job {revoked} if still active, then retry submit_mps_job."}
             message = (f"The queue holds no job of the lost submission of {node_id}; the node is "
                        "free again (its reservation was cleared).")
             return {**result, "success": True, "state": "NOT_SUBMITTED",
@@ -337,7 +343,8 @@ def check_job(
                        f"{settled.get('error') or 'squeue did not answer'}; the reservation stays.")
             return {**result, "code": "slurm_status_unavailable", "message": message,
                     "errors": [message],
-                    "next_action": f"Retry: mdclaw check_job --job-dir {job_dir} --node-id {node_id}"}
+                    "next_action": settled.get("next_action") or
+                    f"Retry: mdclaw check_job --job-dir {job_dir} --node-id {node_id}"}
         elif settled["outcome"] == "none":
             return {**result, **create_validation_error(
                 "node_id", f"Node {node_id!r} has no Slurm submission to check.",
@@ -404,8 +411,7 @@ def check_job(
     # Try sacct for completed jobs
     if observation is None and not clients["sacct"]:
         result["errors"].append(f"Job {job_id} not in queue and sacct not available")
-        return _status_unavailable(result, str(job_id), clients=clients, job_dir=job_dir, output_dir=output_dir)
-    if observation is None:
+    elif observation is None:
         try:
             proc = query(["sacct", "--json", "-j", str(job_id)])
             data = json.loads(proc.stdout)
@@ -423,7 +429,6 @@ def check_job(
                                "elapsed": str(time_info.get("elapsed", "")) if isinstance(time_info, dict) else None}
             else:
                 result["errors"].append(f"No records found for job {job_id}")
-                return _status_unavailable(result, str(job_id), clients=clients, job_dir=job_dir, output_dir=output_dir)
 
         except _STATUS_QUERY_ERRORS:
             # Fallback to text sacct
@@ -438,17 +443,19 @@ def check_job(
                                    "exit_code": parts[3], "state_source": "sacct"}
                 else:
                     result["errors"].append(f"No sacct records for job {job_id}")
-                    return _status_unavailable(result, str(job_id), clients=clients, job_dir=job_dir, output_dir=output_dir)
             except _STATUS_QUERY_ERRORS as e:
                 result["errors"].append(f"sacct failed: {e}")
-                return _status_unavailable(result, str(job_id), clients=clients, job_dir=job_dir, output_dir=output_dir)
+
+    if observation is None:
+        return _status_unavailable(result, str(job_id), clients=clients, job_dir=job_dir,
+                                   output_dir=output_dir, settled=settled)
 
     raw_state = observation.get("state")
-    observation["state"] = _normalize_state(raw_state)
+    observation["state"] = normalize_state(raw_state)
     if raw_state is not None and str(raw_state).strip() != observation["state"]:
         observation["state_detail"] = str(raw_state).strip()
     result.update(observation, success=True)
-    _check_job_finalize(result, str(job_id), job_dir=job_dir, output_dir=output_dir)
+    _check_job_finalize(result, str(job_id), job_dir=job_dir, output_dir=output_dir, settled=settled)
     return result
 
 
@@ -468,12 +475,53 @@ def _job_level_log_record(rec: Optional[dict]) -> Optional[dict]:
     }
 
 
+def _job_records(result: dict, job_id: str, *, job_dir, output_dir, settled) -> Optional[list[dict]]:
+    """Resolve one allocation after a scheduler observation, including a missing record.
+
+    None means the link changed or registration is provisional. In that case
+    neither synchronization nor a stranded-node report is safe.
+    """
+    if settled and settled.get("provisional"):
+        result.setdefault("warnings", []).append("MPS registration is in progress. Retry check_job to sync the group.")
+        return None
+    terminal = result.get("state") in TERMINAL_STATES
+    # One Slurm job id normally maps to one tracker record. An MPS-packed job
+    # (submit_mps_job) carries one record per DAG node, all sharing the id;
+    # the first record stands in for job-level bookkeeping and every record
+    # gets the state reflected onto its own node below.
+    warnings = result.setdefault("warnings", [])
+    recs = []
+    # Only a node-directed query can recover the link without the tracker.
+    with _tracker_io(warnings if settled and job_dir else None):
+        recs = _find_records_by_job_id(job_id, job_dir=job_dir, output_dir=output_dir)
+    if settled and job_dir:
+        # A node-directed check must also work after a partial JSONL append
+        # or a change of working directory. Verify the leader again after
+        # the scheduler query. Never promote a packed follower to a leader.
+        from mdclaw.slurm.node_sync import _register_stamp, _stamped_job_record
+
+        jd = str(Path(job_dir).resolve())
+        leader = settled["node_id"]
+        metadata = read_node(jd, leader).get("metadata") or {}
+        intent = (metadata.get("slurm_registration") or {}).get("intent")
+        if str(metadata.get("slurm_job_id")) != job_id or intent != settled["intent"]:
+            result.setdefault("warnings", []).append(f"Submission changed while checking {leader}, sync skipped.")
+            return None
+        if not any(r.get("job_dir") == jd and r.get("node_id") == leader for r in recs):
+            if terminal and result.get("success") and intent:
+                _register_stamp(jd, leader, metadata, replay=True, ended_job_id=job_id, warnings=warnings)
+            recs.append(_stamped_job_record(jd, leader, metadata))
+    mps_group.expand_records(recs, job_id, warnings)
+    return recs
+
+
 def _check_job_finalize(
     result: dict,
     job_id: str,
     *,
     job_dir: Optional[str | Path] = None,
     output_dir: Optional[str | Path] = None,
+    settled: Optional[dict] = None,
 ) -> None:
     """Shared tail of :func:`check_job`: capture stderr tail for failures,
     update the JSONL tracker, and reflect SLURM state onto any linked DAG
@@ -481,29 +529,18 @@ def _check_job_finalize(
     (RUNNING/PENDING via squeue) and archive-hit (COMPLETED/FAILED via
     scontrol/sacct) paths both sync consistently.
     """
-    # One Slurm job id normally maps to one tracker record. An MPS-packed job
-    # (submit_mps_job) carries one record per DAG node, all sharing the id;
-    # the first record stands in for job-level bookkeeping and every record
-    # gets the state reflected onto its own node below.
-    recs = _find_records_by_job_id(job_id, job_dir=job_dir, output_dir=output_dir)
+    recs = _job_records(result, job_id, job_dir=job_dir, output_dir=output_dir, settled=settled)
+    if recs is None:
+        return
+    terminal = result.get("state") in TERMINAL_STATES
+    warnings = result.setdefault("warnings", [])
     rec = recs[0] if recs else None
     tail_rec = _job_level_log_record(rec)
 
-    terminal_states = {
-        "BOOT_FAIL",
-        "CANCELLED",
-        "COMPLETED",
-        "DEADLINE",
-        "FAILED",
-        "NODE_FAIL",
-        "OUT_OF_MEMORY",
-        "PREEMPTED",
-        "TIMEOUT",
-    }
     result["checked_at"] = datetime.now(timezone.utc).isoformat()
-    if result.get("state") not in terminal_states:
+    if not terminal:
         result["exit_code"] = None
-    if result.get("state") in terminal_states:
+    if terminal:
         if not result.get("stderr_tail"):
             result["stderr_tail"] = _find_log_tail(
                 job_id,
@@ -529,12 +566,14 @@ def _check_job_finalize(
         updates["node"] = result["node"]
     if result.get("elapsed"):
         updates["elapsed"] = result["elapsed"]
-    _update_job_record(
-        job_id,
-        updates,
-        job_dir=job_dir or (rec or {}).get("job_dir"),
-        output_dir=output_dir or (rec or {}).get("output_dir"),
-    )
+    linked_nodes = [r for r in recs if r.get("job_dir") and r.get("node_id")]
+    with _tracker_io(warnings if linked_nodes else None):
+        _update_job_record(
+            job_id,
+            updates,
+            job_dir=job_dir or (rec or {}).get("job_dir"),
+            output_dir=output_dir or (rec or {}).get("output_dir"),
+        )
 
     if result.get("state") == "RUNNING":
         _time_budget_warnings(result, recs)
@@ -542,10 +581,7 @@ def _check_job_finalize(
     # Reflect SLURM state onto every linked DAG node. A node packed into an
     # MPS job has its own per-slot logs; those are the evidence it records,
     # falling back to the job-level tails when the slot never wrote any.
-    terminal = result.get("state") in terminal_states
-    for linked in recs:
-        if not (linked.get("job_dir") and linked.get("node_id")):
-            continue
+    for linked in linked_nodes:
         stdout_tail = result.get("stdout_tail")
         stderr_tail = result.get("stderr_tail")
         if terminal and linked.get("mps_slot") is not None:

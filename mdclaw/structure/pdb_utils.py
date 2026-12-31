@@ -17,6 +17,7 @@ import sys
 
 sys.path.append(os.path.dirname(os.path.dirname(__file__)))
 from mdclaw._common import setup_logger  # noqa: E402
+from mdclaw.structure.source_io import pdb_residue_blocks as _pdb_residue_blocks  # noqa: E402
 
 logger = setup_logger(__name__)
 
@@ -577,31 +578,6 @@ def restore_resnames_by_residue_key(
     return "\n".join(out_lines) + trailing
 
 
-def _pdb_residue_blocks(lines: list[str]) -> list[list[int]]:
-    """Index every ATOM/HETATM line by the residue it belongs to, in order.
-
-    Segmented the way OpenMM's own reader segments (``pdbstructure``): a new
-    residue starts when the chain, residue number, insertion code *or residue
-    name* changes. Reading the (chain, number, icode) key alone would merge two
-    adjacent residues that a writer happened to number alike -- and a solvated
-    file is full of those.
-    """
-    blocks: list[list[int]] = []
-    marker = None
-    for index, line in enumerate(lines):
-        if line.startswith(("TER", "MODEL ", "ENDMDL")):
-            marker = None
-        if not line.startswith(("ATOM  ", "HETATM")):
-            continue
-        padded = line.ljust(27)
-        here = (padded[21], padded[22:26], padded[26], padded[17:21])
-        if here != marker:
-            blocks.append([])
-            marker = here
-        blocks[-1].append(index)
-    return blocks
-
-
 def _heavy_atom_names(lines: list[str], block: list[int]) -> tuple[str, ...]:
     """A residue's non-hydrogen atom names, in file order.
 
@@ -962,11 +938,13 @@ def _exclude_deuterium_atoms_from_pdb(input_path: Path, output_path: Path) -> di
     return _component_disposition_payload(entries)
 
 
-def _normalize_prepare_solvent_type(solvent_type: Optional[str]) -> Optional[str]:
-    """Normalize prep-stage solvent intent; prep defaults to explicit solvent."""
-    if solvent_type is None:
-        return "explicit"
-    normalized = str(solvent_type).strip().lower().replace("-", "_")
+def _normalize_prepare_solvent_type(solvent_type):
+    """Canonicalize a prep argument or singleton condition, preserving omitted intent."""
+    if isinstance(solvent_type, (list, tuple)) and len(solvent_type) == 1:
+        solvent_type = solvent_type[0]
+    if not isinstance(solvent_type, str):
+        return solvent_type
+    normalized = solvent_type.strip().lower().replace("-", "_")
     aliases = {
         "explicit_water": "explicit",
         "explicit_solvent": "explicit",
@@ -974,10 +952,7 @@ def _normalize_prepare_solvent_type(solvent_type: Optional[str]) -> Optional[str
         "no_solvent": "vacuum",
         "none": "vacuum",
     }
-    normalized = aliases.get(normalized, normalized)
-    if normalized == "":
-        return "explicit"
-    return normalized
+    return aliases.get(normalized, normalized) or "explicit"
 
 
 def _pdb_atom_record_count(path: Path) -> int:

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import os
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
@@ -60,8 +61,20 @@ def _candidate_job_paths(
     return paths
 
 
-def _append_job_record(record: dict) -> None:
-    """Append a job record to all relevant JSONL trackers."""
+@contextmanager
+def _tracker_io(warnings: Optional[list[str]]):
+    """Downgrade tracker faults only when a DAG transition can still proceed."""
+    try:
+        yield
+    except (OSError, UnicodeError) as exc:
+        if warnings is None:
+            raise
+        warnings.append(f"Slurm job tracker unavailable: {exc}. Retry check_job when accessible.")
+
+
+def _append_job_record(record: dict) -> list[str]:
+    """Append a job record to all relevant JSONL trackers, reporting failed copies."""
+    warnings = []
     paths = _candidate_job_paths(
         job_dir=record.get("job_dir"),
         output_dir=record.get("output_dir"),
@@ -72,7 +85,10 @@ def _append_job_record(record: dict) -> None:
             with open(path, "a") as f:
                 f.write(json.dumps(record, default=str) + "\n")
         except OSError as e:
-            logger.warning("Could not write to job tracker %s: %s", path, e)
+            warning = f"Could not write to job tracker {path}: {e}"
+            logger.warning(warning)
+            warnings.append(warning)
+    return warnings
 
 
 def _read_job_records(

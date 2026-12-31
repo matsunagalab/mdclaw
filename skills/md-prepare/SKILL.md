@@ -141,37 +141,11 @@ use the HPacker-based `create_mutated_structure` branch in
    `--pdb-id <id>` to `bootstrap_md_workflow` performs that fetch in the same
    call. Read `acquisition.md` only for a remote/generated source, biological
    assembly, or multi-candidate bundle.
-4. Run `inspect_molecules` and confirm Step 0b. Its `chain_ranges` (also on
-   the source result and `next`) gives each chain's first and last residue,
-   gaps and insertion codes: check the task's chains and residue numbers
-   against it; never parse the structure file yourself. After `prep`,
-   `kept_residue_ranges` says what each chain really kept. Before creating `prep`, read
-   `prep-chemistry.md` for the protonation baseline, and for caps, disulfides
-   or a mutation/PTM branch where those apply; `branches.md` covers branching.
-   A request for standard or fixed ionisation states ("charged Asp/Glu/Lys/Arg,
-   neutral His/Cys") is `--protonation-method no-prediction`; `--ph 7.0` keeps
-   propka predicting and does not deliver it.
-   Then create, explain, and run the `prep` node with `prepare_complex
-   --solvent-type explicit|implicit|vacuum`. Read `inspection-and-chains.md` or
-   `prepare-complex.md` when molecule selection is not trivial.
-   For assembly copies with the same author chain, use the full chain label
-   from inspection for protonation overrides. For ambiguous disulfide sites,
-   add `source_label_asym_id` to the author chain and residue number.
-   Resolve conflicting ion species before prep. Keep `REMARK 999 MDCLAW Q`
-   lines in converted PDBs so alternate positions retain their measured precision.
-   `--keep-waters metal-site` (default) keeps waters within 3.2 Å of retained
-   multivalent metals. Use `all` for other structural waters or `none` for
-   implicit, vacuum, membrane and FEP/ABFE. Keep the study's solvent type
-   when retrying. To reuse a wet prep for a membrane, run a new solv
-   with `embed_in_membrane --drop-crystal-waters`.
-   Export the PDB, water record and box dimensions together
-   from a successful solvation. On `study_plan_invalid`, restore the named plan or job index.
-   Follow `next.action=branch` for failed workers or incompatible parents
-   or conditions. Retry in place only when the node is pending and the
-   correction fits its conditions. Verify any ion charge conflict against the source.
-   Check `metal_coordination` for changes in donor atoms, residues and crystal waters.
-   If a peptide must become one ligand residue, read `peptide-ligands.md`;
-   use the explicit component declaration rather than manually rewriting PDB atoms.
+4. Run `inspect_molecules` and confirm Step 0b against `chain_ranges`.
+   Read `prep-chemistry.md` for protonation and `prepare-complex.md` for
+   component selection, assembly copies and crystal waters. Run
+   `prepare_complex --solvent-type explicit|implicit|vacuum` for the planned
+   solvent and check `kept_residue_ranges` against the requested construct.
 5. For ions, act on `inspect_molecules.preparation_guidance.ions` rather than
    page-hunting.
 6. For explicit solvent, create, explain, and run a `solv` node using

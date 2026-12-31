@@ -303,10 +303,8 @@ def comparable_condition_values(key: str, expected: object, actual: object) -> t
     ``'ff99SBildn'``. Anything else is returned unchanged for the strict
     comparison.
     """
-    if key == "keep_waters":
-        from mdclaw.structure.crystal_waters import normalize_keep_waters
-
-        return normalize_keep_waters(expected), normalize_keep_waters(actual)
+    if key in ("solvent_type", "keep_waters", "ion_lj_model"):
+        return normalize_solvent_condition(key, expected), normalize_solvent_condition(key, actual)
     if isinstance(actual, (list, tuple)) and len(actual) > 1 and isinstance(expected, str):
         parts = [p for p in re.split(_LIST_SPLIT.get(key, r"\s*,\s*|\s+"), expected.strip()) if p]
         if len(parts) > 1:
@@ -336,3 +334,42 @@ def comparable_condition_values(key: str, expected: object, actual: object) -> t
         return name(expected), name(actual)
     return expected, actual
 
+
+def normalize_solvent_condition(key: str, value):
+    """Match CLI normalization for a scalar or a singleton declaration."""
+    if key == "solvent_type":
+        from mdclaw.structure.pdb_utils import _normalize_prepare_solvent_type
+
+        return _normalize_prepare_solvent_type(value)
+    if key == "keep_waters":
+        from mdclaw.structure.crystal_waters import normalize_keep_waters
+
+        return normalize_keep_waters(value)
+    if isinstance(value, (list, tuple)) and len(value) == 1:
+        value = value[0]
+    return value.strip() if isinstance(value, str) else value
+
+
+def solvent_choices(node_type: str) -> dict:
+    """Immutable solvent options understood by both creation and execution hints."""
+    if node_type == "prep":
+        from mdclaw.structure.crystal_waters import KEEP_WATERS_MODES
+        from mdclaw.structure.pdb_utils import SUPPORTED_PREP_SOLVENT_TYPES
+
+        return {"solvent_type": sorted(SUPPORTED_PREP_SOLVENT_TYPES), "keep_waters": KEEP_WATERS_MODES}
+    if node_type == "topo":
+        from mdclaw.amber.ion_1264 import ION_LJ_MODELS
+
+        return {"ion_lj_model": ION_LJ_MODELS}
+    return {}
+
+
+def fixed_solvent_flags(node_type: str, conditions: Optional[dict]) -> list[str]:
+    """Carry canonical choices into CLI advice, including pending-node retries."""
+    flags = []
+    if conditions:
+        for name, choices in solvent_choices(node_type).items():
+            value = normalize_solvent_condition(name, conditions.get(name))
+            if isinstance(value, str) and value in choices:
+                flags.extend(["--" + name.replace("_", "-"), value])
+    return flags

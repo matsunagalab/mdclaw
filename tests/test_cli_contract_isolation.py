@@ -14,6 +14,8 @@ import pytest
 
 import mdclaw.research.inspection as inspection
 
+pytestmark = pytest.mark.usefixtures("isolated_cli_registry")
+
 
 @pytest.fixture
 def broken_inspect_molecules(monkeypatch):

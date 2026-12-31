@@ -55,7 +55,8 @@ from mdclaw.chemistry_constants import (  # noqa: E402
 from mdclaw.forcefield_catalog import DNA_XML, RNA_XML  # noqa: E402
 from mdclaw.forcefield_templates import nucleic_residue_name_map  # noqa: E402
 from mdclaw.structure.source_io import (  # noqa: E402
-    ambiguous_ion_altlocs, pdb_ion_element, pdb_ion_identity, pdb_monatomic_sites, pdb_residue_name,
+    ambiguous_ion_altlocs, pdb_ion_element, pdb_ion_identity, pdb_position_sites, pdb_residue_name,
+    pdb_load_sites,
 )
 
 # Default output location, created when a tool writes there, not at import.
@@ -169,8 +170,9 @@ def _monoatomic_blocks(path: Path):
         lines = path.read_text().splitlines()
     except OSError:
         return
-    for block in pdb_monatomic_sites(lines):
-        yield [lines[i] for i in block]
+    for block, _ in pdb_position_sites(lines, include_waters=False):
+        if block:
+            yield [lines[i] for i in block]
 
 
 def validate_pdb_ion_identities(path: Path, *, xml_requests: Optional[dict] = None) -> Optional[dict]:
@@ -191,7 +193,25 @@ def validate_pdb_ion_identities(path: Path, *, xml_requests: Optional[dict] = No
             "next_action": action,
         }
 
-    for records in _monoatomic_blocks(path):
+    try:
+        lines = path.read_text().splitlines()
+    except OSError:
+        return None
+    try:
+        positions = list(pdb_load_sites(lines))
+    except ValueError as exc:
+        action = ("Give independent waters distinct residue IDs. Check altloc labels, shared atoms "
+                  "and O-H distances, and keep each water in one periodic image.")
+        return {**create_validation_error("pdb_file", str(exc), code="invalid_parameter_value"),
+                "next_action": action}
+    for block, sites in positions:
+        if not block:
+            continue
+        records = [lines[i] for i in block]
+        if any(lines[site[0]][16:17].strip() for site in sites):
+            return refusal(f"Conflicting ion and water at site {records[0][20:27]!r}.", records[0],
+                           "Choose one ion or water altloc before loading. Give independent sites "
+                           "distinct residue or chain IDs.")
         labels = tuple(row[16:17] for row in records)
         repeated = ambiguous_ion_altlocs(labels)
         identities = set()
@@ -527,43 +547,26 @@ def detect_water_type(pdb_path: Path) -> dict:
         - detected_type: "tip3p", "opc", "tip4p", "tip5p", or "unknown"
         - has_waters: Whether waters were found
     """
-    result = {
-        "water_count": 0,
-        "atoms_per_water": 0,
-        "max_atoms_per_water": 0,
-        "detected_type": "unknown",
-        "has_waters": False
-    }
-
-    from mdclaw.structure.crystal_waters import is_water_block
-    from mdclaw.structure.pdb_utils import _pdb_residue_blocks
+    from mdclaw.structure.source_io import SelectedWaters, select_pdb_water_positions
 
     try:
         lines = pdb_path.read_text().splitlines()
-        from mdclaw.structure.source_io import select_pdb_water_positions
+        _, blocks = select_pdb_water_positions(lines)
+        sizes = SelectedWaters.from_blocks(lines, blocks).sizes
+    except (OSError, ValueError) as exc:
+        logger.warning(f"Could not detect water type: {exc}")
+        sizes = ()
+    return water_site_summary(sizes)
 
-        select_pdb_water_positions(lines)
-        water_residues = [block for block in _pdb_residue_blocks(lines) if is_water_block(lines, block)]
-        water_atoms_count = sum(map(len, water_residues))
-    except Exception as e:
-        logger.warning(f"Could not detect water type: {e}")
-        return result
 
-    if water_residues:
-        result["has_waters"] = True
-        result["water_count"] = len(water_residues)
-        result["max_atoms_per_water"] = max(map(len, water_residues))
-        result["atoms_per_water"] = round(water_atoms_count / len(water_residues), 1)
-
-        # Determine water type based on atoms per residue
-        atoms = result["atoms_per_water"]
-        if 2.5 <= atoms <= 3.5:
-            result["detected_type"] = "tip3p"
-        elif 3.5 < atoms <= 4.5:
-            result["detected_type"] = "opc"  # or tip4p
-        elif 4.5 < atoms <= 5.5:
-            result["detected_type"] = "tip5p"
-
-        logger.info(f"Detected {result['water_count']} waters with {atoms} atoms each -> {result['detected_type']}")
-
-    return result
+def water_site_summary(sizes):
+    """Only a uniform site count identifies a model. The mean is descriptive."""
+    counts = set(sizes)
+    sites = sizes[0] if len(counts) == 1 else None
+    return {
+        "water_count": len(sizes),
+        "atoms_per_water": round(sum(sizes) / len(sizes), 1) if sizes else 0,
+        "max_atoms_per_water": max(sizes, default=0),
+        "detected_type": {3: "tip3p", 4: "opc", 5: "tip5p"}.get(sites, "unknown"),
+        "has_waters": bool(sizes),
+    }

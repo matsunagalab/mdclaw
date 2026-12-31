@@ -44,9 +44,11 @@ from mdclaw.fep.hybrid import (
     HybridBuildError,
     build_hybrid,
     check_dummy_placement,
+    dummy_signature,
     relax_dummy_atoms,
     validate_endpoints,
 )
+from mdclaw.fep.identity import write_manifest
 from mdclaw.fep.mapping import (
     HybridMapping,
     MappingError,
@@ -490,6 +492,26 @@ def _charge_correction_report(coion, build: HybridBuild, charge_change: float, r
     return report
 
 
+def _validate_hybrid(asm: _Assembled) -> None:
+    validation = asm.validation
+    placement = asm.relaxation.get("placement") or {}
+    if placement.get("checked") and not placement.get("passed"):
+        raise BuildStepError(
+            code="fep_dummy_misplaced",
+            message="the appearing side chain sits on the opposite side of CB from the disappearing one "
+            f"(smallest angle to an old CB substituent {placement['max_min_angle_deg']:.0f} deg, limit "
+            f"{placement['threshold_deg']:.0f}); every window would start from a strained dummy and give a wrong ddG. "
+            "Rebuild with a different mutant rotamer: rotate the wild-type side chain so the matching atom lies on the "
+            "mutant's CB substituent, or use --mutant-backend pdbfixer; see hybrid_manifest.json (dummy_relaxation.placement)")
+    if not validation.get("passed") or not validation.get("all_finite"):
+        raise BuildStepError(
+            code="fep_endpoint_validation_failed",
+            message="hybrid end-state energies do not reproduce the wild-type / mutant Systems "
+            f"(dA={validation['state_a']['difference_kj_mol']:.3g}, "
+            f"dB={validation['state_b']['difference_kj_mol']:.3g} kJ/mol, tol={validation['tolerance_kj_mol']:.3g}); "
+            "see hybrid_manifest.json")
+
+
 def _write_artifacts(
     asm: _Assembled, endstates: dict, spec: MutationSpec, mutant: dict, windows: list[dict], inputs: _Inputs,
     out_dir: Path, *, output_name: str, softcore_alpha: float, hmr: bool, warnings: list[str],
@@ -509,18 +531,8 @@ def _write_artifacts(
         "fep_protocol": out_dir / "fep_protocol.json",
         "amber_metadata": out_dir / "amber_metadata.json",
     }
-    try:
-        top_h = hybrid_topology(asm.top_a, asm.top_b, asm.build.mapping)
-        files["system_xml"].write_text(openmm.XmlSerializer.serialize(asm.build.system))
-        energy, final_positions = _write_hybrid_state(asm.build.system, asm.build.positions_nm, asm.platform,
-                                                      files["state_xml"], asm.platform_properties)
-        with files["topology_pdb"].open("w") as fh:
-            PDBFile.writeFile(top_h, final_positions * unit.nanometer, fh, keepIds=True)
-    except Exception as exc:  # noqa: BLE001
-        raise BuildStepError(code="fep_hybrid_build_failed", message=f"serialization failed: {type(exc).__name__}: {exc}") from exc
-
     mapping = asm.build.mapping
-    n_residues = sum(1 for _ in top_h.residues())
+    n_residues = sum(1 for _ in asm.top_a.residues())
     manifest = {
         "schema_version": 1,
         "mutation": spec.to_json(),
@@ -531,13 +543,14 @@ def _write_artifacts(
         "hybrid_report": asm.build.report,
         "dummy_relaxation": asm.relaxation,
         "endpoint_validation": asm.validation,
-        "hybrid_state": {"potential_energy_kj_mol": energy},
         "endstates": {
             label: {k: endstates[label].get(k) for k in ("system_xml", "topology_pdb", "state_xml", "system_net_charge_e")}
             for label in ("wt", "mut")
         },
         "endstate_builder": endstate_builder,
         "forcefield": inputs.forcefield if endstate_builder == "amber" else list(forcefield_xml or []),
+        "solvent_type": "explicit" if inputs.box_dimensions else "vacuum",
+        "is_periodic": asm.build.system.usesPeriodicBoundaryConditions(),
         "water_model": inputs.water_model if inputs.box_dimensions else None,
         "hmr": bool(hmr),
         "softcore_alpha": float(softcore_alpha),
@@ -547,10 +560,31 @@ def _write_artifacts(
         "n_windows": len(windows),
         "statistics": {"num_atoms": mapping.n_hybrid, "num_residues": n_residues},
     }
-    files["hybrid_manifest"].write_text(json.dumps(manifest, indent=2, default=str))
-    files["fep_protocol"].write_text(json.dumps(
-        build_protocol(mutation=spec.to_json(), windows=windows, softcore_alpha=softcore_alpha,
-                       phase_bounds=phase_bounds), indent=2))
+    # Direct callers can use XML and the protocol without consulting the
+    # DAG. Publish only diagnostics until both scientific checks pass.
+    try:
+        _validate_hybrid(asm)
+    except BuildStepError as exc:
+        manifest.update(success=False, code=exc.code)
+        files["hybrid_manifest"].write_text(json.dumps(manifest, indent=2, default=str))
+        exc.extra.update(hybrid_manifest=str(files["hybrid_manifest"]), mapping=manifest["mapping_summary"],
+                         endpoint_validation=asm.validation)
+        raise
+
+    try:
+        manifest["dummy_signature"] = dummy_signature(asm.build, asm.top_a, asm.top_b)
+        top_h = hybrid_topology(asm.top_a, asm.top_b, asm.build.mapping)
+        files["system_xml"].write_text(openmm.XmlSerializer.serialize(asm.build.system))
+        energy, final_positions = _write_hybrid_state(asm.build.system, asm.build.positions_nm, asm.platform,
+                                                      files["state_xml"], asm.platform_properties)
+        with files["topology_pdb"].open("w") as fh:
+            PDBFile.writeFile(top_h, final_positions * unit.nanometer, fh, keepIds=True)
+    except Exception as exc:  # noqa: BLE001
+        raise BuildStepError(code="fep_hybrid_build_failed", message=f"serialization failed: {type(exc).__name__}: {exc}") from exc
+
+    manifest.update(success=True, hybrid_state={"potential_energy_kj_mol": energy})
+    write_manifest(files, manifest, build_protocol(mutation=spec.to_json(), windows=windows,
+                                                    softcore_alpha=softcore_alpha, phase_bounds=phase_bounds))
     # Topo nodes must carry the parameter / provenance envelope; the wild-type
     # build's metadata is the physical system, annotated with the FEP layer.
     wt_meta = endstates["wt"]
@@ -772,23 +806,6 @@ def build_hybrid_system(
         "charge_correction": manifest["charge_correction_detail"],
         "statistics": manifest["statistics"],
     })
-    placement = asm.relaxation.get("placement") or {}
-    if placement.get("checked") and not placement.get("passed"):
-        return _fail(BuildStepError(
-            code="fep_dummy_misplaced",
-            message="the appearing side chain sits on the opposite side of CB from the disappearing one "
-            f"(smallest angle to an old CB substituent {placement['max_min_angle_deg']:.0f} deg, limit "
-            f"{placement['threshold_deg']:.0f}); every window would start from a strained dummy and give a wrong ddG. "
-            "Rebuild with a different mutant rotamer: rotate the wild-type side chain so the matching atom lies on the "
-            "mutant's CB substituent, or use --mutant-backend pdbfixer; see hybrid_manifest.json (dummy_relaxation.placement)"))
-    if not validation.get("passed") or not validation.get("all_finite"):
-        return _fail(BuildStepError(
-            code="fep_endpoint_validation_failed",
-            message="hybrid end-state energies do not reproduce the wild-type / mutant Systems "
-            f"(dA={validation['state_a']['difference_kj_mol']:.3g}, "
-            f"dB={validation['state_b']['difference_kj_mol']:.3g} kJ/mol, tol={validation['tolerance_kj_mol']:.3g}); "
-            "see hybrid_manifest.json"))
-
     result["success"] = True
     solvent_type = "explicit" if inputs.box_dimensions else "vacuum"
     if node_mode:

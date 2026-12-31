@@ -27,8 +27,10 @@ Before every state-changing command in this skill:
    report these, never edit the ligand to get past them.
 2. Both legs live in **one job**. The solvent leg is a `prep` child of the
    complex's `prep` node (`extract_ligand`), so both legs read the same
-   prepared ligand; use the same force field, water model, HMR and lambda
-   schedules on both (`estimate_binding_dg` refuses otherwise,
+   prepared ligand. Keep the prep's chain map. Use the same temperature,
+   force field, water model, HMR and decoupling schedules on both legs.
+   Reanalyze from the original samples if either temperature is missing
+   (`estimate_binding_dg` refuses an unverifiable cycle,
    `abfe_legs_incompatible`).
 3. Both `topo` nodes are built by `build_decoupled_system`, not
    `build_amber_system`.
@@ -37,7 +39,9 @@ Before every state-changing command in this skill:
    A `fep` node under the leg's `eq` is refused (`abfe_restraint_required`). The tool chooses the restraint atoms;
    do not pick them.
 5. `run_fep` runs on a GPU (`--platform CUDA`). The defaults are 24 windows
-   (complex) and 18 (solvent); never start them on CPU.
+   (complex) and 18 (solvent). Never start them on CPU.
+   Use the complex leg's Boresch restraint.
+   Leave `--restraint-atoms` unset on both legs.
 6. Never quote a binding free energy except from a completed
    `estimate_binding_dg` node whose two `analyze_fep` parents each have
    `min_neighbour_overlap >= 0.03`.

@@ -12,19 +12,20 @@ from mdclaw.node.constants import ANALYSIS_DATA_SCOPES, COMPARISON_MAPPING_TYPES
 
 def fixed_condition_error(node_type: str, conditions: Optional[dict]) -> Optional[dict]:
     """Validate immutable choices at creation and on re-entry to older jobs."""
-    if node_type != "prep" or not isinstance(conditions, dict) or "keep_waters" not in conditions:
+    if not conditions or not isinstance(conditions, dict):
         return None
     from mdclaw._common import create_choice_error
-    from mdclaw.structure.crystal_waters import KEEP_WATERS_MODES, normalize_keep_waters
+    from mdclaw.node.condition_hints import normalize_solvent_condition, solvent_choices
 
-    value = conditions["keep_waters"]
-    if normalize_keep_waters(value) in KEEP_WATERS_MODES:
-        return None
-    error = create_choice_error("conditions.keep_waters", value, KEEP_WATERS_MODES)
-    error["next_action"] = (
-        f"Omit keep_waters from --conditions or choose one of {', '.join(KEEP_WATERS_MODES)}."
-    )
-    return error
+    for name, choices in solvent_choices(node_type).items():
+        if name not in conditions:
+            continue
+        value = conditions[name]
+        if normalize_solvent_condition(name, value) not in choices:
+            error = create_choice_error(f"conditions.{name}", value, choices)
+            error["next_action"] = f"Omit {name} from --conditions or choose one of {', '.join(choices)}."
+            return error
+    return None
 
 
 def _validate_analysis_subjects(value: Any, *, required: bool) -> tuple[bool, set[str], str]:

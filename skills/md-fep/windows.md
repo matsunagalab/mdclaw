@@ -49,6 +49,13 @@ in a low-overlap warning (they must be windows the parent sampled). Pass
 default 0.1 ns would be discarded on top of the 10 % `analyze_fep` drops from
 every segment.
 
+Keep each window's energy archive, restart state, window record and original
+System XML together. Check warnings for legacy data without content hashes.
+Use the effective interval and sampling duration in the window record when
+the requested interval was rounded to a whole number of steps.
+If an older result lacks periodicity evidence, rerun `analyze_fep`
+on its original windows before comparing legs.
+
 ```bash
 mdclaw create_node --job-dir <job> --node-type fep --parent-node-ids <fep_a> --label "fep_0-6_ext"
 mdclaw --job-dir <job> --node-id <fep_a_ext> run_fep --sampling-time-ns 5 \
@@ -60,9 +67,11 @@ nodes), not to both parent and child: the leaf's index already chains the
 parent's segments (windows the child did not re-sample are carried over
 unchanged, so the leaf always lists every window sampled so far). If both are
 given anyway, `analyze_fep` counts each segment once and warns. Extension
-keeps the parent's ensemble and temperature; `run_fep` refuses
-(`fep_windows_incompatible`) a `--pressure-bar` or `--temperature-kelvin`
-that differs from the parent's.
+keeps the parent's ensemble, temperature and hybrid topology. For periodic
+NVT, start all batches of a leg from the same fixed box. A change in
+box shape or size requires a separate analysis. For a
+restrained leg, keep the same equilibrated reference coordinates throughout.
+Analyze older restrained samples without recorded targets separately.
 
 ## Recovering a killed node
 

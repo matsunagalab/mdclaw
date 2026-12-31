@@ -773,6 +773,7 @@ def _run_openmmforcefields_build(
     minimize_max_iterations: int = 10,
     ligand_charge_method: str = "nagl",
     ion_lj_model: str = "12-6",
+    expected_water_sites=None,
 ) -> Dict[str, Any]:
     """Build an OpenMM ``System`` for the given prepared PDB.
 
@@ -1111,6 +1112,9 @@ def _run_openmmforcefields_build(
     from mdclaw.amber.topology_validation import ion_conservation_refusal, validate_loader_conservation
 
     expected_ions = pdb_ion_inventory(pablo_input)
+    # Freeze the reference identities before either fallback can change the input.
+    from openmm.app import PDBFile
+    reference = PDBFile(str(sanitized_input))
     pablo_result = _topology_pablo.load_topology(
         sanitized_input,
         extra_smiles=pablo_smiles,
@@ -1133,10 +1137,8 @@ def _run_openmmforcefields_build(
         )
         return result
 
-    from openmm.app import PDBFile
-    reference = PDBFile(str(sanitized_input))
     input_conservation = validate_loader_conservation(
-        reference.topology, omm_topology, reference_positions=reference.positions, loaded_positions=omm_positions,
+        reference.topology, omm_topology, expected_water_sites=expected_water_sites, reference_positions=reference.positions, loaded_positions=omm_positions,
     )
     del reference
     if input_conservation["status"] != "passed":

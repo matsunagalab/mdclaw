@@ -20,6 +20,8 @@ from mdclaw._envelope import STATUS_LINE_KEY, next_step, status_line
 from mdclaw._node import create_node, update_job_params
 from tests.pipeline_helpers import complete_node_with_placeholders as complete_node
 
+pytestmark = pytest.mark.usefixtures("isolated_cli_registry")
+
 TRIPLE = {"system_xml": "artifacts/sys.xml", "topology_pdb": "artifacts/t.pdb",
           "state_xml": "artifacts/st.xml"}
 TOY_PDB = """\

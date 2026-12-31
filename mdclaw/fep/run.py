@@ -27,8 +27,10 @@ integrator sees them (windows continued from a parent fep node skip this).
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
+import math
 import os
 import time
 from pathlib import Path
@@ -36,9 +38,17 @@ from typing import Any, Optional
 
 import numpy as np
 
-from mdclaw._common import create_validation_error
+from mdclaw._common import create_validation_error, sha256_file
 from mdclaw._tool_meta import node_tool
-from mdclaw.fep.protocol import ProtocolError, load_protocol, parse_lambda_indices, protocol_parameter_names
+from mdclaw.fep.ensemble import ensemble_settings, sampled_box, starting_box, verify_box
+from mdclaw.fep.identity import (
+    FepRunError, leg_identity, require_same_leg, validate_protocol_system, verify_sampling_system,
+    sampled_identity, unsupported_restraint,
+)
+from mdclaw.fep.protocol import ProtocolError, load_protocol, parse_lambda_indices
+from mdclaw.fep.samples import (
+    BAR_NM3_TO_KJ_MOL, GRID_KEYS, KB_KJ_MOL_K, SamplingClock, interval_steps, sampling_digest, sampling_total,
+)
 from mdclaw.simulation._base import (
     WORKING_DIR,
     _resolve_topology_run_settings,
@@ -48,16 +58,7 @@ from mdclaw.simulation._base import (
 logger = logging.getLogger(__name__)
 
 WINDOWS_SCHEMA_VERSION = 2
-# kJ/mol per (bar * nm^3): 1e5 Pa * 1e-27 m^3 * N_A / 1000
-_BAR_NM3_TO_KJ_MOL = 0.0602214076
-_KB_KJ_MOL_K = 0.008314462618
 START_MINIMISATION_ITERATIONS = 200
-
-
-class FepRunError(RuntimeError):
-    def __init__(self, code: str, message: str):
-        super().__init__(message)
-        self.code = code
 
 
 # --------------------------------------------------------------------------- #
@@ -84,6 +85,65 @@ def resolve_index_path(rel: Optional[str], index_file: str | Path) -> Optional[P
     return p if p.is_absolute() else (Path(index_file).resolve().parent / p).resolve()
 
 
+def _resolve_paths(data: dict, path: Path, keys: tuple[str, ...]) -> None:
+    for key in keys:
+        value = data.get(key)
+        if value is not None:
+            if not isinstance(value, str) or not value.strip() or "\x00" in value:
+                raise ValueError(f"{key} must be a file path")
+            data[key] = str(resolve_index_path(value, path))
+
+
+def _positive(value) -> bool:
+    return type(value) in (int, float) and value > 0 and math.isfinite(value)
+
+
+def _resolve_windows(data: dict, path: Path) -> dict[int, dict]:
+    if not isinstance(data, dict) or not isinstance(data.get("windows"), dict):
+        raise ValueError("expected an object with a windows object")
+    _resolve_paths(data, path, ("fep_protocol_file", "system_xml_file", "topology_pdb_file", "extended_from",
+                                "protocol_file"))
+    if not data.get("fep_protocol_file"):
+        raise ValueError("missing fep_protocol_file")
+    count = data.get("n_protocol_windows")
+    if count is not None and (type(count) is not int or count <= 0):
+        raise ValueError("invalid n_protocol_windows")
+    for name in ("lambda_indices", "carried_over_windows"):
+        indices = data.get(name, [])
+        if (not isinstance(indices, list)
+                or any(type(i) is not int or i < 0 or (count is not None and i >= count) for i in indices)
+                or len(set(indices)) != len(indices)):
+            raise ValueError(f"invalid {name}")
+    if "temperature_kelvin" in data and not _positive(data["temperature_kelvin"]):
+        raise ValueError("invalid temperature_kelvin")
+    restraint = data.get("restraint")
+    if restraint is not None and (not isinstance(restraint, dict) or not isinstance(restraint.get("selection"), str)
+                                  or not _positive(restraint.get("force_constant"))):
+        raise ValueError("invalid restraint")
+    windows = {}
+    for key, record in data["windows"].items():
+        if not key.isascii() or not key.isdecimal():
+            raise ValueError(f"invalid window number {key!r}")
+        index = int(key)
+        if index in windows or (count is not None and index >= count):
+            raise ValueError(f"duplicate or out-of-range window {key}")
+        if (not isinstance(record, dict) or type(record.get("index", index)) is not int
+                or record.get("index", index) != index):
+            raise ValueError(f"invalid record or index for window {key}")
+        _resolve_paths(record, path, ("state_file", "energies_file", "trajectory_file", "restarted_from"))
+        segments = record.get("segments")
+        if not isinstance(segments, list) or not segments:
+            raise ValueError(f"window {key} requires a nonempty segments array")
+        for segment in segments:
+            if not isinstance(segment, dict) or not segment.get("energies_file"):
+                raise ValueError(f"window {key} requires a segment with energies_file")
+            _resolve_paths(segment, path, ("energies_file",))
+            if "sampling_time_ns" in segment and not _positive(segment["sampling_time_ns"]):
+                raise ValueError(f"invalid sampling_time_ns in window {key}")
+        windows[index] = record
+    return windows
+
+
 def load_windows_index(path: str | Path) -> dict:
     """Read a ``fep_windows.json`` and resolve its paths to absolute ones.
 
@@ -93,25 +153,38 @@ def load_windows_index(path: str | Path) -> dict:
     (``fep_windows_missing``) when the file cannot be read.
     """
     try:
-        data = json.loads(Path(path).read_text())
-    except (OSError, json.JSONDecodeError) as exc:
+        path = Path(path).resolve()
+        data = json.loads(path.read_text())
+        data["windows"] = _resolve_windows(data, path)
+    except (OSError, ValueError, TypeError, OverflowError, RuntimeError) as exc:
         raise FepRunError(code="fep_windows_missing", message=f"cannot read {path}: {exc}") from exc
-    for key in ("fep_protocol_file", "system_xml_file", "topology_pdb_file", "extended_from"):
-        if data.get(key):
-            data[key] = str(resolve_index_path(data[key], path))
-    windows: dict[int, dict] = {}
-    for k, record in (data.get("windows") or {}).items():
-        record = dict(record)
-        for key in ("state_file", "energies_file", "trajectory_file", "restarted_from"):
-            if record.get(key):
-                record[key] = str(resolve_index_path(record[key], path))
-        record["segments"] = [
-            {**seg, "energies_file": str(resolve_index_path(seg.get("energies_file"), path))}
-            for seg in record.get("segments") or []
-        ]
-        windows[int(k)] = record
-    data["windows"] = windows
-    data["index_file"] = str(Path(path).resolve())
+    data["index_file"] = str(path)
+    return data
+
+
+def load_sampled_leg(path: str | Path, hybrid_manifest_file: str | None = None, *, owners=None) -> dict:
+    """Use the same parent evidence for extending samples and pooling them."""
+    data = load_windows_index(path)
+    if "temperature_kelvin" not in data:
+        raise FepRunError("fep_windows_incompatible", f"{path}: missing sampling temperature_kelvin. "
+                          "Recover the original index with its recorded temperature or repeat sampling.")
+    try:
+        protocol = load_protocol(data["fep_protocol_file"])
+    except ProtocolError as exc:
+        raise FepRunError("fep_windows_missing", f"{path}: protocol unreadable: {exc}") from exc
+    count = len(protocol["windows"])
+    indices = [*data["windows"], *data.get("lambda_indices", []), *data.get("carried_over_windows", [])]
+    if data.get("n_protocol_windows", count) != count or any(i >= count for i in indices):
+        raise FepRunError("fep_windows_incompatible", f"{path}: window numbers disagree with the protocol")
+    data["hybrid_manifest_file"] = hybrid_manifest_file
+    data["protocol"] = protocol
+    data["warnings"] = []
+    data["identity"] = sampled_identity(data, protocol)
+    if reason := unsupported_restraint(data["identity"], data.get("restraint")):
+        raise FepRunError("fep_windows_incompatible", reason)
+    data["fixed_box_nm"] = sampled_box(data, owners=owners)
+    if data.get("legacy_segments"):
+        data["warnings"].append("Legacy samples lack content digests. Only recorded physical evidence was checked.")
     return data
 
 
@@ -209,10 +282,16 @@ def resolve_restraint(*, selection: Optional[str], force_constant: float, xml_in
 
         reference = np.asarray(xml_inputs.positions.value_in_unit(unit.nanometer))
         source = "topology_state"
+    # Only restrained particles enter the external force. Unselected
+    # positions and the order in which the selection was returned may vary.
+    indices = sorted(int(i) for i in picked["atom_indices"])
+    targets = hashlib.sha256(np.asarray(indices, dtype="<i8").tobytes())
+    targets.update(np.asarray(reference[indices], dtype="<f8").tobytes())
     return {
         "selection": selection,
         "force_constant": float(force_constant),
-        "atom_indices": [int(i) for i in picked["atom_indices"]],
+        "atom_indices": indices,
+        "targets_sha256": targets.hexdigest(),
         "reference_positions_nm": reference,
         "count": len(picked["atom_indices"]),
         "counts_by_component": picked.get("counts_by_component") or {},
@@ -227,7 +306,17 @@ def _restraint_summary(restraint: Optional[dict]) -> Optional[dict]:
     if not restraint:
         return None
     return {k: restraint[k] for k in ("selection", "force_constant", "count", "counts_by_component",
-                                       "selection_source", "reference")}
+                                       "selection_source", "reference", "targets_sha256")}
+
+
+def same_restraint(left: Optional[dict], right: Optional[dict]) -> bool:
+    """Require evidence of identical harmonic targets before combining samples."""
+    if not left or not right:
+        return not left and not right
+    return (bool(left.get("targets_sha256"))
+            and left["targets_sha256"] == right.get("targets_sha256")
+            and left.get("selection") == right.get("selection")
+            and left.get("force_constant") == right.get("force_constant"))
 
 
 # --------------------------------------------------------------------------- #
@@ -252,6 +341,7 @@ def _evaluate_all_windows(context, protocol_windows: list[dict], current: dict[s
 def sample_window(
     *,
     window: dict,
+    identity: dict,
     protocol_windows: list[dict],
     xml_inputs,
     system_factory,
@@ -269,6 +359,7 @@ def sample_window(
     platform_properties: dict,
     random_seed: Optional[int],
     restraint: Optional[dict] = None,
+    fixed_box_nm: Optional[list] = None,
 ) -> dict:
     """Run one window and write its artifacts; returns the window record
     (paths absolute — the caller relativises them for the index).
@@ -293,10 +384,10 @@ def sample_window(
 
     out_dir.mkdir(parents=True, exist_ok=True)
     is_periodic = bool(xml_inputs.is_periodic)
-    ensemble = "NPT" if (pressure_bar is not None and pressure_bar > 0 and is_periodic) else "NVT"
+    ensemble, pressure_bar = ensemble_settings({"pressure_bar": pressure_bar if is_periodic else None})
     params = dict(window["parameters"])
-    kT = _KB_KJ_MOL_K * temperature_kelvin
-    pv_factor = (pressure_bar * _BAR_NM3_TO_KJ_MOL) if ensemble == "NPT" else 0.0
+    kT = KB_KJ_MOL_K * temperature_kelvin
+    pv_factor = (pressure_bar * BAR_NM3_TO_KJ_MOL) if ensemble == "NPT" else 0.0
     n_samples = int(round(sampling_time_ns * 1000.0 / sample_interval_ps))
     if n_samples < 1:
         raise FepRunError(code="invalid_parameter_value",
@@ -330,6 +421,10 @@ def sample_window(
             if is_periodic and xml_inputs.box_vectors is not None:
                 simulation.context.setPeriodicBoxVectors(*xml_inputs.box_vectors)
             simulation.context.setVelocitiesToTemperature(temperature_kelvin * unit.kelvin)
+        cell = None
+        if is_periodic and ensemble == "NVT":
+            actual = simulation.context.getState().getPeriodicBoxVectors(asNumpy=True).value_in_unit(unit.nanometer)
+            cell = verify_box(fixed_box_nm, actual, restart_state or "initial state")
         for name, value in params.items():
             simulation.context.setParameter(name, value)
 
@@ -341,56 +436,60 @@ def sample_window(
             simulation.context.setVelocitiesToTemperature(temperature_kelvin * unit.kelvin)
             start_min = {"iterations": START_MINIMISATION_ITERATIONS, "before_kj_mol": float(e0), "after_kj_mol": float(e1)}
 
-        steps_per_ps = 1000.0 / ts_fs
-        eq_steps = int(round(equilibration_time_ns * 1000.0 * steps_per_ps))
-        interval_steps = max(1, int(round(sample_interval_ps * steps_per_ps)))
+        clock = SamplingClock.from_request(ts_fs, equilibration_time_ns, sample_interval_ps)
         t0 = time.time()
-        if eq_steps > 0:
-            simulation.step(eq_steps)
+        if clock.equilibration_steps > 0:
+            simulation.step(clock.equilibration_steps)
         if trajectory_interval_ps and trajectory_interval_ps > 0:
-            traj_steps = max(1, int(round(trajectory_interval_ps * steps_per_ps)))
+            traj_steps = interval_steps(trajectory_interval_ps, ts_fs)
             simulation.reporters.append(DCDReporter(str(out_dir / "trajectory.dcd"), traj_steps))
 
         u_kn = np.empty((len(protocol_windows), n_samples), dtype=float)
         potential = np.empty(n_samples, dtype=float)
         volume = np.empty(n_samples, dtype=float)
-        times_ps = np.empty(n_samples, dtype=float)
         for n in range(n_samples):
-            simulation.step(interval_steps)
+            simulation.step(clock.sample_interval_steps)
             energies = _evaluate_all_windows(simulation.context, protocol_windows, params)
             if not np.all(np.isfinite(energies)):
                 raise RuntimeError(f"non-finite energy (NaN) at window {window['index']} sample {n}")
             box = simulation.context.getState().getPeriodicBoxVectors(asNumpy=True).value_in_unit(unit.nanometer)
+            if cell is not None:
+                verify_box(cell, box, f"window {window['index']} sample {n}")
             vol = float(abs(np.linalg.det(box))) if is_periodic else 0.0
             u_kn[:, n] = (energies + pv_factor * vol) / kT
             potential[n] = energies[window["index"]]
             volume[n] = vol
-            times_ps[n] = (eq_steps + (n + 1) * interval_steps) / steps_per_ps
         simulation.reporters.clear()  # DCDReporter closes its file on garbage collection
         wall = time.time() - t0
 
         state_file = out_dir / "state.xml"
         _save_state_atomic(simulation, state_file)
+        state_sha256 = sha256_file(state_file)
+        digest = sampling_digest(identity, window["index"], temperature_kelvin, pressure_bar, restraint, state_sha256)
         energies_file = out_dir / "energies.npz"
-        np.savez_compressed(energies_file, u_kn=u_kn, time_ps=times_ps, potential_kj_mol=potential,
-                            volume_nm3=volume, lambda_index=int(window["index"]))
-        total_steps = eq_steps + n_samples * interval_steps
+        np.savez_compressed(energies_file, u_kn=u_kn, time_ps=clock.times_ps(n_samples), potential_kj_mol=potential,
+                            volume_nm3=volume, lambda_index=int(window["index"]), sampling_sha256=digest,
+                            **clock.grid(),
+                            **({"fixed_box_nm": cell} if cell is not None else {}))
+        timing = clock.record(n_samples)
         outcome.update({
             "index": int(window["index"]),
             "lambda": window.get("lambda"),
             "parameters": params,
             "ensemble": ensemble,
+            "fixed_box_nm": cell,
             "platform": platform_used,
             "restarted_from": str(restart_state) if restart_state else None,
             "start_minimisation": start_min,
-            "timestep_fs": float(ts_fs),
-            "equilibration_time_ns": float(equilibration_time_ns),
-            "sampling_time_ns": float(n_samples * sample_interval_ps / 1000.0),
-            "sample_interval_ps": float(sample_interval_ps),
+            **timing,
+            "requested_equilibration_time_ns": float(equilibration_time_ns),
+            "requested_sampling_time_ns": float(sampling_time_ns),
+            "requested_sample_interval_ps": float(sample_interval_ps),
+            "state_sha256": state_sha256,
+            "energies_sha256": sha256_file(energies_file),
             "n_samples": int(n_samples),
-            "steps": int(total_steps),
             "wall_time_s": round(wall, 1),
-            "ns_per_day": round(total_steps / steps_per_ps / 1000.0 / wall * 86400.0, 2) if wall > 0 else None,
+            "ns_per_day": round(timing["steps"] * ts_fs / 1e6 / wall * 86400.0, 2) if wall > 0 else None,
             "mean_potential_kj_mol": float(potential.mean()),
             "mean_volume_nm3": float(volume.mean()) if is_periodic else None,
             "state_file": str(state_file),
@@ -523,7 +622,7 @@ def run_fep(
     # --- argument checks that must not spend the node ---------------------
     for name, value, lo in (("sampling_time_ns", sampling_time_ns, 0.0), ("sample_interval_ps", sample_interval_ps, 0.0),
                             ("equilibration_time_ns", equilibration_time_ns, -1e-12), ("temperature_kelvin", temperature_kelvin, 0.0)):
-        if not isinstance(value, (int, float)) or value <= lo:
+        if type(value) not in (int, float) or not math.isfinite(value) or value <= lo:
             return _fail(code="invalid_parameter_value", message=f"{name} must be > {max(lo, 0.0):g}, got {value!r}")
     if int(round(sampling_time_ns * 1000.0 / sample_interval_ps)) < 1:
         return _fail(code="invalid_parameter_value", message=
@@ -538,12 +637,15 @@ def run_fep(
     if node_mode:
         from mdclaw._node import begin_node, resolve_node_inputs, validate_node_execution_context
 
-        inputs = resolve_node_inputs(job_dir, node_id, "fep")
+        explicit = {key: _call[key] for key in ("system_xml_file", "topology_pdb_file", "state_xml_file",
+                                                 "fep_protocol_file", "restart_from") if _call[key]}
+        inputs = resolve_node_inputs(job_dir, node_id, "fep", explicit_paths=explicit)
         if "input_resolution_error" in inputs:
             # Nothing ran: the node stays pending (same as analyze_fep) so the
             # DAG can be fixed and the same node run again.
             err = inputs["input_resolution_error"]
-            code = inputs.get("input_resolution_code") or "input_resolution_blocked"
+            code = inputs.get("input_resolution_code") or (
+                "fep_hybrid_topology_required" if explicit else "input_resolution_blocked")
             return _fail(
                 code=code, message=err,
                 details=create_validation_error(
@@ -555,18 +657,20 @@ def run_fep(
                     code=code,
                 ),
             )
-        system_xml_file = system_xml_file or inputs.get("system_xml_file")
-        topology_pdb_file = topology_pdb_file or inputs.get("topology_pdb_file")
-        state_xml_file = state_xml_file or inputs.get("state_xml_file")
-        fep_protocol_file = fep_protocol_file or inputs.get("fep_protocol_file")
-        restart_from = restart_from or inputs.get("restart_from")
-        restart_windows_file = restart_windows_file or inputs.get("fep_parent_windows_file")
+        # A sibling may supply a partial index. A child extends only its own parent.
+        parent_index = inputs.get("fep_parent_windows_file")
+        if parent_index and restart_windows_file and Path(restart_windows_file).resolve() != Path(parent_index).resolve():
+            return _fail("fep_windows_incompatible", "Omit --restart-windows-file to extend this node's FEP parent.")
+        system_xml_file = inputs.get("system_xml_file")
+        topology_pdb_file = inputs.get("topology_pdb_file")
+        state_xml_file = inputs.get("state_xml_file")
+        fep_protocol_file = inputs.get("fep_protocol_file")
+        restart_from = inputs.get("restart_from")
+        restart_windows_file = parent_index or restart_windows_file
         eq_final_ensemble = inputs.get("eq_final_ensemble")
         eq_pressure_bar = inputs.get("eq_pressure_bar")
         topology_hmr = inputs.get("topology_hmr")
         chain_identity_map_file = inputs.get("chain_identity_map_file")
-    hmr, _implicit, timestep_fs = _resolve_topology_run_settings(
-        hmr=hmr, implicit_solvent=None, topology_hmr=topology_hmr, timestep_fs=timestep_fs)
     if not (system_xml_file and topology_pdb_file and fep_protocol_file):
         return _fail(code="fep_hybrid_topology_required", message=
                      "the hybrid XML triple and fep_protocol.json are required "
@@ -578,13 +682,28 @@ def run_fep(
     try:
         protocol = load_protocol(fep_protocol_file)
         protocol_windows = protocol["windows"]
+        identity = leg_identity({"system_xml_file": system_xml_file, "fep_protocol_file": fep_protocol_file,
+                                 "hybrid_manifest_file": inputs.get("hybrid_manifest_file") if node_mode else None}, protocol)
+        if reason := unsupported_restraint(identity, restraint_atoms):
+            from mdclaw.node.failure import condition_recovery
+
+            return _fail("invalid_parameter_value", reason,
+                         **condition_recovery(job_dir, node_id, "restraint_atoms", reason))
         if restart_windows_file:
-            parent_index_meta = load_windows_index(restart_windows_file)
+            try:
+                parent_index_meta = load_sampled_leg(restart_windows_file)
+                result["warnings"].extend(parent_index_meta["warnings"])
+                # The child's single index describes every inherited segment.
+                # A nearby schedule can be compared, but cannot relabel them.
+                if identity["protocol_sha256"] != parent_index_meta["identity"]["protocol_sha256"]:
+                    raise FepRunError("fep_windows_incompatible", f"{restart_windows_file}: different lambda protocol or mutation")
+                require_same_leg(identity, parent_index_meta["identity"], restart_windows_file, preparing=True)
+            except FepRunError as exc:
+                if node_mode and inputs.get("fep_parent_windows_file"):
+                    return _fail(exc.code, str(exc), retry_same_node=False,
+                                 next_action="Create a new fep node under a compatible completed fep or eq parent.")
+                return _fail(exc.code, str(exc), next_action="Supply a valid compatible fep_windows.json or omit --restart-windows-file.")
             parent_windows = parent_index_meta["windows"]
-            if parent_index_meta.get("n_protocol_windows") not in (None, len(protocol_windows)):
-                raise FepRunError(code="fep_windows_incompatible",
-                                  message=f"{restart_windows_file} was sampled with {parent_index_meta.get('n_protocol_windows')} "
-                                  f"protocol windows, this topology has {len(protocol_windows)}")
         extending = bool(node_mode and inputs.get("fep_parent_windows_file"))
         if lambda_indices in (None, "", "all") and extending:
             # fep -> fep extension: the parent's set, unless the user narrows it.
@@ -592,7 +711,7 @@ def run_fep(
         else:
             indices = parse_lambda_indices(lambda_indices, len(protocol_windows))
         # Only windows that are continued need a restart state; carried-over
-        # windows need nothing beyond their energies (checked by analyze_fep).
+        # windows retain the cell alongside their energies in new indexes.
         for i in indices:
             rec = parent_windows.get(i)
             if rec is not None and not (rec.get("state_file") and Path(rec["state_file"]).is_file()):
@@ -607,24 +726,45 @@ def run_fep(
                                   f"({sorted(parent_windows)}); a fep -> fep child extends its parent's windows only. "
                                   "Sample new windows in a sibling node under the eq parent.")
     except (ProtocolError, FepRunError) as exc:
+        if exc.code == "fep_protocol_invalid":
+            if node_mode:
+                return _fail(exc.code, str(exc), retry_same_node=False,
+                             next_action="Create a new fep branch under an equilibrated topology with a valid protocol.")
+            return _fail(exc.code, str(exc), next_action="Supply the original protocol matching the System or rebuild the topology.")
         return _fail(exc.code, str(exc))
 
     # --- hybrid System ----------------------------------------------------
     from mdclaw.simulation.xml_contract import _deserialize_xml_system, _load_xml_topology_inputs
 
     try:
-        xml_text = Path(system_xml_file).read_text()
-        missing = [p for p in protocol_parameter_names(protocol) if f'name="{p}"' not in xml_text]
-        if missing:
-            raise FepRunError(code="fep_hybrid_topology_required",
-                              message=f"system.xml is not a hybrid topology (missing global parameters {missing})")
-        del xml_text
         xml_inputs = _load_xml_topology_inputs(
             system_xml_file=system_xml_file, topology_pdb_file=topology_pdb_file, state_xml_file=state_xml_file)
+        system = _deserialize_xml_system(xml_inputs)
+        validate_protocol_system(protocol, system)
+        verify_sampling_system(identity, system, xml_inputs.topology, topology_hmr=topology_hmr, requested_hmr=hmr)
+        hmr, _implicit, timestep_fs = _resolve_topology_run_settings(
+            hmr=hmr, implicit_solvent=None, topology_hmr=identity["hmr"], timestep_fs=timestep_fs)
+        # A nonperiodic OpenMM State also serializes placeholder vectors.
+        xml_inputs.is_periodic = identity["is_periodic"]
+        if xml_inputs.is_periodic and xml_inputs.box_vectors is None:
+            xml_inputs.box_vectors = system.getDefaultPeriodicBoxVectors()
+        del system
     except FepRunError as exc:
+        if exc.code == "modern_system_hmr_mismatch":
+            return _fail(exc.code, str(exc), next_action="Omit --hmr to inherit the build setting. If the topology "
+                         "and masses disagree, rebuild the hybrid topology before sampling.")
         return _fail(exc.code, str(exc))
     except Exception as exc:  # noqa: BLE001
         return _fail(code="fep_hybrid_topology_required", message=f"could not load the hybrid XML triple: {type(exc).__name__}: {exc}")
+
+    if not _positive(timestep_fs):
+        return _fail("invalid_parameter_value", "timestep_fs must be finite and positive")
+    actual_interval = interval_steps(sample_interval_ps, timestep_fs) * timestep_fs / 1000
+    if not math.isclose(actual_interval, sample_interval_ps, rel_tol=1e-12):
+        message = (f"Sample interval {sample_interval_ps:g} ps rounds to {actual_interval:g} ps at "
+                   f"{timestep_fs:g} fs. Sample count is preserved and times report executed steps.")
+        logger.warning(message)
+        result["warnings"].append(message)
 
     # --- ensemble -------------------------------------------------------
     if pressure_bar is None:
@@ -632,26 +772,24 @@ def run_fep(
             pressure_bar = float(eq_pressure_bar) if eq_pressure_bar else 1.0
         elif eq_final_ensemble == "NVT":
             pressure_bar = None
-        elif parent_index_meta.get("pressure_bar") is not None or parent_index_meta.get("ensemble"):
+        elif "pressure_bar" in parent_index_meta or parent_index_meta.get("ensemble"):
             pressure_bar = parent_index_meta.get("pressure_bar")
         else:
             pressure_bar = 1.0
             result["warnings"].append("eq ensemble unknown; sampling NPT at 1 bar (pass --pressure-bar 0 for NVT).")
-    if pressure_bar is not None and pressure_bar <= 0:
-        pressure_bar = None
     if pressure_bar is not None and not xml_inputs.is_periodic:
         pressure_bar = None  # vacuum: no box to couple a barostat to
-    if parent_index_meta and (parent_index_meta.get("pressure_bar") or None) != pressure_bar:
-        return _fail(code="fep_windows_incompatible",
-                     message=f"the parent windows were sampled at pressure_bar={parent_index_meta.get('pressure_bar')} "
-                     f"({parent_index_meta.get('ensemble')}), this node would use {pressure_bar}; "
-                     "MBAR cannot pool different ensembles — match --pressure-bar")
+    try:
+        ensemble, pressure_bar = ensemble_settings({"pressure_bar": pressure_bar})
+        if parent_index_meta and ensemble_settings(parent_index_meta) != (ensemble, pressure_bar):
+            return _fail("fep_windows_incompatible", "parent ensemble or pressure_bar differs. Match --pressure-bar.")
+    except FepRunError as exc:
+        return _fail(exc.code, str(exc))
     parent_t = parent_index_meta.get("temperature_kelvin")
-    if parent_t is not None and abs(float(parent_t) - float(temperature_kelvin)) > 1e-6:
+    if parent_t is not None and float(parent_t) != float(temperature_kelvin):
         return _fail(code="fep_windows_incompatible",
                      message=f"the parent windows were sampled at {parent_t} K, this node would use {temperature_kelvin} K; "
                      "one index chains one temperature — match --temperature-kelvin")
-    ensemble = "NPT" if pressure_bar else "NVT"
 
     # --- positional restraint (one per leg) ---------------------------------
     parent_restraint = (parent_index_meta or {}).get("restraint") or None
@@ -659,32 +797,27 @@ def run_fep(
         # An extension keeps the parent's Hamiltonian; the flags need not be repeated.
         restraint_atoms = parent_restraint.get("selection")
         restraint_force_constant = float(parent_restraint.get("force_constant") or restraint_force_constant)
-    if parent_index_meta:
-        wanted = ({"selection": restraint_atoms, "force_constant": float(restraint_force_constant)}
-                  if restraint_atoms else None)
-        have = ({"selection": parent_restraint.get("selection"),
-                 "force_constant": float(parent_restraint.get("force_constant") or 0.0)}
-                if parent_restraint else None)
-        if wanted != have:
-            return _fail(code="fep_windows_incompatible",
-                         message=f"the parent windows were sampled with restraint {have}, this node would use {wanted}; "
-                         "one leg has one Hamiltonian — drop --restraint-atoms to inherit the parent's, or start a new "
-                         "leg under the eq node")
     eq_restart = Path(restart_from) if restart_from else None
     if eq_restart is not None and not eq_restart.is_file():
         return _fail(code="file_not_found", message=f"restart state not found: {eq_restart}")
     try:
+        fixed_box_nm = starting_box(xml_inputs, ensemble, parent_index_meta, indices, eq_restart)
         restraint = resolve_restraint(selection=restraint_atoms, force_constant=restraint_force_constant,
                                       xml_inputs=xml_inputs, reference_state=eq_restart,
                                       chain_identity_map_file=chain_identity_map_file)
     except FepRunError as exc:
         return _fail(exc.code, str(exc))
+    if parent_index_meta and not same_restraint(parent_restraint, restraint):
+        return _fail(code="fep_windows_incompatible",
+                     message="The positional restraint differs from the parent or its targets are unverified. "
+                     "Use the same selection, force constant and equilibrium reference, or sample a new leg.")
     if restraint:
         result["warnings"].extend(restraint["warnings"])
 
     # --- node context -----------------------------------------------------
+    from mdclaw.simulation.run_guard import context_refusal, md_preflight
+
     if node_mode:
-        from mdclaw.simulation.run_guard import context_refusal, md_preflight
 
         actual = {
             # Echo the user's own spelling ("0-6") so a declared condition
@@ -707,11 +840,11 @@ def run_fep(
         ctx = validate_node_execution_context(job_dir, node_id, "fep", actual_conditions=actual)
         if not ctx["success"]:
             return context_refusal(run_fep, _call, job_dir, node_id, ctx, actual, keep_pending=True)
-        # Where and on which platform the windows may integrate: refused
-        # before begin_node, so the node stays pending.
-        refusal = md_preflight(run_fep, _call, job_dir, node_id)
-        if refusal is not None:
-            return refusal
+    # Apply device policy for both direct and workflow calls before writing artifacts.
+    refusal = md_preflight(run_fep, _call, job_dir, node_id)
+    if refusal is not None:
+        return refusal
+    if node_mode:
         out_dir = (Path(job_dir) / "nodes" / node_id / "artifacts").resolve()
         out_dir.mkdir(parents=True, exist_ok=True)
         begin_node(job_dir, node_id)
@@ -735,6 +868,8 @@ def run_fep(
     index_file = out_dir / "fep_windows.json"
     index_payload = {
         "schema_version": WINDOWS_SCHEMA_VERSION,
+        "leg_identity": identity,
+        "fixed_box_nm": fixed_box_nm,
         "node_id": node_id,
         "fep_protocol_file": rel_to(fep_protocol_file, out_dir),
         "system_xml_file": rel_to(xml_inputs.system_xml_path, out_dir),
@@ -768,14 +903,14 @@ def run_fep(
                     " continuing" if parent else "")
         try:
             record = sample_window(
-                window=window, protocol_windows=protocol_windows, xml_inputs=xml_inputs,
+                window=window, identity=identity, protocol_windows=protocol_windows, xml_inputs=xml_inputs,
                 system_factory=lambda: _deserialize_xml_system(xml_inputs), out_dir=out_dir / _window_dirname(i),
                 restart_state=restart_state, minimise_start=parent is None,
                 temperature_kelvin=temperature_kelvin, pressure_bar=pressure_bar, timestep_fs=timestep_fs,
                 equilibration_time_ns=equilibration_time_ns, sampling_time_ns=sampling_time_ns,
                 sample_interval_ps=sample_interval_ps, trajectory_interval_ps=trajectory_interval_ps,
                 platform_name=platform_name, platform_properties=platform_properties, random_seed=random_seed,
-                restraint=restraint,
+                restraint=restraint, fixed_box_nm=index_payload["fixed_box_nm"],
             )
         except Exception as exc:  # noqa: BLE001
             code = exc.code if isinstance(exc, FepRunError) else "fep_sampling_failed"
@@ -785,14 +920,16 @@ def run_fep(
                          indexed_windows=sorted(windows_index),
                          sampled_windows=[w["index"] for w in result["windows"]],
                          fep_windows=str(index_file))
+        index_payload["fixed_box_nm"] = record.get("fixed_box_nm")
         segments = list(parent.get("segments", [])) if parent else []
         segments.append({
             "node_id": node_id, "energies_file": record["energies_file"],
-            "n_samples": record["n_samples"], "sampling_time_ns": record["sampling_time_ns"],
-            "equilibration_time_ns": record["equilibration_time_ns"],
+            "energies_sha256": record["energies_sha256"], "state_sha256": record["state_sha256"],
+            **{key: record[key] for key in (*GRID_KEYS, "steps", "n_samples", "sample_interval_ps",
+                                            "sampling_time_ns", "equilibration_time_ns")},
         })
-        windows_index[i] = {**record, "segments": segments,
-                            "total_sampling_time_ns": round(sum(s["sampling_time_ns"] for s in segments), 6)}
+        total = sampling_total(segments)
+        windows_index[i] = {**record, "segments": segments, "total_sampling_time_ns": total}
         result["windows"].append(record)
         result["platform"] = record["platform"]
         # Partial index after every window: a node killed by the scheduler
@@ -822,6 +959,10 @@ def run_fep(
     if node_mode:
         from mdclaw._node import complete_node
 
+        def uniform_value(key):
+            values = {w[key] for w in result["windows"]}
+            return values.pop() if len(values) == 1 else None
+
         complete_node(
             job_dir, node_id,
             artifacts={"fep_windows": "artifacts/fep_windows.json"},
@@ -829,9 +970,12 @@ def run_fep(
                 "tool": "run_fep",
                 "lambda_indices": indices,
                 "n_protocol_windows": len(protocol_windows),
-                "sampling_time_ns": float(sampling_time_ns),
-                "equilibration_time_ns": float(equilibration_time_ns),
-                "sample_interval_ps": float(sample_interval_ps),
+                "sampling_time_ns": uniform_value("sampling_time_ns"),
+                "equilibration_time_ns": uniform_value("equilibration_time_ns"),
+                "sample_interval_ps": uniform_value("sample_interval_ps"),
+                "requested_sampling_time_ns": float(sampling_time_ns),
+                "requested_equilibration_time_ns": float(equilibration_time_ns),
+                "requested_sample_interval_ps": float(sample_interval_ps),
                 "temperature_kelvin": float(temperature_kelvin),
                 "pressure_bar": pressure_bar,
                 "ensemble": ensemble,

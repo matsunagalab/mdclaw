@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from mdclaw.structure.source_io import is_water_block, pdb_ion_element, pdb_residue_blocks, pdb_residues
 from mdclaw.forcefield_catalog import (
     DNA_XML,
     LIPID_XML,
@@ -36,14 +37,6 @@ def _pdb_atom_name(line: str) -> str:
     return line[12:16].strip() if len(line) >= 16 else ""
 
 
-def _pdb_residue_key(line: str) -> tuple[str, str, str, str]:
-    chain_id = line[21:22].strip() if len(line) >= 22 else ""
-    resseq = line[22:26].strip() if len(line) >= 26 else ""
-    icode = line[26:27].strip() if len(line) >= 27 else ""
-    resname = line[17:21].strip() if len(line) >= 21 else ""
-    return chain_id, resseq, icode, resname
-
-
 def _pdb_residue_label(residue: dict) -> str:
     chain_id = residue["chain_id"] or "-"
     insertion = residue["insertion_code"]
@@ -52,43 +45,22 @@ def _pdb_residue_label(residue: dict) -> str:
 
 
 def _iter_pdb_residues(path: Path) -> list[dict]:
-    residues: list[dict] = []
-    current_key: tuple[str, str, str, str] | None = None
-    current: dict | None = None
-    segment_break_before_next = False
-
-    for line in path.read_text(encoding="utf-8", errors="ignore").splitlines():
-        if line.startswith("TER"):
-            if current is not None:
-                residues.append(current)
-            current_key = None
-            current = None
-            segment_break_before_next = True
-            continue
-        if not line.startswith(("ATOM", "HETATM")):
-            continue
-        key = _pdb_residue_key(line)
-        if key != current_key:
-            if current is not None:
-                residues.append(current)
-            chain_id, resseq, icode, resname = key
-            current_key = key
-            current = {
-                "chain_id": chain_id,
-                "residue_number": resseq,
-                "insertion_code": icode,
-                "resname": resname,
-                "atom_count": 0,
-                "atom_names": [],
-                "segment_break_before": segment_break_before_next,
-            }
-            segment_break_before_next = False
-        if current is not None:
-            current["atom_count"] += 1
-            current["atom_names"].append(_pdb_atom_name(line))
-
-    if current is not None:
-        residues.append(current)
+    lines = path.read_text(encoding="utf-8", errors="ignore").splitlines()
+    residues = []
+    start = 0
+    for (chain_id, resseq, icode, resname), block, _ in pdb_residues(lines):
+        residues.append({
+            "chain_id": chain_id,
+            "residue_number": resseq,
+            "insertion_code": icode,
+            "resname": resname,
+            "atom_count": len(block),
+            "ion_element": pdb_ion_element(lines[block[0]]) if len(block) == 1 else None,
+            "atom_names": [_pdb_atom_name(lines[i]) for i in block],
+            "segment_break_before": any(lines[i].startswith(("TER", "MODEL ", "ENDMDL"))
+                                        for i in range(start, block[0])),
+        })
+        start = block[-1] + 1
     return residues
 
 
@@ -99,16 +71,85 @@ def _normalize_solute_waters(lines: list[str]) -> set[int]:
     Match the entire residue just as prep does, since short model names can
     also be legitimate ligand names.
     """
-    from mdclaw.structure.crystal_waters import KEPT_WATER_RESNAME, is_water_block
-    from mdclaw.structure.pdb_utils import _pdb_residue_blocks
+    from mdclaw.structure.crystal_waters import KEPT_WATER_RESNAME
 
     indices = set()
-    for block in _pdb_residue_blocks(lines):
+    for block in pdb_residue_blocks(lines):
         if is_water_block(lines, block):
             for i in block:
                 lines[i] = lines[i][:17] + f"{KEPT_WATER_RESNAME:<4}" + lines[i][21:]
             indices.update(block)
     return indices
+
+
+def _single_column_map(chains, *, renumbered: bool = False) -> dict[str, str]:
+    """Reserve all existing IDs first. Only a renumbered copy may reuse IDs."""
+    from mdclaw.structure.pdb_utils import PDB_CHAIN_ID_POOL
+
+    ordered = dict.fromkeys(chains)
+    available = iter(c for c in PDB_CHAIN_ID_POOL if c not in ordered)
+    mapping = {}
+    for chain in ordered:
+        if len(chain) <= 1:
+            continue
+        label = next(available, None)
+        if label is None and not renumbered:
+            raise ValueError("Too many distinct PDB chains for a reversible one-column chain map.")
+        mapping[chain] = label or chain[-1]
+    return mapping
+
+
+def project_topology_chains(lines: list[str], *, component_name: str | None = None) -> dict[str, str]:
+    """Prepare the same reversible copy for all single-column topology readers.
+
+    A fourth residue letter occupies the same column as the first chain
+    letter. Resolve the full address first and leave four-letter names alone.
+    """
+    records = ("ATOM  ", "HETATM")
+    if not any(line.startswith(records) and line[20:21].strip() for line in lines):
+        return {}
+    residues = list(pdb_residues(lines, component_name=component_name))
+    mapping = _single_column_map(key[0] for key, _, _ in residues)
+    for (chain, *_), rows, _ in residues:
+        if chain not in mapping:
+            continue
+        for index in rows:
+            # Per-atom and TER records inherit the same resolved address.
+            deposited = lines[index][17:27]
+            i = index
+            while i == index or (i < len(lines) and lines[i].startswith(("ANISOU", "SIGATM", "SIGUIJ", "TER "))
+                                 and lines[i][17:27] == deposited):
+                lines[i] = lines[i][:20] + " " + mapping[chain] + lines[i][22:]
+                i += 1
+    return mapping
+
+
+def project_water_bond_names(lines: list[str], waters) -> bool:
+    """Give both readers the same water residue and atom names before bonding."""
+    from mdclaw.chemistry_constants import water_resnames
+    from mdclaw.structure.source_io import pdb_residue_name, water_atom_role
+
+    aliases = {"1H", "2H", "1HW", "2HW", "HW1", "HW2"}
+    residue_aliases = water_resnames() - {"HOH", "WAT"}
+    changed = False
+    for block in waters:
+        resname = pdb_residue_name(lines[block[0]])
+        names = {_pdb_atom_name(lines[i]) for i in block}
+        for i in block:
+            line = lines[i]
+            if resname.upper() in residue_aliases:
+                lines[i] = line = line[:17] + "HOH " + line[21:]
+                changed = True
+            name = _pdb_atom_name(line)
+            if name.upper() not in aliases or line[76:78].strip().upper() not in {"", "H"}:
+                continue
+            role = water_atom_role(name, "H")
+            if role in names:
+                raise ValueError(f"Conflicting water hydrogen aliases for {role} in {line[17:27]}.")
+            names.add(role)
+            lines[i] = line[:12] + f" {role:<3}" + line[16:]
+            changed = True
+    return changed
 
 
 def _write_packmol_safe_solute(source_pdb: Path, output_pdb: Path) -> int:
@@ -118,35 +159,37 @@ def _write_packmol_safe_solute(source_pdb: Path, output_pdb: Path) -> int:
     track by residue number, so theirs may wrap past 9999; they are written as
     ATOM records because it counts only those in the solute's volume.
     """
+    from mdclaw.structure.crystal_waters import KEPT_WATER_RESNAME
+
     source_text = source_pdb.read_text(encoding="utf-8", errors="ignore")
-    output_lines: list[str] = []
-    current_key: tuple[str, str, str, str] | None = None
-    residue_count = 0
     lines = source_text.splitlines()
-    water_lines = _normalize_solute_waters(lines)
-    for index, line in enumerate(lines):
-        if line.startswith("TER"):
-            current_key = None
-        if line.startswith(("ATOM", "HETATM")):
-            key = _pdb_residue_key(line)
-            is_water = index in water_lines
-            if key != current_key:
-                residue_count += 1
-                if residue_count > 9999 and not is_water:
-                    raise ValueError(
-                        "Packmol-facing PDB exceeds the 9999-residue PDB field"
-                    )
-                current_key = key
-            padded = line.ljust(80)
-            line = (
-                ("ATOM  " if is_water else padded[:6]) + padded[6:22]
-                + f"{(residue_count - 1) % 9999 + 1:4d} "
+    residues = list(pdb_residues(lines))
+    chains = [key[0] for key, _, _ in residues]
+    # Packmol restores the original identity by residue prefix after packing.
+    mapping = _single_column_map(chains, renumbered=True)
+    for index, ((chain, *_), block, _) in enumerate(residues):
+        water = is_water_block(lines, block)
+        if index >= 9999 and not water:
+            raise ValueError("Packmol-facing PDB exceeds the 9999-residue PDB field")
+        for i in block:
+            padded = lines[i].ljust(80)
+            prefix = "ATOM  " if water else padded[:6]
+            name = f"{KEPT_WATER_RESNAME:<4}" if water else padded[17:21]
+            if chain in mapping:
+                name = name[:3] + " "
+            lines[i] = (
+                prefix + padded[6:17] + name + f"{mapping.get(chain, chain):1}{index % 9999 + 1:4d} "
                 + padded[27:]
             ).rstrip()
-        output_lines.append(line)
+        # Once the chain pool is exhausted, a TER keeps adjacent segments
+        # distinct even when their temporary one-column labels coincide.
+        if index and chain != chains[index - 1]:
+            previous = chains[index - 1]
+            if mapping.get(chain, chain) == mapping.get(previous, previous):
+                lines[block[0]] = "TER\n" + lines[block[0]]
     trailing = "\n" if source_text.endswith("\n") else ""
-    output_pdb.write_text("\n".join(output_lines) + trailing, encoding="utf-8")
-    return residue_count
+    output_pdb.write_text("\n".join(lines) + trailing, encoding="utf-8")
+    return len(residues)
 
 
 _PACKMOL_NUCLEIC_ROLE_CHARGES = {
@@ -538,7 +581,7 @@ def _auto_metal_ion_packmol_charge_pdb_delta(pdb_path: Path) -> dict:
     the missing counter-ions.
     """
     from mdclaw.amber.content_detection import _standard_bare_ion_resname
-    from mdclaw.chemistry_constants import BARE_ION_CHARGES
+    from mdclaw.chemistry_constants import BARE_ION_CHARGES, CHARMM_MONATOMIC_IONS
 
     residues = _iter_pdb_residues(pdb_path)
     charge_tracking_resnames = _packmol_charge_tracking_resnames()
@@ -566,8 +609,9 @@ def _auto_metal_ion_packmol_charge_pdb_delta(pdb_path: Path) -> dict:
         # Only monoatomic residues enter the bare-ion path. This avoids
         # misreading an ion-named atom that belongs to a larger cofactor.
         ion_resname = _standard_bare_ion_resname(exact_resname) if atom_count == 1 else None
-        if ion_resname is not None:
-            formal_charge = int(BARE_ION_CHARGES[ion_resname])
+        charmm = CHARMM_MONATOMIC_IONS.get(exact_resname)
+        if ion_resname is not None or (charmm and residue["ion_element"] == charmm[0]):
+            formal_charge = int(BARE_ION_CHARGES[ion_resname]) if ion_resname is not None else charmm[1]
             if packmol_counts_this_residue:
                 already_counted = int(_PACKMOL_RECOGNIZED_ION_CHARGES.get(exact_resname, 0))
             contribution = formal_charge - already_counted

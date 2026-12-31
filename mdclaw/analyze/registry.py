@@ -89,7 +89,14 @@ def register_analysis_result(
         "warnings": [],
     }
 
-    begin_node(job_dir, node_id)
+    try:
+        begin_node(job_dir, node_id)
+    except FileNotFoundError:
+        from mdclaw.node.snapshot import node_missing_error
+
+        if (Path(job_dir) / "nodes" / node_id / "node.json").is_file():
+            raise
+        return node_missing_error(job_dir, node_id, expected_type="analyze")
     try:
         manifest = _load_analysis_manifest(manifest_file)
 

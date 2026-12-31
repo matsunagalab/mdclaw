@@ -150,19 +150,22 @@ def _load_json_settled(path: Path, *, attempts: int = READ_RETRY_ATTEMPTS,
     stays absent; a file that stays unparsable raises ``ValueError``, other
     persistent OS errors surface as ``OSError``.
     """
-    last: Optional[Exception] = None
-    for attempt in range(max(1, attempts)):
+    # Never retain a handled exception in this frame. Its traceback
+    # would keep the caller (including any live MD context) until cyclic GC.
+    for remaining in reversed(range(max(1, attempts))):
         try:
-            return json.loads(path.read_text())
+            record = json.loads(path.read_text())
+            if record is None:
+                raise ValueError(f"Null JSON record at {path}")
+            return record
         except (OSError, json.JSONDecodeError) as exc:
-            last = exc
-        if attempt + 1 < attempts:
-            time.sleep(delay)
-    if isinstance(last, FileNotFoundError):
-        return None
-    if isinstance(last, json.JSONDecodeError):
-        raise ValueError(f"Corrupt JSON at {path}: {last}") from last
-    raise last  # type: ignore[misc]
+            if not remaining:
+                if isinstance(exc, FileNotFoundError):
+                    return None
+                if isinstance(exc, json.JSONDecodeError):
+                    raise ValueError(f"Corrupt JSON at {path}: {exc}") from exc
+                raise
+        time.sleep(delay)
 
 
 def _read_node_json_path(node_json: Path, *, strict: bool = False) -> Optional[dict]:

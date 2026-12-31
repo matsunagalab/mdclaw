@@ -224,7 +224,9 @@ def _append_solvent_block(topology: Any, positions: Any, solvent_lines: list[str
     for residue in solvent.topology.residues():
         first = atom_lines[next(iter(residue.atoms())).index]
         chain = topology.addChain(id=residue.chain.id)
-        residue_id = first[22:26].strip()
+        # Use the same decoded ID as the reference PDBFile, including
+        # OpenMM's hexadecimal overflow (A000 after residue 9999).
+        residue_id = residue.id
         # Water keeps PDBFile's canonical name: OpenMM's createSystem keys
         # rigidWater and the hydrogenMass exemption on ``res.name == 'HOH'``,
         # so a WAT-named block would come out flexible with 4 amu hydrogens.
@@ -245,20 +247,34 @@ def _append_solvent_block(topology: Any, positions: Any, solvent_lines: list[str
     return topology, unit.Quantity(merged, unit.nanometer), len(atoms)
 
 
-def _looks_like_water(residue: Any) -> bool:
-    """One oxygen, at most two hydrogens, nothing else but massless extra points."""
-    heavy = hydrogens = 0
+def _water_oxygen(residue: Any, *, complete: bool = False):
+    """Return the unique oxygen of water, allowing missing H only during loading."""
+    oxygen = None
+    hydrogens = 0
     for atom in residue.atoms():
         element = atom.element
-        if element is None:
+        if element is None:  # extra sites
             continue
-        if element.symbol == "H":
+        if element.symbol in {"H", "D"}:
             hydrogens += 1
-        elif element.symbol == "O":
-            heavy += 1
+        elif element.symbol == "O" and oxygen is None:
+            oxygen = atom
         else:
-            return False
-    return heavy == 1 and hydrogens <= 2
+            return None
+    if hydrogens > 2 or (complete and hydrogens != 2):
+        return None
+    return oxygen
+
+
+def topology_water_oxygen(residue: Any, *, complete: bool = False):
+    """Use the same aliases and composition for loading and transformation."""
+    if residue.name.upper() in _water_resnames():
+        return _water_oxygen(residue, complete=complete)
+    return None
+
+
+def is_topology_water(residue: Any) -> bool:
+    return topology_water_oxygen(residue) is not None
 
 
 def _canonicalise_water_names(topology: Any) -> int:
@@ -271,10 +287,9 @@ def _canonicalise_water_names(topology: Any) -> int:
     receive repartitioned 4 amu hydrogens. Only residues whose composition
     is water are renamed. Returns the number renamed.
     """
-    names = _water_resnames()
     renamed = 0
     for residue in topology.residues():
-        if residue.name != "HOH" and residue.name.upper() in names and _looks_like_water(residue):
+        if residue.name != "HOH" and is_topology_water(residue):
             residue.name = "HOH"
             renamed += 1
     return renamed
@@ -421,7 +436,7 @@ def unrecognised_water_residues(topology: Any) -> list[str]:
     return [
         f"{residue.chain.id}:{residue.name}{residue.id}"
         for residue in topology.residues()
-        if residue.name != "HOH" and _looks_like_water(residue)
+        if residue.name != "HOH" and _water_oxygen(residue) is not None
     ]
 
 

@@ -1,7 +1,7 @@
 ---
 title: MDClaw Working Memo
 category: development
-updated: 2026-12-31
+updated: 2027-01-01
 ---
 
 # Working Memo
@@ -13,6 +13,539 @@ add the correction and say what it overturns.
 
 ---
 
+
+## 2027-01-01 — Preserve shell argument boundaries
+
+Quoting information is needed before Python consumes an option value.
+Record the potential for word splitting when scanning an expansion.
+Use the existing launcher grammar for shell builtin effects too, so
+command options have the same meaning during resource inference and
+function lookup. Nine failures included unquoted scalar operands and
+command prefixes. Lookup-only controls and quoted scalar operands were
+retained.
+
+## 2027-01-01 — Verify control flow across calls
+
+An early return can bypass a later function removal or replacement.
+Propagate that possibility through brace groups to the function boundary.
+For Python, consume options and their operands through one iterator and
+stop at a definite script path. This keeps a substitution within a path
+distinct from an array providing additional options. The preceding
+snapshot failed 17 of 20 checks, including an option operand supplying
+the module dispatch.
+
+## 2027-01-01 — Function scope and invocation boundaries
+
+A function can hide an external command until it is removed. Use the
+same binding transition for definition and removal. A possible removal
+keeps both alternatives for resource checks. A semicolon does not make
+that transition conditional. Literal stage permission is separate.
+An expansion in a Python option or module name can change dispatch even
+when it supplies just one word. Check that boundary before considering
+the application arguments. The preceding snapshot failed 35 of 37 checks
+covering function removal, option compatibility and dynamic dispatch.
+
+## 2027-01-01 — Python module dispatch in submission checks
+
+The earlier execution boundary still mistook a module name in application
+data for a Python launch. It also missed attached module arguments and
+versioned Python names. All 15 new checks failed before the correction.
+Five additional controls caught a false refusal of Python setup commands
+with MDClaw in the environment. Consume launcher options once. Only arguments
+to the selected MDClaw module can determine the node and GPU requirements.
+Reject array expansions that could change this decision.
+
+## 2027-01-01 — Execution boundaries and feasible co-ion pairs
+
+Check array expansions where the word count can affect the launcher
+or the MDClaw argument list. An unrelated message containing a literal
+array reference no longer blocks a CUDA submission. Dynamic launcher
+positions and ambiguous Python module arguments still require a rewrite.
+The shell and grant suites passed 284 checks.
+
+For two compensating ions, choosing the most distant water before
+checking its possible partners could reject a box after a tie in site
+distance. Search for the first feasible pair in the original order.
+Screen each water against the solute and ions once and replay candidates
+lazily. The previous choice is retained whenever it has a partner.
+Six permutations, their translated images and a control with multiple
+solutions passed, along with the existing geometry and co-ion checks.
+
+## 2027-01-01 — Separate loading from charge transformation
+
+A loader may accept water before hydrogens are added. A co-ion must
+start as a complete, neutral water. Reuse the same oxygen identity,
+count both hydrogen isotopes and include the extra sites in the charge
+sum. This prevents an incomplete or charged alias from defeating the
+intended box charge correction. For a mixed-precision frame count use
+the supplied operands at the ten-frame threshold, since the operands
+can round before division. The executed grid still uses binary64.
+Across the combined probes the version before these FEP edits passed
+22 of 46 checks. The revised version passed all 46.
+
+## 2027-01-01 — Verify which molecule changes in the co-ion transformation
+
+Correcting periodic distances could put a ligand named OPC first in the
+co-ion ranking when the mutation straddled a box face. The old planner
+accepted the name and one oxygen even in the presence of carbon.
+The planner now uses the topology loader's water predicate. The ligand
+remains part of the solute exclusion zone and its parameters stay
+unchanged. Check both particle parameters and selected indices across
+box images, residue order, aliases and the absence of suitable water.
+For the ten-frame Boresch cutoff, scalar promotion now preserves the
+input resolution of mixed Python and NumPy arguments. All 34 focused
+checks passed, up from 16. The comparison policy for ion species across
+legs is unchanged.
+
+A separate shell check covered numeric subscripts, assignment words,
+protected functions and the possibility that a pipeline's final stage
+runs in the parent. Keep external commands as possible bindings when
+a function definition is conditional. Such calls inform the resource
+check without authorizing a stage. All 273 shell and grant checks passed.
+
+## 2027-01-01 — Preserve array word boundaries
+
+A follow-up Bash comparison exposed eight failures in thirteen checks.
+Recursively reading array data as a command gave `function` special
+meaning and treated numeric indices as patterns. The scanner now keeps
+the assignment open across its data words. Each word shares quote and
+expansion handling with ordinary arguments, and an element assignment
+suppresses pathname expansion while retaining parameter expansion.
+All thirteen checks passed, including the following CUDA command.
+
+## 2027-01-01 — Exit status and sampling resolution
+
+An array initializer contains data, but expansion can still terminate
+the shell before a trap reset. Reuse the scanner's expansion rules and
+propagate only the possibility of failure. The four missed calls and
+five negative controls now match Bash. For Boresch sampling, use the
+precision of the supplied times at the ten-frame cutoff. Divide in
+binary64 so a large count represented by two float16 inputs stays
+finite. A float32 request of 30 fs at 3 fs produced ten frames on the
+executed 40 fs grid. All 273 tests in the three affected modules passed.
+
+## 2026-12-31 — Compatibility at the input boundaries
+
+The complete review caught four noncanonical ligand residue numbers that
+the topology reader accepted and the direct decoupling guard rejected.
+Share the reader's number conversion with water selection after grouping
+the original rows. Check nested launchers with one description of their
+argument boundaries, including environment and CPU affinity settings.
+Check shell expansion against Bash in the presence of a live exit handler.
+For the direct Boresch API, normalize integer and real floating scalars
+to the finite values that are saved. A duration scalar cannot be a
+temperature even when its implementation supplies a numeric conversion.
+
+## 2026-12-31 — Submission checks across the six review units
+
+Independent review found that a transient registry error could hide a
+failed parent. All four injected I/O and JSON failures reached the mock
+scheduler before the fix. All fourteen checks of missing, damaged and
+transient records then stopped before submission, including controls
+with a failed parent. Share the DAG index and member records across
+checks, but take a parent's current status and allocation together.
+A missing index is never cached as evidence for a repair directory.
+
+Bash ran the exit handler before the reset in seven termination cases.
+The scanner had missed five, including pipeline and subshell failures.
+The checks use recording functions and never evaluate a submitted script.
+
+Two more short CUDA runs of 8FNS matched 36 of 36 coordination checks
+each, following the earlier 35 of 36. One independent solvated charge
+test failed the dummy geometry limit. Replaying its fixed hydrogen
+coordinates reproduced the failure with and without correction on
+both the starting and revised sources. Other coordinates passed.
+The geometry limit is unchanged.
+
+## 2026-12-31 — Cross-checks after the six crystal-water changes
+
+All 720 paired checks passed at their respective checkpoints. Full
+collection and independent counterexamples then found additional paths.
+
+- Registration now owns the scheduler response from before dispatch.
+  Interruption at the return boundary previously allowed both workers to
+  run after the caller had aborted. The cancellation tests inject faults
+  at the actual call, return and receipt boundaries.
+- Reading a missing optional registry retained a traceback and the caller's
+  native context. Check each read error at the point of failure and release
+  bound step methods before restoring stdout. The PLUMED production CLI
+  again emitted a single JSON result on the Reference platform.
+- Joining separated water fragments requires a compatible assignment, even
+  for one unlabelled oxygen. Mutation and phosphorylation finish clash
+  removal before publishing the component ranges and ligand hashes.
+  A 14-atom ligand following two alternative waters kept indices 3 through
+  16 after selection and passed both decoupling endpoints.
+- Model pipeline and background scopes separately from a function's body.
+  Indirect calls use the same bounded command scan. Test resource decisions
+  against Bash with a recording function and a simulated scheduler.
+- In a short CUDA run of 8FNS, both 12-6 and 12-6-4 retained the eight
+  selected waters through preparation and system construction. The
+  end-point coordination check matched 35 of 36 site comparisons.
+  These checks do not measure water residence or model accuracy.
+
+## 2026-12-31 — Twenty-fourth crystal-water review
+
+All 22 reported symptoms reproduced before implementation. The starting
+worktree already passed the 424 earlier regression cases. We preserved
+each of six successive source trees and compared the same new tests
+against the preceding tree. The cases include old positive controls,
+permutations, fault injection and new APIs absent in older versions.
+
+1. Water classification and preservation share the selected oxygen
+   inventory across PDB rewrites and both builders. All 26 construction
+   checks passed, including a ligand and waters sharing a residue label.
+2. Submission attempts own their scripts. Scheduler identity and ordered
+   membership govern acquisition, cancellation and recovery. Fault tests
+   used simulated scheduler responses with real DAG and filesystem changes.
+3. A separate sampling registry owns each round configuration and its
+   generation. In a concurrent replacement test the old driver had run
+   a 340 K request at 300 K. The corrected path checks the generation
+   before publication and preserves the selected integrator temperature.
+4. Each preparation binds the ligand chemistry to its own coordinates.
+   Recompute component ranges after atom edits. A disulfide example lost
+   two hydrogens and phosphorylation added five atoms. Both derived
+   structures still yielded the original ten ligand atoms.
+5. Submission checks share the same projection of executable arguments.
+   Static Bash probes exercised unused definitions, nested calls, quoted
+   argument forwarding, co-processes, redirects and JSON precedence.
+   Shell-derived resource hints cannot authorize a batch.
+6. FEP and ABFE share temperature and thermal-energy checks. The eight-window
+   harmonic example previously attributed 1.235609 of 1.717320 kJ/mol to
+   phases. Assigning boundary crossings once restores the full sum and
+   leaves the total and its uncertainty unchanged. Boresch selection records
+   the executed integration grid and checks that all four torsion planes
+   exist. The skew-cell reference restraint energy fell from 1125.22 to
+   zero kJ/mol on OpenMM Reference. These synthetic controls test numerical
+   consistency and do not establish convergence of a free-energy estimate.
+
+The charge-correction contract still compares methods. Requiring equal
+ion species and interaction parameters in both legs remains a separate
+proposal. Short three-window examples with four samples per state gave
+insufficient overlap to quantify the effect of changing ion species.
+
+## 2026-12-31 — Twenty-second crystal-water review
+
+The follow-up reproduced all 15 findings. Six test files with identical
+hashes and 191 test IDs gave 142 failures and 49 passes on the frozen
+worktree, then 191 passes after the changes. These include fault injection,
+inconsistent inputs and positive controls. They do not measure failure
+rates in real workloads.
+
+1. MPS records the ordered allocation before submission. Submission,
+   observation and worker recovery share the same group decision. Across
+   the main revision and all 15 branch commits, immediate process exit
+   after the last registration still allowed two workers to finish. The
+   pre-fix worktree allowed zero and the revised code restored both. The
+   first successful adoption after a lost reply now covers both leaders.
+2. Only creation allocates node directories. Round publication commits
+   the full plan before exposing members. Recovery checks immutable
+   identity and preserves subsequent retirements. Independent closure
+   records prevent stale index updates from reopening a scheme.
+3. Legacy mutation endpoints must agree with the physical states. ABFE
+   comparisons require both temperatures. Checks on thermal energy,
+   signed free energy and uncertainty reject inconsistent representations.
+4. New samples carry executed step counts. For a historical 35 fs request
+   at a 2 fs timestep the writer discarded 17 steps. Original window
+   records and sample times identified a miscomputed 10 fs cumulative
+   value in a previously extended result. Reading it recovered 12 fs.
+   Two extensions brought that window to 20 and 28 fs while the other
+   two stayed at 4 fs. ABFE checks the declared phases against the
+   generated windows and normalizes endpoint roundoff for comparison.
+5. Resolve residue boundaries before interpreting the shared PDB column.
+   Terminal alanine kept all 11 atoms and calcium kept charge +2. Both
+   topology builders preserved adjacent water sites across name changes.
+   Ligand extraction requires one consistent assignment of the atom range
+   to the prepared chemistry, including when labels share an author chain.
+6. Project shell resource requirements separately for nested commands,
+   redirection operands and groups. Only literal commands can supply
+   stage conditions. A script is never executed during static inspection.
+
+Three independent reviewers repeated the additional cases after fixes.
+The checks passed for execution control (35), structure identity (21)
+and free energy (22). Scheduler faults used a simulated controller.
+The legacy tests used short Reference runs and synthetic ABFE leg reports.
+They do not establish free-energy convergence.
+
+The final checkout passed 5,091 regular tests and 165 selected slow tests.
+These counts include the 191 new tests and the two earlier regression
+sets (233 and 237). Of 5,372 collected IDs, ten lacked prerequisites and
+106 slow tests were outside the selection. The Molstar CLI interrupt test
+exceeded its ten-second shutdown limit in both parallel runs. The final
+shard passed on its own with the same timeout. The cause is unresolved.
+The five water models in the 12-6-4 force comparison with tleap and
+ParmEd passed. Ruff and CLI discovery passed.
+
+The default 8FNS preparation kept eight crystal waters. Both OPC branches
+retained the original two waters per Nd through minimization on CUDA.
+After a 1 ps warmup, 40 ps NVT and 40 ps NPT with solute heavy atoms
+restrained, 12-6 had seven original water oxygens within 3.2 Å of their
+respective sites and 12-6-4 had eight. At Nd204 in 12-6, the distance to
+water 342 increased from 2.556 Å at minimization to 4.780 Å at the final
+state. No bulk water replaced it within that radius. The coordination
+warning agreed with an independent count. The other 35 site snapshots
+matched the initial donors and waters. An earlier run during development
+matched all 36. These endpoints cannot establish continuous occupancy
+or rank ion models. All nine DAG nodes agreed with the CLI results and
+the index. The artifact check covered 41 distinct files.
+
+## 2026-12-31 — Twentieth crystal-water review
+
+The follow-up reproduced all 17 findings from review 20 on the previous
+worktree. Its 201 Python source files matched the prior verification.
+For 233 identical test IDs in ten files, 156 failures and 77 passes became
+233 passes. The failures include injected faults and malformed artifacts.
+The counts give no estimate of their incidence in production.
+
+1. Reserve every node directory exclusively before publishing staged
+   records. Reconcile active rounds against the node records under lock.
+   A stale index cannot replace a completed node or keep a driver polling
+   a completed attempt. Each directory is published separately. A hard
+   interruption between renames can still require recovery.
+2. Partition waters before reordering alternate positions. Across all 15
+   branch commits, inserting a different chain gave three waters and the
+   adjacent control gave two. The previous worktree gave two and three.
+   Both now give three, or six across two assembly copies. Mixed hydrogen
+   names gave six O–H distances of 0.9573 Å. A reversible chain projection
+   recovered all 4,305 atoms including 1,434 waters in both builders and
+   preserved charges +2, +2 and +3. Reject ambiguous ligand components.
+3. Check sampled segments and restart states against their physical
+   configuration and content. Pool verified copies once. Accept old HMR
+   defaults only with corroborating mass, build and time evidence. Three
+   windows from `9e7249e0` extended from 5/5/5 to 15/5/5 samples over two
+   restarts. Preserve the 17 original files. Canonicalize ABFE endpoints
+   before signing the protocol. Legacy evidence cannot prove content
+   integrity in the absence of a digest.
+4. Count actual starts independently of retirements. One retirement at
+   the 2 ns limit no longer starts another segment. Raising the limit to
+   3 ns runs the remaining segment. Only the scheme tools own closure.
+5. Determine resource needs independently of unrelated shell expansions.
+   Hold MPS leaders until all registrations are durable, verify worker
+   slots and keep grants across interrupted tracker writes. A pre-commit
+   worker cannot run. A claimed worker survives an attempted rollback.
+   The Slurm fault tests use a simulated scheduler.
+6. Validate finite leg results and Boresch parameters. Record times from
+   executed steps. With 4 fs steps and a requested 10 fs interval, ten
+   samples took 80 fs. The index, NPZ and XML agreed on 160 fs after
+   extension, including extension of a previous writer's output.
+
+Three independent reviews prompted additional checks on registration
+interruptions, CLI argument precedence, clean container environments,
+ligand identity, calcium aliasing, archive copies and missing uncertainty.
+The original 235 tests from the previous review yielded 233 passes and
+two expected refusals. Both old NVT fixtures rewrote an archive while
+retaining the new writer's digest. Replaying the previous writer's
+untouched periodic and nonperiodic outputs and the corresponding old
+fixtures succeeded in all four cases. The updated selection passed all
+237 tests including two more water naming cases.
+
+Across 5,181 collected test IDs, 4,904 standard and 118 targeted slow
+tests passed after reruns. Ten standard tests lacked optional inputs or
+a license, and 149 other slow tests were outside the selection. A Molstar
+shutdown timeout did not recur on replay of its 550-test shard. The two
+intermittent FEP geometry failures passed four paired reruns and the
+selected slow suite without changing acceptance criteria. Their frequency
+and cause remain unknown. Ruff and CLI discovery passed.
+
+Two short CUDA runs of 8FNS used default preparation (eight crystal
+waters), OPC, 12-6 and 12-6-4. Both preserved the deposited waters through
+minimization. The intermediate build matched the original waters at 36/36
+sampled site endpoints. At 12-6-4 equilibration Nd202 gained Asp61 OD2
+at 3.19172 Å. The final build matched the original waters at 35/36.
+At 12-6 equilibration Nd204 retained water 337, water 342 moved from
+2.56970 to 6.27000 Å and a bulk oxygen was 2.49236 Å away. Both warnings
+agreed with independent calculations on the saved coordinates. All-donor
+agreement was 35/36 in each run. These are discrete observations with
+solute restraints. They do not establish continuous residence, a model
+ranking or free energy convergence.
+
+## 2026-12-31 — Eighteenth crystal-water review
+
+All 18 findings were reproducible on the worktree with the seventeenth
+review fixes. The same 235 test IDs on identical test files yielded 143
+failures and 92 passes on that snapshot and 235 passes after repair.
+These counts include additional cases from three independent reviewers.
+
+The changes were grouped by the decision each tool needs to make.
+
+1. A started round finishes its remaining segments and policy before the
+   cumulative time limit applies. Check closure when claiming or creating
+   work. A limit of 2.1 ns now stops three 0.7 ns segments exactly.
+2. Use evidence from the original System to distinguish historical vacuum
+   placeholders from periodic NVT cells. All eleven older vacuum fixtures
+   could be extended and collected. Two historical versions also passed
+   vacuum and periodic reanalysis. Equal-volume cells with different
+   vectors remain incompatible.
+3. Resolve sites in input order through assembly copies and explicit
+   source overrides. Validate hydrogen assignment across interleaved
+   positions. Nonadjacent, swapped waters gave 0.95731 Å O–H bonds after
+   readback. A Packmol check with Mg, Mg and Nd on three chains, including
+   two extended chain IDs, preserved their identities and total +7 charge.
+4. Check leg settings and archive ownership for extension and analysis.
+   Reject additional positional restraints in ABFE. The four new short
+   Reference cases used 2 fs without HMR and 4 fs with HMR. Hard links
+   to one archive count once within a window and cannot supply another
+   window. Distinct copies of unlabelled legacy files cannot be identified
+   by file identity alone. Reanalyze old reports missing periodicity before
+   comparison with new reports. The short runs verify input compatibility.
+   Free energy convergence was outside this check.
+5. Reconcile the node and index after a failed write and replay an
+   interrupted release event from the committed record. Preserve existing
+   results when the owner cannot be read. An incomplete directory listing
+   cannot silently drop an indexed replica.
+6. Check the effective CLI arguments, job identity, slot, batch order and
+   prior revocations. Use the same terminal Slurm states throughout.
+   Independent mock probes covered seven valid batches, fifteen invalid
+   batches rejected before the first call and seven GPU resource choices.
+
+The non-slow suite and environment-specific reruns covered 4,738 passes
+and 10 skips. Seven needed MODELLER or a licence, two needed local 4MN3
+or 12CA deposits and one needed campaign data. The final slotless-worker
+change followed the full run. All seven test modules referencing the batch
+path were rerun, including two added cases. Counts are by unique test ID.
+Another 37 selected slow tests passed. CLI discovery and Ruff passed.
+
+Two CUDA runs of 8FNS each retained the original eight waters at all
+36 sampled site endpoints through OPC solvation, 12-6 and 12-6-4 builds,
+minimization and short restrained equilibration. The full donor set matched
+36/36 and 35/36 times. At the second 12-6 endpoint, Asp61 OD2 moved from
+3.53786 Å after minimization to 3.15670 Å from Nd202, inside the 3.2 Å
+cutoff. Original waters 322 and 328 remained at 2.42366 and 2.39100 Å.
+These discrete observations do not establish continuous retention. The
+last legacy MPS change was outside the CUDA workflow.
+
+## 2026-12-31 — Seventeenth crystal-water review
+
+All 11 reported issues reproduced on the worktree with the sixteenth
+review fixes. Against that snapshot, 59 tests failed and 47 passed.
+The same 106 tests passed after the changes. Additional checks during
+implementation and independent review reproduced 31 more failures and
+included 17 controls. All 154 distinct test IDs passed on the final
+sources. These overlap with the suites below.
+
+The previous noncontiguous-site fix missed two-character PDB chains,
+interleaved unlabelled ions and repeated water positions. The input
+row index now determines the order of water alternatives even when
+Gemmi coalesces residues by name. Readback through OpenMM verified
+both oxygen and hydrogen coordinates for interleaved water aliases
+and atom-major order. The prepared PDB also loaded from a source with
+two-character chains. Direct OpenMM parsing of the original extended
+chain columns remains limited.
+
+The prior FEP compatibility checks still allowed the wrong protocol on
+a restrained complex, pooling of different periodic NVT boxes, and
+contradictory leg evidence. Sampling, analysis and extension now share
+the checks for leg identity and ensemble. The tests covered equal
+volumes with different cell shapes, NPT fluctuations, missing protocols,
+conflicting manifests, truncated energy archives and changing the parent
+System before adding a restraint. Missing historical evidence limits
+what can be verified. These tests did not measure a free-energy bias.
+
+Fault injection covered terminal index publication and concurrent index
+rebuilding. Mock Slurm tests covered a missing tracker, interrupted MPS
+registration, rollback and follower recovery. Retry commands preserve
+JSON arguments and rounds budgets. A repeated call at an already reached
+aggregate target advanced zero additional rounds.
+
+The structure suite passed 371 cases and the FEP/ABFE suite passed 207,
+including slow tests. Ruff and CLI discovery passed.
+The full non-slow suite passed 4,562 tests in 1,522 s. Ten skipped
+(seven MODELLER environment or license checks, two missing local
+deposits and one missing campaign dataset). It deselected 214 slow
+tests and reported one dependency warning from SST2.
+
+A new 8FNS run completed all nine nodes with eight retained waters
+at preparation and OPC solvation. The 12-6 and 12-6-4 branches used
+CUDA for minimization and equilibration with restraints on 778 protein
+heavy atoms and four Nd ions. Each branch ran 500 warmup steps,
+10,000 NVT steps and 10,000 NPT steps. Across nine saved stages and
+four sites, all 36 observations matched the original oxygen identities
+within 3.2 Å. Protein plus crystal-water counts were 7+2, 7+2, 7+2
+and 8+2 at Nd201–204, with no other water oxygen in those shells.
+The saved stages do not establish uninterrupted residence.
+
+
+## 2026-12-31 — Sixteenth crystal-water review
+
+We reproduced the 11 priority findings and the rounds command issue on
+the branch with the preceding review fixes. Two further findings concerned
+test selection and the preparation guide. Independent re-review expanded
+the cases to repeated CIF chain parts, equivalent water names, FEP window
+pooling and restarts, and interrupted MPS tracking. Across staged probes,
+64 distinct failing test IDs and 24 controls passed on the final tree.
+The focused run passed 89 tests including one additional signature check.
+The two water test modules retained all 57 cases, with 32 fast and 25 slow.
+All 193 related tests passed, including the Amber force comparisons.
+These suites overlap.
+
+Preparation now distinguishes site identity from record order and keeps
+numeric insertion codes distinct. Explicit 12-6-4 builds require actual
+water residues. Retry hints preserve solvent and ion choices, and direct
+MD calls enforce the same device selection policy as workflow runs.
+Fault injection covered interrupted failure publication, job registration,
+release of follower reservations and terminal index repair. These were
+mock scheduler tests.
+
+The SER to LEU test reproduced two versus one shared beta hydrogens.
+The comparison now checks local dummy masses, constraints and bonded
+terms. Window extensions and pooling also check the sampled system and
+restraint targets. Legacy mutation builds can lack evidence beyond atom
+counts. The tests establish incompatibility detection, without measuring
+a free-energy bias. Placement and endpoint failures no longer publish
+runnable hybrids.
+
+The final CUDA run on the local 8FNS deposit took 219 s including independent
+checks. All nine nodes completed. Preparation and OPC solvation retained
+eight waters. Both 56,876-particle branches used minimization, 500 warmup
+steps and 10,000 steps each of NVT and NPT with positional restraints on
+778 protein atoms and four Nd ions. Only the 12-6-4 XML contained the C4
+force. All 36 site comparisons at nine saved stages agreed on the identities
+of the coordinating atoms within 3.2 Å. Nd201 through Nd204 retained 7+2,
+7+2, 7+2 and 8+2 protein and crystal-water oxygens with no bulk water in
+these snapshots. Continuous retention, unrestrained stability and relative
+model accuracy remain untested.
+
+The non-slow suite passed 4,445 tests with 12 skips and 192 deselections
+in 1,447.59 s. Binding the host Pixi executable read-only into the SIF let
+all three Molstar MCP cases pass in this run. Two skipped JavaScript tests
+passed in a separate run with a read-only Node.js bind. The remaining ten
+needed MODELLER or its license (seven), missing structure deposits (two)
+or a campaign artifact (one). Ruff, CLI discovery and the source hash
+comparison passed. The full slow suite was outside this run.
+
+## 2026-12-31 — Fifteenth crystal-water review and CUDA verification
+
+We addressed the nine review findings and four related defects on top of
+`9e7249e0`. The independent follow-up also found cases involving hydrogen-only
+water alternatives, mixed ion and water sites before component splitting,
+free amino acids on a protein chain, numeric insertion codes, fixed dry
+solvent choices and interrupted round recovery. Across the staged reproductions,
+50 distinct failing test IDs passed in the final focused run. All 56 new
+cases and 35 existing checks passed. The scheduler failure cases used fault
+injection. A separate 11,254-water TIP3P box preserved every oxygen site
+through both Amber and OpenMM topology construction on CPU.
+
+After a GPU interruption we repeated the 8FNS workflow from the local
+deposit in a fresh study. OpenMM 8.6.1 on an RTX A6000 completed all nine
+nodes in 231 s including the independent checks. Default prep kept eight
+waters. Both OPC systems had 56,876 particles and four +3 Nd ions.
+Only the 12-6-4 XML contained the extra ion C4 force. Each branch used CUDA
+minimization, 500 warmup steps, 10,000 NVT steps and 10,000 NPT steps with
+restraints on 778 protein atoms and four Nd ions.
+
+All 36 comparisons (four sites at nine saved stages) matched the original
+donor and water identities within 3.2 Å. Nd201 through Nd204 retained
+7+2, 7+2, 7+2 and 8+2 protein and crystal-water oxygens, respectively.
+No bulk water entered those shells at the sampled endpoints. These checks
+cannot establish continuous retention, unrestrained stability or superiority
+of either force field.
+
+The final non-slow SIF run collected 4,551 tests with 4,383 passes, 12 skips,
+155 deselections and one failure in the Molstar Pixi wrapper. The installed
+cuda118 environment was visible but the Pixi executable was absent from
+the container PATH. All three Molstar MCP cases passed separately under
+host Pixi and again in the SIF with the host Pixi executable bound read-only
+at `/usr/local/bin/pixi`. The shared image was unchanged. Ruff passed and
+CLI discovery listed 100 tools.
 
 ## 2026-12-31 — Resolve the fourteenth crystal-water review and three existing defects
 

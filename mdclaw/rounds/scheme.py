@@ -1,6 +1,6 @@
 """Sampling schemes: what a round-driven run is, and how its nodes are named.
 
-A scheme lives under ``progress.json.params.sampling_schemes[<scheme_id>]``.
+The job registry is projected into ``progress.json.params.sampling_schemes``.
 It names the stage tool that runs one segment, the completed node(s) the
 first round starts from, how many replicas run, and the policy that plans
 the next round: the built-in ``replicas`` rule (every replica continues) or
@@ -12,7 +12,7 @@ Node ids follow the structured rule of ``create_node(_node_id=...)``:
 - policy node (``analyze``): ``analyze_<scheme>_r<round>[_t<attempt>]``
 
 so a directory listing sorts by scheme, round and replica, and the state of
-a scheme is read back from the ids and statuses in ``progress.json`` alone.
+a scheme uses the index, node records, and its durable closure if present.
 """
 
 from __future__ import annotations
@@ -24,20 +24,23 @@ import random
 import re
 import shlex
 from datetime import datetime, timezone
+from decimal import Decimal
 from pathlib import Path
 from typing import Any, Callable, Optional
 
 from mdclaw._common import setup_logger
 from mdclaw._lock import file_lock
+from mdclaw.node import publication
 from mdclaw._tool_meta import tool_node_type
-from mdclaw.node.constants import ID_LIST_CAP
-from mdclaw.node.io import _atomic_write_json, _read_artifact_from_node, _read_node_json
-from mdclaw.node.progress import _load_progress_v3
+from mdclaw.node.constants import ID_LIST_CAP, SAMPLING_SCHEMES
+from mdclaw.node.io import _read_artifact_from_node, _read_node_json
+from mdclaw.node.progress import _load_progress_v3, reconcile_active_nodes
+from mdclaw.node import round_registry
 from mdclaw.node.owner import owner_liveness
 
 logger = setup_logger(__name__)
 
-PARAMS_KEY = "sampling_schemes"
+PARAMS_KEY = SAMPLING_SCHEMES
 SCHEME_SCHEMA_VERSION = 1
 REPLICAS_POLICY = "replicas"
 DEFAULT_STAGE_TOOL = "run_production"
@@ -142,7 +145,7 @@ def _progress_path(job_dir: str) -> Path:
     return Path(job_dir).resolve() / "progress.json"
 
 
-def _read_progress(job_dir: str) -> dict:
+def _read_progress(job_dir: str, *, locked: bool = False) -> dict:
     jd = Path(job_dir).resolve()
     if not jd.is_dir():
         # Inside a container only the bound directories exist: a job_dir that
@@ -155,7 +158,7 @@ def _read_progress(job_dir: str) -> dict:
                      "(the launcher binds the working directory and absolute path arguments)."),
         )
     try:
-        progress = _load_progress_v3(jd / "progress.json")
+        progress = _load_progress_v3(jd / "progress.json", locked=locked)
     except ValueError as exc:
         raise RoundsError(code="rounds_job_invalid", message=str(exc)) from exc
     if progress is None:
@@ -181,28 +184,37 @@ def read_scheme(job_dir: str, scheme_id: str) -> dict:
 
 def write_scheme(job_dir: str, scheme: dict, *, overwrite: bool = False) -> None:
     jd = Path(job_dir).resolve()
+    if not jd.is_dir():
+        _read_progress(job_dir)  # report an unbound job directory
     with file_lock(jd / "progress.lock"):
-        progress = _read_progress(job_dir)
+        progress = _read_progress(job_dir, locked=True)
         params = progress.setdefault("params", {})
         schemes = params.setdefault(PARAMS_KEY, {})
         existing = schemes.get(scheme["scheme_id"])
+        if existing is not None and (existing.get("closed") or publication.pending(jd)):
+            raise RoundsError(code="rounds_scheme_exists",
+                              message="A closed scheme or a scheme with a pending publication cannot be replaced.")
         if existing is not None and not overwrite:
             raise RoundsError(
                 code="rounds_scheme_exists",
                 message=f"scheme {scheme['scheme_id']!r} is already recorded; pass overwrite=True "
                         "to replace it before its first round runs",
             )
-        if existing is not None and _scheme_has_nodes(progress.get("nodes") or {}, scheme["scheme_id"]):
+        # Registration is rare. Also consult the directories because an
+        # old index can predate both the first round and the scheme itself.
+        nodes = jd / "nodes"
+        if (_scheme_has_nodes(progress.get("nodes") or {}, scheme["scheme_id"])
+                or (nodes.is_dir() and _scheme_has_nodes((p.name for p in nodes.iterdir()), scheme["scheme_id"]))):
             raise RoundsError(
                 code="rounds_scheme_exists",
                 message=f"scheme {scheme['scheme_id']!r} already has rounds in this job; a scheme "
                         "cannot change under its nodes. Use a new scheme_id.",
             )
         schemes[scheme["scheme_id"]] = scheme
-        _atomic_write_json(jd / "progress.json", progress)
+        round_registry.publish(jd, progress)
 
 
-def _scheme_has_nodes(nodes_index: dict, scheme_id: str) -> bool:
+def _scheme_has_nodes(nodes_index, scheme_id: str) -> bool:
     for nid in nodes_index:
         match = SEGMENT_ID_RE.match(nid) or POLICY_ID_RE.match(nid)
         if match and match.group("scheme") == scheme_id:
@@ -276,6 +288,11 @@ def normalize_scheme(spec: Any, *, job_dir: str) -> dict:
     reserved = sorted(set(stage_args) & _RESERVED_STAGE_ARGS)
     if reserved:
         raise _bad(f"stage_args must not set {reserved}; the driver sets them per segment")
+    # Pin defaults while the stage implementation is available. The MPS
+    # driver can later run on a host without the simulation libraries.
+    duration = segment_duration(stage_args, stage_fn)
+    if duration is not None:
+        stage_args = {**stage_args, "simulation_time_ns": duration}
 
     start = spec.get("start")
     if not isinstance(start, dict):
@@ -401,6 +418,42 @@ def _validate_start_nodes(job_dir: str, node_ids: list[str]) -> None:
 
 def _real_number(value: Any) -> bool:
     return not isinstance(value, bool) and isinstance(value, (int, float)) and math.isfinite(value)
+
+
+def segment_duration(stage_args: dict, stage_fn: Optional[Callable]) -> Optional[float]:
+    """Resolve a future segment's length from a stored argument or the actual stage signature."""
+    if "simulation_time_ns" in stage_args:
+        value = stage_args["simulation_time_ns"]
+        if not _real_number(value) or value <= 0:
+            raise _bad("stage_args.simulation_time_ns must be a finite positive number")
+        return float(value)
+    if stage_fn is not None:
+        try:
+            value = inspect.signature(stage_fn).parameters["simulation_time_ns"].default
+        except (KeyError, TypeError, ValueError):
+            return None
+        if _real_number(value) and value > 0:
+            return float(value)
+    return None
+
+
+def aggregate_time(job_dir: str, scheme: dict, state: dict) -> Optional[float]:
+    """Use the pinned duration, or actual completed records for unpinned legacy jobs."""
+    duration = segment_duration(scheme.get("stage_args") or {}, None)
+    if duration is not None:
+        count = sum(r["status_counts"].get("completed", 0) for r in state["rounds"])
+        # Compare the decimal ns requested by the user. In binary floats
+        # 3 * 0.7 falls just below 2.1 and authorizes an entire extra round.
+        return float(Decimal(str(duration)) * count)
+    values = []
+    for summary in state["rounds"]:
+        for node_id in completed_segments(summary).values():
+            meta = (_read_node_json(job_dir, node_id) or {}).get("metadata") or {}
+            value = meta.get("simulation_time_ns")
+            if not _real_number(value) or value <= 0:
+                return None
+            values.append(Decimal(str(value)))
+    return float(sum(values))
 
 
 def stage_takes_temperature(stage_tool: str, stage_fn: Optional[Callable] = None) -> bool:
@@ -558,18 +611,44 @@ def scheme_segment_temperature(scheme: dict, stage_fn: Optional[Callable] = None
     temperature). Every segment command then carries an explicit flag the
     Slurm preflight can check.
     """
-    stage_args = scheme.get("stage_args") or {}
+    stage_args = scheme.get("stage_args", {})
+    if not isinstance(stage_args, dict):
+        raise _bad("Recorded stage_args must be a JSON object.")
     given = stage_args.get("temperature_kelvin")
-    if given is not None:
-        return float(given) if _real_number(given) else None     # the stage tool reports a bad value
-    if "segment_temperature_kelvin" in scheme:
-        if scheme.get("segment_temperature_source") == "not_applicable":
+    if given is not None and (not _real_number(given) or given <= 0):
+        raise _bad("Recorded stage_args.temperature_kelvin must be a positive number.")
+
+    # A pre-pin scheme lacks all three fields. Partial or contradictory
+    # records must never silently switch an existing ensemble to 300 K.
+    if not {"segment_temperature_kelvin", "segment_temperature_source", "start_temperatures_kelvin"} & scheme.keys():
+        if given is not None:
+            return float(given)
+        if stage_takes_temperature(scheme.get("stage_tool") or DEFAULT_STAGE_TOOL, stage_fn):
+            return DEFAULT_SEGMENT_TEMPERATURE_K
+        return None
+
+    source = scheme.get("segment_temperature_source")
+    if "segment_temperature_kelvin" not in scheme:
+        raise _bad("Missing recorded segment_temperature_kelvin.")
+    pinned = scheme["segment_temperature_kelvin"]
+    readings = scheme.get("start_temperatures_kelvin", {})
+    if not isinstance(readings, dict):
+        raise _bad("Expected recorded temperatures by start node.")
+    measured = [t for t in readings.values() if t is not None]
+    if any(not _real_number(t) or t <= 0 for t in measured):
+        raise _bad("Invalid recorded start temperature.")
+    if source == "not_applicable" and pinned is None and given is None and not measured:
+        if not stage_takes_temperature(scheme.get("stage_tool") or DEFAULT_STAGE_TOOL, stage_fn):
             return None
-        pinned = scheme.get("segment_temperature_kelvin")
-        return float(pinned) if _real_number(pinned) else DEFAULT_SEGMENT_TEMPERATURE_K
-    if stage_takes_temperature(scheme.get("stage_tool") or DEFAULT_STAGE_TOOL, stage_fn):
+    if source == "default" and given is None and pinned is None and not measured:
         return DEFAULT_SEGMENT_TEMPERATURE_K
-    return None
+    if _real_number(pinned) and pinned > 0:
+        if source == "stage_args" and given == pinned:
+            return float(pinned)
+        if source == "start_nodes" and given is None and (measured or not readings):
+            if all(abs(t - pinned) <= _TEMPERATURE_TOLERANCE_K for t in measured):
+                return float(pinned)
+    raise _bad(f"Inconsistent recorded temperature: source={source!r}, pin={pinned!r}, stage_args={given!r}.")
 
 
 def check_basis_temperatures(job_dir: str, scheme: dict, node_ids: list[str]) -> None:
@@ -616,70 +695,94 @@ def check_basis_temperatures(job_dir: str, scheme: dict, node_ids: list[str]) ->
 # ---------------------------------------------------------------------------
 
 
-def scheme_state(job_dir: str, scheme_id: str) -> dict:
+def _latest_round_attempts(index: dict, scheme_id: str) -> dict:
+    """Keep one attempt per (round, replica). None is the round's policy."""
+    rounds: dict[int, dict[Optional[int], dict]] = {}
+    for nid in index:
+        match = SEGMENT_ID_RE.fullmatch(nid) or POLICY_ID_RE.fullmatch(nid)
+        if not match or match["scheme"] != scheme_id:
+            continue
+        members = rounds.setdefault(int(match["round"]), {})
+        replica = int(match["replica"]) if match.re is SEGMENT_ID_RE else None
+        attempt = int(match["attempt"] or 0)
+        if replica not in members or attempt > members[replica]["attempt"]:
+            members[replica] = {"node_id": nid, "attempt": attempt}
+    return rounds
+
+
+def check_scheme_snapshot(progress: dict, expected: dict) -> None:
+    """Validate the entire recorded plan, including schemes predating temperature pinning."""
+    scheme_id = expected["scheme_id"]
+    schemes = (progress.get("params") or {}).get(PARAMS_KEY) or {}
+    current = schemes.get(scheme_id) or {}
+    if isinstance(current.get("closed"), dict):
+        raise RoundsError(code="rounds_scheme_closed", message=f"Scheme {scheme_id!r} was closed.")
+    if current != expected:
+        raise RoundsError(code="rounds_scheme_changed",
+                          message=f"Scheme {scheme_id!r} changed after run_rounds read it.")
+
+
+def scheme_state(job_dir: str, scheme_id: str, *, repair_index: bool = False,
+                 expected_scheme: Optional[dict] = None) -> dict:
     """Rounds of a scheme as the DAG records them.
 
     Per round: the latest attempt of every replica (``latest``), status
-    counts over those, and the latest policy node. Only ``progress.json`` is
-    read (plus the owner record of each running node), so this is cheap even
-    for thousands of segments. A running record carries ``owner_alive`` /
+    counts over those, and the latest policy node. Verify active attempts
+    against node.json before counting them. Only the driver publishes index
+    repairs. A running record carries ``owner_alive`` /
     ``owner_reason`` and ``stale`` (its owner is gone: see ``rounds.owner``);
     a failed record carries ``retired`` (abandoned on purpose, never retried)
     and the round counts them in ``n_retired``.
     """
-    index = _read_progress(job_dir).get("nodes") or {}
-    rounds: dict[int, dict] = {}
-
-    def _round(r: int) -> dict:
-        return rounds.setdefault(r, {"round": r, "attempts": {}, "policy_attempts": []})
-
-    for nid, info in index.items():
-        match = SEGMENT_ID_RE.match(nid)
-        if match and match.group("scheme") == scheme_id:
-            entry = _round(int(match.group("round")))
-            replica = int(match.group("replica"))
-            entry["attempts"].setdefault(replica, []).append({
-                "node_id": nid,
-                "attempt": int(match.group("attempt") or 0),
-                "status": info.get("status"),
-            })
-            continue
-        match = POLICY_ID_RE.match(nid)
-        if match and match.group("scheme") == scheme_id:
-            _round(int(match.group("round")))["policy_attempts"].append({
-                "node_id": nid,
-                "attempt": int(match.group("attempt") or 0),
-                "status": info.get("status"),
-            })
+    progress = _read_progress(job_dir)
+    if expected_scheme is not None:
+        check_scheme_snapshot(progress, expected_scheme)
+    index = progress.get("nodes") or {}
+    recorded = ((progress.get("params") or {}).get(PARAMS_KEY) or {}).get(scheme_id) or {}
+    rounds = _latest_round_attempts(index, scheme_id)
+    active = (record["node_id"] for members in rounds.values() for record in members.values())
+    try:
+        reconcile_active_nodes(job_dir, index, active, publish=repair_index)
+    except (OSError, ValueError) as exc:
+        raise RoundsError(code="rounds_round_incomplete",
+                          message=f"Cannot reconcile the round with its node records: {exc}") from exc
 
     summaries: list[dict] = []
     for r in sorted(rounds):
-        entry = rounds[r]
-        latest: dict[int, dict] = {}
-        for replica, attempts in sorted(entry["attempts"].items()):
-            latest[replica] = max(attempts, key=lambda a: a["attempt"])
+        policy = rounds[r].pop(None, None)
+        latest = dict(sorted(rounds[r].items()))
         counts: dict[str, int] = {}
-        for record in latest.values():
-            counts[record["status"]] = counts.get(record["status"], 0) + 1
-        policy = (max(entry["policy_attempts"], key=lambda a: a["attempt"])
-                  if entry["policy_attempts"] else None)
         n_retired = 0
         for record in list(latest.values()) + ([policy] if policy else []):
-            if record["status"] == "running":
+            info = index[record["node_id"]]
+            record["status"] = status = info.get("status")
+            if record is not policy:
+                counts[status] = counts.get(status, 0) + 1
+            if status == "running":
                 liveness = owner_liveness(job_dir, record["node_id"])
                 record["owner"] = liveness["owner"]
                 record["owner_alive"] = liveness["alive"]
                 record["owner_reason"] = liveness["reason"]
                 record["stale"] = liveness["alive"] is False
-            elif record["status"] == "failed":
+            elif status == "failed":
                 # A replica retired on purpose (update_workflow_state --abandon)
                 # is not retried; the round completes without it.
-                meta = (_read_node_json(job_dir, record["node_id"]) or {}).get("metadata") or {}
-                record["retired"] = meta.get("failure_code") == "node_abandoned"
-                if record["retired"] and record in latest.values():
+                failure = info.get("failure_code")
+                if failure is None:  # Older summaries did not cache failure codes.
+                    meta = (_read_node_json(job_dir, record["node_id"]) or {}).get("metadata") or {}
+                    failure = meta.get("failure_code")
+                record["retired"] = failure == "node_abandoned"
+                if record["retired"] and record is not policy:
                     n_retired += 1
         summaries.append({
             "round": r,
+            # A retry implies an earlier attempt. Abandoning an original
+            # pending member, by itself, commits no work to this round.
+            "started": policy is not None or any(
+                rec["attempt"] or (rec["status"] != "pending" and not rec.get("retired"))
+                for rec in latest.values()
+            ),
+            "all_retired": bool(latest) and n_retired == len(latest),
             "n_replicas": len(latest),
             "n_retired": n_retired,
             "latest": latest,
@@ -688,6 +791,7 @@ def scheme_state(job_dir: str, scheme_id: str) -> dict:
         })
     return {
         "scheme_id": scheme_id,
+        "closed": recorded.get("closed"),
         "rounds": summaries,
         "current_round": summaries[-1]["round"] if summaries else None,
     }
@@ -729,11 +833,11 @@ def _analysis_hint(policy: Optional[str]) -> str:
     """What to analyze once a scheme is over: its policy nodes, or — for the
     built-in replicas policy, which has none — its segments."""
     if policy in (None, REPLICAS_POLICY):
-        return "analyze its segments (an analyze node over the last round's segments, or concat_trajectory per replica)"
+        return "analyze its segments (an analyze node over the last completed round's segments, or concat_trajectory per replica)"
     return "create an analyze node over its last policy node for the final analysis"
 
 
-def scheme_next(job_dir: str, scheme_id: str, *, executor: str = "local",
+def scheme_next(job_dir: str, scheme_id: str, *, resume: Optional[str] = None,
                 busy: Optional[list[str]] = None, done: Optional[str] = None,
                 reason: Optional[str] = None, policy: Optional[str] = None) -> dict:
     """The envelope ``next`` of a scheme-level result: a scheme is advanced
@@ -752,9 +856,7 @@ def scheme_next(job_dir: str, scheme_id: str, *, executor: str = "local",
                          "another run_rounds (or its Slurm job)"
                          + (f" ({reason})" if reason else "")
                          + "; rerun run_rounds after they stop")}
-    run = f"mdclaw run_rounds --job-dir {shlex.quote(jd)} --scheme-id {shlex.quote(scheme_id)}"
-    if executor != "local":
-        run += f" --executor {executor}"
+    run = resume or shlex.join(["mdclaw", "run_rounds", "--job-dir", jd, "--scheme-id", scheme_id])
     return {"action": "run", "scheme_id": scheme_id, "stage_tools": ["run_rounds"],
             "run_command": run, "inputs": "auto_resolved", "inspect_command": inspect}
 
@@ -792,12 +894,15 @@ def setup_rounds(job_dir: str, scheme: dict, overwrite: bool = False) -> dict:
     """
     try:
         normalized = normalize_scheme(scheme, job_dir=job_dir)
+        run_at = scheme_segment_temperature(normalized)
         write_scheme(job_dir, normalized, overwrite=overwrite)
+    except OSError as exc:
+        return _error(RoundsError("rounds_job_invalid", f"Cannot publish sampling scheme: {exc}"),
+                      job_dir=job_dir, next_action="Restore access and inspect_rounds before retrying setup_rounds.")
     except RoundsError as exc:
         return _error(exc, job_dir=job_dir)
     jd = Path(job_dir).resolve()
     per_segment = (normalized.get("stage_args") or {}).get("simulation_time_ns")
-    run_at = scheme_segment_temperature(normalized)
     source = normalized["segment_temperature_source"]
     warnings: list[str] = []
     if run_at is None:
@@ -847,21 +952,15 @@ def inspect_rounds(job_dir: str, scheme_id: str) -> dict:
     try:
         scheme = read_scheme(job_dir, scheme_id)
         state = scheme_state(job_dir, scheme_id)
+        aggregate_ns = aggregate_time(job_dir, scheme, state)
     except RoundsError as exc:
         return _error(exc, job_dir=job_dir, scheme_id=scheme_id)
     jd = Path(job_dir).resolve()
-    aggregate_ns = 0.0
     rounds_out = []
     total_events = 0
     total_flux_weight = 0.0
     policy_keys = ("n_in", "n_out", "flux_events", "flux_weight", "target_weight", "weight_min", "weight_max")
-    # Aggregate sampled time: completed segments x the scheme's segment
-    # length when stage_args says it (O(1); WE-25: reading every completed
-    # segment's node.json took 298 s on a 13,300-segment scheme), else the
-    # per-node metadata as before.
     per_segment = (scheme.get("stage_args") or {}).get("simulation_time_ns")
-    if isinstance(per_segment, bool) or not isinstance(per_segment, (int, float)):
-        per_segment = None
     for summary in state["rounds"]:
         failed = [rec["node_id"] for rec in summary["latest"].values() if rec["status"] == "failed"]
         pending = [rec["node_id"] for rec in summary["latest"].values()
@@ -871,16 +970,6 @@ def inspect_rounds(job_dir: str, scheme_id: str) -> dict:
         retired = [rec["node_id"] for rec in summary["latest"].values() if rec.get("retired")]
         owners = {rec["node_id"]: rec["owner_reason"] for rec in summary["latest"].values()
                   if rec["status"] == "running"}
-        for rec in summary["latest"].values():
-            if rec["status"] != "completed":
-                continue
-            if per_segment is not None:
-                aggregate_ns += float(per_segment)
-                continue
-            meta = (_read_node_json(job_dir, rec["node_id"]) or {}).get("metadata") or {}
-            value = meta.get("simulation_time_ns")
-            if isinstance(value, (int, float)) and not isinstance(value, bool):
-                aggregate_ns += float(value)
         policy = summary["policy"]
         policy_summary: dict = {}
         if policy and policy["status"] in ("queued", "running"):
@@ -917,6 +1006,9 @@ def inspect_rounds(job_dir: str, scheme_id: str) -> dict:
         closed_note = f"closed at {closed.get('at')}" + (f": {closed.get('reason')}" if closed.get("reason") else "")
         next_action = (f"scheme {scheme_id!r} is {closed_note}; nothing of it runs again — "
                        f"{_analysis_hint(scheme['policy'])}, or setup_rounds with a new scheme_id")
+    elif current and current["all_retired"]:
+        closed_note = "all replicas retired"
+        next_action = f"No replicas remain. Use setup_rounds with a new scheme_id or {_analysis_hint(scheme['policy'])}."
     elif busy:
         reasons = {nid: r for entry in rounds_out for nid, r in entry["owners"].items() if nid in busy and r}
         owner_note = "; ".join(f"{nid}: {reason}" for nid, reason in list(reasons.items())[:3]) or None
@@ -945,7 +1037,8 @@ def inspect_rounds(job_dir: str, scheme_id: str) -> dict:
         "message": (
             f"scheme '{scheme_id}': {len(state['rounds'])} round(s)"
             + (f", round {current['round']} {counts or 'empty'}" if current else " (none created yet)")
-            + f", {round(aggregate_ns, 6)} ns aggregate, {total_events} recycling event(s)"
+            + (f", {round(aggregate_ns, 6)} ns aggregate" if aggregate_ns is not None else ", aggregate time unknown")
+            + f", {total_events} recycling event(s)"
             + (f"; {closed_note}" if closed_note else "")
         ),
         "closed": closed,
@@ -957,7 +1050,7 @@ def inspect_rounds(job_dir: str, scheme_id: str) -> dict:
         "busy": bool(busy),
         "stale": stale_all[:ID_LIST_CAP],
         "rounds": rounds_out,
-        "aggregate_ns": round(aggregate_ns, 6),
+        "aggregate_ns": round(aggregate_ns, 6) if aggregate_ns is not None else None,
         "aggregate_ns_source": "stage_args" if per_segment is not None else "node_metadata",
         "flux_events_total": total_events,
         "flux_weight_total": total_flux_weight,
@@ -968,18 +1061,21 @@ def inspect_rounds(job_dir: str, scheme_id: str) -> dict:
     }
 
 
-def _update_scheme(job_dir: str, scheme_id: str, **fields) -> dict:
-    """Set bookkeeping fields (``closed``) on a recorded scheme, no validation."""
+def _close_scheme(job_dir: str, scheme_id: str, reason: Optional[str]) -> tuple[dict, bool]:
+    """Commit one immutable closure before updating the cached scheme."""
     jd = Path(job_dir).resolve()
+    if not jd.is_dir():
+        _read_progress(job_dir)
     with file_lock(jd / "progress.lock"):
-        progress = _read_progress(job_dir)
-        schemes = progress.setdefault("params", {}).setdefault(PARAMS_KEY, {})
-        scheme = schemes.get(scheme_id)
-        if not isinstance(scheme, dict):
+        progress = _read_progress(job_dir, locked=True)
+        scheme = ((progress.get("params") or {}).get(PARAMS_KEY) or {}).get(scheme_id)
+        if not isinstance(scheme, dict) or not SCHEME_ID_RE.fullmatch(scheme_id):
             raise RoundsError(code="rounds_scheme_missing", message=f"no sampling scheme {scheme_id!r} in {job_dir}")
-        scheme.update(fields)
-        _atomic_write_json(jd / "progress.json", progress)
-    return scheme
+        already = isinstance(scheme.get("closed"), dict)
+        if not already:
+            scheme["closed"] = {"at": datetime.now(timezone.utc).isoformat(), "reason": reason}
+        round_registry.publish(jd, progress, changed=not already)
+        return scheme, already
 
 
 def close_rounds(job_dir: str, scheme_id: str, reason: Optional[str] = None) -> dict:
@@ -1005,12 +1101,11 @@ def close_rounds(job_dir: str, scheme_id: str, reason: Optional[str] = None) -> 
         scheme's open segment ids (``open_node_ids``).
     """
     try:
-        scheme = read_scheme(job_dir, scheme_id)
-        already = scheme.get("closed") if isinstance(scheme.get("closed"), dict) else None
-        if not already:
-            scheme = _update_scheme(job_dir, scheme_id,
-                                    closed={"at": datetime.now(timezone.utc).isoformat(), "reason": reason})
+        scheme, already = _close_scheme(job_dir, scheme_id, reason)
         state = scheme_state(job_dir, scheme_id)
+    except OSError as exc:
+        return _error(RoundsError("rounds_job_invalid", f"Cannot publish closure: {exc}"),
+                      job_dir=job_dir, scheme_id=scheme_id, next_action="Restore access and retry close_rounds.")
     except RoundsError as exc:
         return _error(exc, job_dir=job_dir, scheme_id=scheme_id)
     jd = Path(job_dir).resolve()

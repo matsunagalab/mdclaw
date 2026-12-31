@@ -138,14 +138,10 @@ _PREDICTORS = {
     "run_minimization": _predict_minimization,
 }
 
-# Condition keys whose flag clears another one (the tool refuses both).
-_FLAG_CONFLICTS = {
-    "nvt_time_ns": ("--nvt-time-ns", ("--nvt-steps",)),
-    "requested_nvt_time_ns": ("--nvt-time-ns", ("--nvt-steps",)),
-    "npt_time_ns": ("--npt-time-ns", ("--npt-steps",)),
-    "requested_npt_time_ns": ("--npt-time-ns", ("--npt-steps",)),
-    "nvt_steps": ("--nvt-steps", ("--nvt-time-ns",)),
-    "npt_steps": ("--npt-steps", ("--npt-time-ns",)),
+# A stage duration may be given in time or in steps, never both.
+_DURATION_ALTERNATIVES = {
+    "nvt_time_ns": "nvt_steps", "nvt_steps": "nvt_time_ns",
+    "npt_time_ns": "npt_steps", "npt_steps": "npt_time_ns",
 }
 
 # ---------------------------------------------------------------------------
@@ -213,61 +209,21 @@ def _unit(key: str) -> Optional[str]:
     return tail if tail in _TIME_FACTORS else None
 
 
-def _format_value(value: Any) -> str:
-    if isinstance(value, bool):
-        return "true" if value else "false"
-    if isinstance(value, float):
-        return f"{value:.12g}"
-    return str(value)
-
-
 def _with_flags(check, changes: dict[str, Any]) -> Optional[list[str]]:
     """The command's argv with each condition key set to its declared value."""
     from mdclaw import _cli
 
     specs = {s.name: s for s in _cli._tool_param_specs(check.info["fn"], requires_node=True)}
-    if check.json_payload is not None:
-        payload = dict(check.json_payload)
-        for key, value in changes.items():
-            flag, conflicts = _FLAG_CONFLICTS.get(key, ("--" + key.replace("_", "-"), ()))
-            name = flag[2:].replace("-", "_")
-            if name not in specs:
-                return None
-            for conflict in conflicts:
-                payload.pop(conflict[2:].replace("-", "_"), None)
-            payload[name] = value
-        argv = list(check.argv)
-        for i, token in enumerate(argv):
-            if token == "--json-input" and i + 1 < len(argv):
-                argv[i + 1] = json.dumps(payload)
-                return argv
-            if token.startswith("--json-input="):
-                argv[i] = "--json-input=" + json.dumps(payload)
-                return argv
-        return None
-    argv = list(check.argv)
+    updates = {}
+    remove = set()
     for key, value in changes.items():
-        flag, conflicts = _FLAG_CONFLICTS.get(key, ("--" + key.replace("_", "-"), ()))
-        name = flag[2:].replace("-", "_")
+        name = key.removeprefix("requested_") if key in ("requested_nvt_time_ns", "requested_npt_time_ns") else key
         if name not in specs:
             return None
-        drop = {flag, f"--no-{flag[2:]}", *conflicts}
-        out: list[str] = []
-        skip = False
-        for i, token in enumerate(argv):
-            if skip:
-                skip = False
-                continue
-            head = token.split("=", 1)[0]
-            if head in drop:
-                is_bool_negation = head.startswith("--no-")
-                if "=" not in token and not is_bool_negation and i + 1 < len(argv) \
-                        and not argv[i + 1].startswith("--"):
-                    skip = True
-                continue
-            out.append(token)
-        argv = out + [flag, _format_value(value)]
-    return argv
+        if name in _DURATION_ALTERNATIVES:
+            remove.add(_DURATION_ALTERNATIVES[name])
+        updates[name] = value
+    return check.rewrite_parameters(updates, remove=remove)
 
 
 def condition_report(check, job_dir: str, node_id: str) -> dict:

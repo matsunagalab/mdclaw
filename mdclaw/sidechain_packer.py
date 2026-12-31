@@ -469,7 +469,8 @@ def _peptide_sequence(lines: list[str], mutations: dict | None = None) -> list[l
     previous = None
     seen_chains = set()
     seen_ids = set()
-    for group in _residue_blocks(lines):
+    blocks = list(_residue_blocks(lines))
+    for index, group in enumerate(blocks):
         if not group:
             current = []
             previous = None
@@ -478,8 +479,23 @@ def _peptide_sequence(lines: list[str], mutations: dict | None = None) -> list[l
         name = first[17:20].strip()
         atoms = {line[12:16].strip(): line for line in group}
         if not _is_protein_or_cap_atom(first) and name not in PHOSPHO_RESNAMES:
-            if (name in INSPECTED_PROTEIN_RESNAMES and name != "UNK"
-                    or {"N", "CA", "C"} <= atoms.keys()):
+            # A free amino acid can share a chain and backbone names with
+            # the protein. Check both possible peptide links within this TER segment.
+            unsupported = name in INSPECTED_PROTEIN_RESNAMES and name != "UNK"
+            if {"N", "CA", "C"} <= atoms.keys():
+                for i, own, other in ((index - 1, "N", "C"), (index + 1, "C", "N")):
+                    if not 0 <= i < len(blocks) or not blocks[i]:
+                        continue
+                    neighbor = blocks[i]
+                    if not (_is_protein_or_cap_atom(neighbor[0]) or neighbor[0][17:20].strip() in PHOSPHO_RESNAMES):
+                        continue
+                    partner = next((line for line in neighbor if line[12:16].strip() == other), None)
+                    try:
+                        if not partner or math.dist(xyz(atoms[own]), xyz(partner)) <= 2.0:
+                            unsupported = True
+                    except ValueError:
+                        unsupported = True
+            if unsupported:
                 raise HPackerExecutionError(
                     f"Unsupported peptide residue {first[17:27]}. Prepare a standard residue before mutation."
                 )

@@ -41,7 +41,7 @@ SUPPORTED_WATER_MODELS = tuple(sorted(_FRCMOD_FILES))
 
 _WATER_RESNAMES = {"HOH", "WAT"}
 # Before the build the node is still pending; once it began it is sealed.
-_RERUN = "run the same node again with --ion-lj-model 12-6"
+_RERUN = "use --ion-lj-model 12-6"
 _NEW_NODE = "Create a new topo node from the same solv parent and build it with --ion-lj-model 12-6."
 _KCAL = 4.184
 _C4_TO_NM = _KCAL * 1e-4
@@ -57,7 +57,8 @@ class Ion1264Error(RuntimeError):
         self.next_action = next_action
 
 
-def check_ion_1264_request(*, solvent_type: str, water_model: str | None, ion_residue_names: Any) -> Ion1264Error | None:
+def check_ion_1264_request(*, solvent_type: str, water_model: str | None, has_waters: bool,
+                           ion_residue_names: Any) -> Ion1264Error | None:
     """The refusals that need no System, so the node can stay pending.
 
     ``ion_residue_names`` are the ions recognized in the input PDB. The scan
@@ -86,6 +87,12 @@ def check_ion_1264_request(*, solvent_type: str, water_model: str | None, ion_re
     except Ion1264Error as exc:
         exc.next_action = f"{_RERUN[0].upper()}{_RERUN[1:]}."
         return exc
+    if not has_waters:
+        return Ion1264Error(
+            code="ion_1264_requires_explicit_solvent",
+            message="The periodic box contains no water residues. The 12-6-4 ion sets require explicit water.",
+            next_action=f"Solvate with water and build under that solv node, or {_RERUN}.",
+        )
     return None
 
 

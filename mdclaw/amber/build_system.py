@@ -68,7 +68,7 @@ cpptraj_wrapper = BaseToolWrapper("cpptraj")
 # Force Field Mappings (based on Amber Manual 2024 recommendations)
 # =============================================================================
 
-from mdclaw.amber.content_detection import _gemmi_available, _scan_pdb_ion_residue_names, _scan_pdb_text_for_ptm_residues, detect_glycan_content, detect_nucleic_content, detect_water_type  # noqa: E402
+from mdclaw.amber.content_detection import _gemmi_available, _scan_pdb_ion_residue_names, _scan_pdb_text_for_ptm_residues, detect_glycan_content, detect_nucleic_content, water_site_summary  # noqa: E402
 from mdclaw.amber.forcefield_constants import CANONICAL_PROTEIN_FORCEFIELDS, GLYCAN_FORCEFIELDS, NUCLEIC_FORCEFIELDS, PHOSAA_LIBRARY_FOR_FF, is_glycam_template_residue  # noqa: E402
 from mdclaw.amber.glycam_topology import _prepare_glycam_pdb_with_cpptraj  # noqa: E402
 from mdclaw.amber.ligand_validation import implicit_ligand_diagnostics, validate_initial_ligand_contacts, validate_ligand_chemistry, validate_ligand_template_coverage, validate_modxna_params  # noqa: E402
@@ -762,14 +762,21 @@ def build_amber_system(
     if solvent_type == "implicit":
         result["parameters"]["validated_water_model"] = water_model
 
-    from mdclaw.amber.content_detection import validate_pdb_ion_identities
+    from mdclaw.solvation.preflight import topology_positions
 
-    if pdb_path.is_file() and (refusal := validate_pdb_ion_identities(pdb_path)):
-        from mdclaw._node import fail_node_from_result
+    # Validate every declaration above, but require force-field templates
+    # only for the positions that will actually reach the topology loader.
+    retained_ion_residue_names = []
+    if pdb_path.is_file():
+        solute, refusal = topology_positions(pdb_path.resolve())
+        if refusal:
+            from mdclaw._node import fail_node_from_result
 
-        return fail_node_from_result(job_dir, node_id, {**result, **refusal})
-
-    retained_ion_residue_names = _scan_pdb_ion_residue_names(pdb_path, heterogens_only=False)
+            return fail_node_from_result(job_dir, node_id, {**result, **refusal})
+        if solute.chain_map:
+            result["parameters"]["pdb_chain_map"] = solute.chain_map
+        with solute.path() as selected:
+            retained_ion_residue_names = _scan_pdb_ion_residue_names(selected, heterogens_only=False)
     if retained_ion_residue_names:
         result["parameters"]["retained_ion_residue_names"] = retained_ion_residue_names
         if solvent_type == "vacuum":
@@ -939,11 +946,13 @@ def build_amber_system(
 
     # Validate water model (for explicit solvent)
     actual_water_model = water_model  # May be overridden by detection
+    has_waters = False
     if box_dimensions:
         # Detect water type in input PDB to prevent mismatch
         # (e.g., packmol-memgen produces TIP3P, but user requests OPC)
-        detected = detect_water_type(pdb_path)
-        if detected["has_waters"]:
+        detected = water_site_summary(solute.waters.sizes)
+        has_waters = detected["has_waters"]
+        if has_waters:
             detected_type = detected["detected_type"]
             model = _ff_catalog.WATER_MODELS[water_model]
             if (inputs.get("solvation_water_model") or record.get("water_model")) and (
@@ -1031,8 +1040,16 @@ def build_amber_system(
             solvent_type=solvent_type,
             water_model=_ff_catalog.normalize_water(actual_water_model),
             ion_residue_names=retained_ion_residue_names,
+            has_waters=has_waters,
         )
         if refusal is not None:
+            from mdclaw.node.failure import condition_recovery, preflight_recovery
+
+            recovery = condition_recovery(
+                job_dir, node_id, "ion_lj_model", refusal.next_action, corrected={"ion_lj_model": "12-6"},
+            )
+            if recovery.get("retry_same_node") is not False:
+                recovery = preflight_recovery(job_dir, node_id, refusal.next_action)
             blocked = {
                 **result,
                 **create_validation_error(
@@ -1043,7 +1060,7 @@ def build_amber_system(
                     warnings=result["warnings"],
                     code=refusal.code,
                 ),
-                "next_action": refusal.next_action,
+                **recovery,
             }
             if job_dir and node_id:
                 from mdclaw._node import fail_node_from_result
@@ -1206,9 +1223,7 @@ def build_amber_system(
 
     # Fix ligand residue names (UNL -> correct name)
     # Note: N-terminal hydrogen naming is handled by pdb4amber --reduce in structure_server.py
-    from mdclaw.solvation.preflight import SolutePositions
-
-    with SolutePositions(pdb_path).path() as selected:
+    with solute.path() as selected:
         fix_lig_result = fix_ligand_residue_names(selected, working_pdb, ligand_res_names)
     if not fix_lig_result.get("success", True):
         result["errors"].extend(fix_lig_result.get("errors", []))
@@ -1468,6 +1483,7 @@ def build_amber_system(
             else None
         )
         om_result = _run_openmmforcefields_build(
+            expected_water_sites=solute.waters.sites if box_dimensions else (),
             pdb_path=pdb_path,
             output_name=output_name,
             out_dir=out_dir,
@@ -1654,6 +1670,7 @@ def build_amber_system(
                 warnings=result.get("warnings") or None,
                 artifacts=artifacts,
                 metadata={
+                    "pdb_chain_map": result["parameters"].get("pdb_chain_map"),
                     "forcefield": result["parameters"].get("forcefield"),
                     "effective_forcefield": effective_forcefield,
                     "water_model": water_model if solvent_type == "explicit" else None,

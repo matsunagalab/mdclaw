@@ -78,6 +78,19 @@ def _allow_host_local_submit_paths(monkeypatch):
     monkeypatch.setenv("MDCLAW_ALLOW_LOCAL_SUBMIT_PATHS", "1")
 
 
+@pytest.fixture
+def isolated_cli_registry(monkeypatch):
+    """In-process CLI tests can discover synthetic tools and broken signatures.
+
+    Keep those registries local to the invocation. Slurm preflight in the
+    same interpreter otherwise inherits the last CLI test's tool table.
+    """
+    from mdclaw import _cli
+
+    monkeypatch.setattr(_cli, "_TOOLS", {})
+    monkeypatch.setattr(_cli, "_TOOL_FLAG_CACHE", {})
+
+
 # --- Minimal PDB fixtures ---
 
 

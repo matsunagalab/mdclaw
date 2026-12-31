@@ -12,10 +12,6 @@ parents' jobs (``dependency``).
 import json
 import math
 from pathlib import Path
-from typing import Optional
-
-
-_TOOL_TYPES: Optional[dict] = None
 
 
 def _node_type(job_dir, node_id):
@@ -26,40 +22,7 @@ def _node_type(job_dir, node_id):
     return node.get("node_type") or node.get("type")
 
 
-def _literal_mdclaw_argv(command):
-    """The argv of the first literal ``mdclaw ...`` (or ``python -m
-    mdclaw._cli ...``) line of a script that runs a stage tool, or None when
-    no line is literal (expansions, redirections, compound commands)."""
-    from mdclaw._cli import _detect_subcommand
-    from mdclaw.slurm.script_check import literal_mdclaw_argv, script_lines
-
-    first = None
-    for line in script_lines(command):
-        argv = literal_mdclaw_argv(line)
-        if argv is None:
-            continue
-        first = first if first is not None else argv
-        tool = _detect_subcommand(argv)
-        if tool and _tool_node_type(tool):
-            return argv
-    return first
-
-
-def _tool_node_type(tool_name):
-    """The stage a tool runs on (``run_production`` -> ``prod``): from the
-    CLI's registry while the CLI runs, else from a one-off discovery."""
-    global _TOOL_TYPES
-    from mdclaw import _cli
-
-    if _cli._TOOLS:
-        return (_cli._TOOLS.get(tool_name) or {}).get("node_type")
-    if _TOOL_TYPES is None:
-        _TOOL_TYPES = {name: info.get("node_type")
-                       for name, info in _cli._discover_tools().items()}
-    return _TOOL_TYPES.get(tool_name)
-
-
-def node_structure_preflight(command, job_dir, node_id):
+def node_structure_preflight(script, job_dir, node_id, node, index):
     """The structural half of the run-time execution-context check, before
     sbatch: the literal command's tool runs on this node's stage, and every
     declared parent is of a type the stage accepts and has not failed.
@@ -75,26 +38,13 @@ def node_structure_preflight(command, job_dir, node_id):
     Returns None when nothing blocks, else the ``node_execution_context_invalid``
     result the run-time guard would have given.
     """
-    from mdclaw._cli import _detect_subcommand
     from mdclaw.node.constants import _ALLOWED_PARENT_TYPES
     from mdclaw.node.lifecycle import _context_fix
-    from mdclaw.node.progress import _load_progress_v3
     from mdclaw.node.snapshot import dag_snapshot
 
-    try:
-        node = json.loads((Path(job_dir) / "nodes" / node_id / "node.json").read_text())
-    except (OSError, ValueError):
-        return None  # the readiness check before this one refuses an unreadable node
     node_type = node.get("node_type") or node.get("type")
     if node_type not in _ALLOWED_PARENT_TYPES:
         return None
-    try:
-        progress = _load_progress_v3(Path(job_dir) / "progress.json")
-    except ValueError:
-        progress = None
-    if not progress:
-        return None
-    index = progress.get("nodes") or {}
 
     errors: list[str] = []
     blocking_codes: list[str] = []
@@ -105,9 +55,9 @@ def node_structure_preflight(command, job_dir, node_id):
         if code not in blocking_codes:
             blocking_codes.append(code)
 
-    argv = _literal_mdclaw_argv(command)
-    tool = _detect_subcommand(argv) if argv else None
-    tool_type = _tool_node_type(tool) if tool else None
+    stage = next((c for c in script.commands if (c.info or {}).get("node_type")), None)
+    tool = stage.tool if stage else None
+    tool_type = stage.info["node_type"] if stage else None
     expected_node_type = tool_type or node_type
     if tool_type and tool_type != node_type:
         add_error("node_type_mismatch",
@@ -380,26 +330,14 @@ def multi_gpu_preflight(script):
 
     if multi_gpu_allowed():
         return None
-    for check in script.commands:
-        if not (check.tool and check.info and check.info.get("requires_node")) or check.informational:
+    for check in script.resource_commands:
+        if "device_index" not in check.values:
             continue
         value = (check.values or {}).get("device_index")
         devices = device_indices(value)
         if len(devices) < 2:
             continue
-        argv = list(check.argv)
-        fixed = []
-        skip = False
-        for token in argv:
-            if skip:
-                skip = False
-                continue
-            if token == "--device-index":
-                skip = True
-                continue
-            if token.startswith("--device-index="):
-                continue
-            fixed.append(token)
+        fixed = check.rewrite_parameters({}, remove={"device_index"})
         fixed_command = shlex.join([*check.prefix, *fixed])
         message = (f"{check.tool} --device-index {value} splits one run across {len(devices)} GPUs; "
                    f"{MULTI_GPU_REASON}.")
@@ -413,30 +351,99 @@ def multi_gpu_preflight(script):
     return None
 
 
+def _mps_preflight(script, job_dir, members, field_name):
+    """Validate the exact allocation before reserving any of its nodes."""
+    from mdclaw._common import create_validation_error
+
+    commands = script.resource_commands
+    batches = [c for c in commands if c.tool == "run_segment_batch"]
+    if batches or len(members) > 1:
+        if (len(batches) != 1 or len(commands) != 1 or script.shell_commands or script.unresolved_shell
+                or not batches[0].target_job_dir
+                or Path(batches[0].target_job_dir).resolve() != Path(job_dir).resolve()
+                or batches[0].values.get("node_ids") != members):
+            return create_validation_error(
+                field_name, "The batch command must target the reserved job directory and ordered segments.",
+                expected=f"run_segment_batch for {job_dir} with --node-ids {' '.join(members)}",
+                hints=["Use the same ordered list for --node-ids and batch_node_ids."],
+                code="rounds_batch_invalid")
+    if (script.unresolved_shell or script.platforms != {"cuda"}
+            or any(c.platform_unresolved or (c.info.get("requires_node") and not _same_node(c, job_dir, members[0]))
+                   for c in script.shell_commands)):
+        return create_validation_error(
+            field_name, "NVIDIA MPS requires an explicit CUDA platform for every simulation.",
+            expected="CUDA in the effective tool arguments",
+            hints=["Set platform to CUDA in --json-input or pass --platform CUDA without JSON.",
+                   "Use submit_job or submit_array_job for CPU, OpenCL or auto."],
+            code="mps_task_requires_cuda_platform")
+    return None
+
+
 def submission_preflight(command, job_dir=None, node_id=None, *, time_limit=None, dependency=None,
+                         mps_members=None, gpu_allocated=False,
                          state_cache=None, script_file=None, field_name="script") -> dict:
     """Every pre-sbatch check of one submitted task.
 
     Returns ``{"error", "condition_preflight", "warnings", "dependency",
-    "dependency_added"}``: ``error`` is the refusal (None when the task may be
+    "dependency_added", "requests_gpu"}``: ``error`` is the refusal (None when the task may be
     submitted); ``dependency`` the spec the job must carry (the caller's,
     plus ``afterok`` on a queued parent's job it left out).
     """
     from mdclaw.slurm.dependency import dependency_preflight
+
+    views = {}
+    out = task_preflight(command, job_dir, node_id, views=views, time_limit=time_limit, mps_members=mps_members,
+                         gpu_allocated=gpu_allocated, script_file=script_file, field_name=field_name)
+    out.update(dependency=dependency, dependency_added=[])
+    if out["error"] or not (job_dir and node_id):
+        return out
+    dep = dependency_preflight(job_dir, node_id, dependency, state_cache=state_cache, members=mps_members, views=views)
+    if dep["error"]:
+        out["error"] = dep["error"]
+        return out
+    out["dependency"] = dep["dependency"]
+    out["dependency_added"] = dep["added"]
+    out["warnings"].extend(dep["warnings"])
+    return out
+
+
+def task_preflight(command, job_dir, node_id, *, views=None, time_limit=None, mps_members=None,
+                   gpu_allocated=False, script_file=None, field_name="script") -> dict:
+    """Check one command and its members before validating the shared dependency."""
+    from mdclaw.slurm.dependency import submission_view
     from mdclaw.slurm.script_check import check_script
 
-    out = {"error": None, "condition_preflight": None, "warnings": [], "dependency": dependency,
-           "dependency_added": []}
+    out = {"error": None, "condition_preflight": None, "warnings": []}
     linked = bool(job_dir and node_id)
-    if linked:
-        structure_error = node_structure_preflight(command, job_dir, node_id)
-        if structure_error:
-            out["error"] = structure_error
-            return out
+    members = mps_members or [node_id]
     script = check_script(command, job_dir=job_dir if linked else None, node_id=node_id if linked else None,
                           field_name=field_name, script_file=script_file)
+    if linked:
+        index, nodes, out["error"] = submission_view(job_dir, members, views)
+        if out["error"]:
+            return out
+        for member, node in zip(members, nodes):
+            out["error"] = node_structure_preflight(script, job_dir, member, node, index)
+            if out["error"]:
+                return out
     if script.error:
         out["error"] = script.error
+        return out
+    out["requests_gpu"] = bool(script.platforms & {"cuda", "opencl"})
+    if mps_members is not None:
+        out["error"] = _mps_preflight(script, job_dir, mps_members, field_name)
+        if out["error"]:
+            return out
+    elif script.unresolved_shell or (not gpu_allocated and not out["requests_gpu"]
+                                     and any(c.platform_unresolved for c in script.shell_commands)):
+        from mdclaw._common import create_validation_error
+
+        out["error"] = create_validation_error(
+            field_name, "Cannot verify the effective MDClaw command or platform.",
+            expected="a supported invocation with an explicit platform or allocation",
+            hints=["Use a literal MDClaw command with simple shell setup."] if script.unresolved_shell else
+                  ["Use a literal platform in the command or its JSON input, or request --gpus or --gres."],
+            code="script_arguments_invalid")
         return out
     multi_gpu = multi_gpu_preflight(script)
     if multi_gpu:
@@ -444,19 +451,15 @@ def submission_preflight(command, job_dir=None, node_id=None, *, time_limit=None
         return out
     if not linked:
         return out
-    report = stage_condition_preflight(script, job_dir, node_id, time_limit)
-    out["condition_preflight"] = report
-    if report.get("status") == "failed":
-        out["error"] = report
-        return out
-    if report.get("status") == "skipped":
-        out["warnings"].append("Production condition preflight skipped: " + report["reason"]
-                               + "; runtime validation remains required.")
-    dep = dependency_preflight(job_dir, node_id, dependency, state_cache=state_cache)
-    if dep["error"]:
-        out["error"] = dep["error"]
-        return out
-    out["dependency"] = dep["dependency"]
-    out["dependency_added"] = dep["added"]
-    out["warnings"].extend(dep["warnings"])
+    for member in members:
+        report = stage_condition_preflight(script, job_dir, member, time_limit)
+        out["condition_preflight"] = report
+        if report.get("status") == "failed":
+            out["error"] = report
+            return out
+        if report.get("status") == "skipped":
+            warning = ("Production condition preflight skipped: " + report["reason"]
+                       + "; runtime validation remains required.")
+            if warning not in out["warnings"]:
+                out["warnings"].append(warning)
     return out

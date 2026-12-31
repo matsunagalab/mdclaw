@@ -19,6 +19,7 @@ from __future__ import annotations
 import json
 import math
 import uuid
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
@@ -34,7 +35,7 @@ from mdclaw._common import (
     split_guardrail_results,
 )
 
-from mdclaw.slurm import _base
+from mdclaw.slurm import _base, mps_group
 from mdclaw.slurm.config import (
     container_bind_error,
     ensure_gpu_passthrough,
@@ -42,7 +43,6 @@ from mdclaw.slurm.config import (
     resolve_container_runtime,
     MPS_MAX_TASKS_PER_GPU,
     MPS_RECOMMENDED_MAX_TASKS_PER_GPU,
-    _command_requests_cuda,
     _get_container_config,
     _get_policy,
     _is_partition_allowed,
@@ -58,14 +58,57 @@ from mdclaw.slurm.node_sync import (
     _clear_slurm_submission_intent,
     _mps_job_log_paths,
     _reserve_slurm_submission_on_node,
-    _rollback_slurm_stamp_on_node,
     _stamp_slurm_on_node,
     _try_scancel_submitted_job,
     submission_marker,
 )
-from mdclaw.slurm.sbatch import _generate_mps_sbatch_script, _mps_task_log_paths
-from mdclaw.slurm.submit import _check_container_command, _submit_sbatch, preflight_tasks, tasks_path_error
+from mdclaw.slurm.sbatch import _generate_mps_sbatch_script, _mps_task_log_paths, write_submission_script
+from mdclaw.slurm.submit import (
+    _SchedulerReply, _check_container_command, _submit_sbatch, preflight_tasks, tasks_path_error,
+)
 from mdclaw.slurm.tracker import _append_job_record
+
+
+@contextmanager
+def _registration(path: Path, attempt: dict, result: dict, timeout: int):
+    """Resolve one submission while its attempt lock still excludes recovery."""
+    # Own the response before dispatch. An interrupt can occur even while
+    # the submitter is returning an accepted job ID to its caller.
+    reply = _SchedulerReply()
+    try:
+        yield reply
+    except BaseException as interrupted:
+        try:
+            if job_id := reply.job_id:
+                attempt["job_id"] = job_id
+            # A final receipt or even the commit itself may already be durable.
+            if attempt["state"] in ("registering", "committed"):
+                mps_group.activate(path, attempt)
+            _finish_registration(path, attempt, result, timeout)
+        except Exception as cleanup_error:
+            interrupted.add_note(f"MPS recovery for {path} needs check_job: {cleanup_error}")
+        raise
+    else:
+        _finish_registration(path, attempt, result, timeout)
+
+
+def _finish_registration(path: Path, attempt: dict, result: dict, timeout: int) -> None:
+    job_id = attempt.get("job_id")
+    committed = attempt["state"] == "committed"
+    if job_id and not committed:
+        # Close the group durably before cancellation, even when the scheduler
+        # is unreachable. A later observer can finish interrupted local cleanup.
+        try:
+            result["warnings"].extend(mps_group.revoke(path, attempt))
+        finally:
+            warning = _try_scancel_submitted_job(job_id, timeout)
+            if warning:
+                result["warnings"].append(warning)
+    elif committed or result.get("code") == "slurm_submit_failed":
+        # An unanswered request keeps its entire roster for marker lookup.
+        for slot in attempt["slots"]:
+            for nid in slot["members"][1 if committed else 0:]:
+                _clear_slurm_submission_intent(slot["job_dir"], nid, attempt["intent"])
 
 
 def submit_mps_job(
@@ -187,7 +230,8 @@ def submit_mps_job(
                 }
         members = task.get("batch_node_ids", [task["node_id"]])
         if (not isinstance(members, list) or not members or members[0] != task["node_id"]
-                or not all(isinstance(n, str) and n and Path(n).name == n and n != ".." for n in members)):
+                or not all(isinstance(n, str) and n and Path(n).name == n and n != ".." for n in members)
+                or len(set(members)) != len(members)):
             return {**result, **create_validation_error(
                 f"tasks[{idx}].batch_node_ids",
                 "Pass an ordered list of segment IDs starting with this task's node_id.",
@@ -205,22 +249,6 @@ def submit_mps_job(
             scoped_message = f"tasks[{idx}].command: {container_message}"
             result["message"] = scoped_message
             result["warnings"].append(scoped_message)
-        if not _command_requests_cuda(command):
-            return {
-                **result,
-                **create_validation_error(
-                    f"tasks[{idx}].command",
-                    f"tasks[{idx}] does not request the CUDA platform explicitly; "
-                    "NVIDIA MPS shares a GPU between CUDA contexts only.",
-                    expected="a run command containing --platform CUDA",
-                    actual=command,
-                    hints=[
-                        "Append --platform CUDA to the task command.",
-                        "OpenCL, CPU or --platform auto tasks belong in submit_job / submit_array_job.",
-                    ],
-                    code="mps_task_requires_cuda_platform",
-                ),
-            }
 
     if gpus < 1:
         gpus = 1
@@ -261,7 +289,7 @@ def submit_mps_job(
         )}
 
     normalized_tasks: list[dict] = []
-    task_error = preflight_tasks(tasks, result, time_limit=time_limit, dependency=dependency)
+    task_error, _ = preflight_tasks(tasks, result, time_limit=time_limit, dependency=dependency, mps=True)
     if task_error:
         return {**result, **task_error}
     dependency = result.get("dependency", dependency)
@@ -406,6 +434,15 @@ def submit_mps_job(
     if uncontained:
         result.setdefault("warnings", []).append(uncontained)
 
+    slots = [{"job_dir": task["job_dir"], "members": original.get("batch_node_ids", [task["node_id"]])}
+             for task, original in zip(normalized_tasks, tasks)]
+    member_count = sum(len(slot["members"]) for slot in slots)
+    if not mps_group.has_registration_capacity(member_count):
+        return {**result, **create_validation_error(
+            "tasks", f"Too few free file descriptors to register all {member_count} MPS members together.",
+            code="mps_file_descriptor_limit",
+        )}
+
     intent_id = uuid.uuid4().hex
     sbatch_content = _generate_mps_sbatch_script(
         comment=submission_marker(intent_id),
@@ -429,154 +466,131 @@ def submit_mps_job(
         container=container,
     )
 
-    script_file = out_dir / f"{job_name}.sbatch"
-    script_file.write_text(sbatch_content)
-    script_file.chmod(0o755)
+    script_file = write_submission_script(out_dir, sbatch_content, intent_id)
     result["script_file"] = str(script_file)
 
-    # Reserve the entire batch before sbatch. Followers never get a queued
-    # stamp: the driver must be able to resubmit a segment a task did not
-    # reach. Keep their intents until every tracked node has been registered.
-    leaders: list[tuple[str, str, str, str]] = []
-    followers: list[tuple[str, str, str, str]] = []
-    for idx, task in enumerate(normalized_tasks):
-        members = tasks[idx].get("batch_node_ids", [task["node_id"]])
-        task_stdout, task_stderr = _mps_task_log_paths(str(out_dir), job_name, idx)
-        for offset, nid in enumerate(members):
-            reserve_error, prior_status = _reserve_slurm_submission_on_node(
-                task["job_dir"], nid, intent_id, kind="mps", mps_slot=idx,
-                details={
-                    "slurm_submission_job_name": job_name,
-                    "slurm_submission_script_file": str(script_file),
-                    "slurm_submission_stdout_log": task_stdout,
-                    "slurm_submission_stderr_log": task_stderr,
-                    "slurm_submission_batch_nodes": members if len(members) > 1 else None,
-                },
-            )
-            if reserve_error:
-                for jd, node, prior_intent, _ in leaders + followers:
-                    _clear_slurm_submission_intent(jd, node, prior_intent)
-                return {**result, **reserve_error}
-            group = followers if offset else leaders
-            group.append((task["job_dir"], nid, intent_id, prior_status or "pending"))
-
-    timeout = get_timeout("slurm")
-    try:
-        slurm_job_id = _submit_sbatch(script_file, result, timeout, intent_id,
-                                      [(jd, nid) for jd, nid, _, _ in leaders + followers], group=True)
-        if not slurm_job_id:
-            return result
-        result["slurm_job_id"] = slurm_job_id
-        result["stdout_log"] = stdout_log.replace("%j", slurm_job_id)
-        result["stderr_log"] = stderr_log.replace("%j", slurm_job_id)
-
-        tracker_records: list[dict[str, Any]] = []
-        stamped_nodes: list[tuple[str, str, str, str]] = []
+    group_path = mps_group.manifest_path(out_dir, intent_id, slots)
+    with mps_group.attempt_lock(group_path):
+        attempt = mps_group.save_attempt(group_path, intent_id, slots)
+        # Reserve the entire batch before sbatch. Followers never get a queued
+        # stamp: the driver must be able to resubmit a segment a task did not
+        # reach. Keep their intents until every tracked node has been registered.
+        leaders: list[tuple[str, str]] = []
+        followers: list[tuple[str, str]] = []
         for idx, task in enumerate(normalized_tasks):
+            members = slots[idx]["members"]
             task_stdout, task_stderr = _mps_task_log_paths(str(out_dir), job_name, idx)
-            task_stdout = task_stdout.replace("%j", slurm_job_id)
-            task_stderr = task_stderr.replace("%j", slurm_job_id)
+            for offset, nid in enumerate(members):
+                reserve_error, _ = _reserve_slurm_submission_on_node(
+                    task["job_dir"], nid, intent_id, kind="mps", mps_slot=idx,
+                    details={
+                        "slurm_submission_group": str(group_path),
+                        "slurm_submission_job_name": job_name,
+                        "slurm_submission_script_file": str(script_file),
+                        "slurm_submission_stdout_log": task_stdout,
+                        "slurm_submission_stderr_log": task_stderr,
+                        "slurm_submission_batch_nodes": members if len(members) > 1 else None,
+                    },
+                )
+                if reserve_error:
+                    for jd, node in leaders + followers:
+                        _clear_slurm_submission_intent(jd, node, intent_id)
+                    return {**result, **reserve_error}
+                group = followers if offset else leaders
+                group.append((task["job_dir"], nid))
 
-            tracker_records.append({
-                "job_id": slurm_job_id,
-                "job_name": job_name,
-                "submitted_at": datetime.now(timezone.utc).isoformat(),
-                "status": "SUBMITTED",
-                "partition": partition,
-                "gpus": gpus,
-                "time_limit": time_limit,
-                "script": task["command"],
-                "script_file": str(script_file),
-                "output_dir": str(out_dir),
-                "parent_job_id": slurm_job_id,
-                "mps_slot": idx,
-                "mps_tasks": n_tasks,
-                "stdout_log": task_stdout,
-                "stderr_log": task_stderr,
-                "job_stdout_log": result["stdout_log"],
-                "job_stderr_log": result["stderr_log"],
-                "job_dir": task["job_dir"],
-                "node_id": task["node_id"],
-            })
-
-            _jd, _nid, intent_id, prior_status = leaders[idx]
-            stamp_err = _stamp_slurm_on_node(
-                task["job_dir"],
-                task["node_id"],
-                slurm_job_id,
-                script_file=str(script_file),
-                stdout_log=task_stdout,
-                stderr_log=task_stderr,
-                parent_job_id=slurm_job_id,
-                submission_intent_id=intent_id,
-                mps_slot=idx,
-            )
-            if stamp_err:
-                result["errors"].append(stamp_err)
-                rollback_warning = _try_scancel_submitted_job(slurm_job_id, timeout)
-                if rollback_warning:
-                    result["warnings"].append(rollback_warning)
-                for (
-                    stamped_jd,
-                    stamped_nid,
-                    stamped_job_id,
-                    stamped_prior_status,
-                ) in reversed(stamped_nodes):
-                    node_rollback_warning = _rollback_slurm_stamp_on_node(
-                        stamped_jd,
-                        stamped_nid,
-                        stamped_job_id,
-                        stamped_prior_status,
-                    )
-                    if node_rollback_warning:
-                        result["warnings"].append(node_rollback_warning)
+        timeout = get_timeout("slurm")
+        reserved = leaders + followers
+        with _registration(group_path, attempt, result, timeout) as reply:
+            slurm_job_id = _submit_sbatch(script_file, result, timeout, intent_id, reserved, group=True, reply=reply)
+            if not slurm_job_id:
                 return result
-            stamped_nodes.append((
-                task["job_dir"],
-                task["node_id"],
-                slurm_job_id,
-                prior_status,
-            ))
+            attempt["job_id"] = slurm_job_id
+            mps_group.record_job(group_path, attempt)
+            result["slurm_job_id"] = slurm_job_id
+            result["stdout_log"] = stdout_log.replace("%j", slurm_job_id)
+            result["stderr_log"] = stderr_log.replace("%j", slurm_job_id)
 
-            result["tasks"].append({
-                "mps_slot": idx,
-                "gpu_slot": idx % gpus,
-                "slurm_job_id": slurm_job_id,
-                "job_dir": task["job_dir"],
-                "node_id": task["node_id"],
-                "stdout_log": task_stdout,
-                "stderr_log": task_stderr,
-            })
+            tracker_records: list[dict[str, Any]] = []
+            for idx, task in enumerate(normalized_tasks):
+                task_stdout, task_stderr = _mps_task_log_paths(str(out_dir), job_name, idx)
+                task_stdout = task_stdout.replace("%j", slurm_job_id)
+                task_stderr = task_stderr.replace("%j", slurm_job_id)
 
-        for tracker_record in tracker_records:
-            _append_job_record(tracker_record)
+                tracker_records.append({
+                    "job_id": slurm_job_id,
+                    "job_name": job_name,
+                    "submitted_at": datetime.now(timezone.utc).isoformat(),
+                    "status": "SUBMITTED",
+                    "partition": partition,
+                    "gpus": gpus,
+                    "time_limit": time_limit,
+                    "script": task["command"],
+                    "script_file": str(script_file),
+                    "output_dir": str(out_dir),
+                    "parent_job_id": slurm_job_id,
+                    "mps_slot": idx,
+                    "mps_tasks": n_tasks,
+                    "stdout_log": task_stdout,
+                    "stderr_log": task_stderr,
+                    "job_stdout_log": result["stdout_log"],
+                    "job_stderr_log": result["stderr_log"],
+                    "job_dir": task["job_dir"],
+                    "node_id": task["node_id"],
+                })
 
-        meta_path = out_dir / "job_metadata.json"
-        try:
-            meta_path.write_text(json.dumps({
-                "slurm_job_id": slurm_job_id,
-                "job_name": job_name,
-                "script_file": str(script_file),
-                "stdout_log": result["stdout_log"],
-                "stderr_log": result["stderr_log"],
-                "output_dir": str(out_dir),
-                "partition": partition,
-                "gpus": gpus,
-                "time_limit": time_limit,
-                "mps": result["mps"],
-                "tasks": result["tasks"],
-            }, indent=2))
-        except OSError as e:
-            result["warnings"].append(f"Could not save MPS job metadata: {e}")
+                stamp_err = _stamp_slurm_on_node(
+                    task["job_dir"],
+                    task["node_id"],
+                    slurm_job_id,
+                    script_file=str(script_file),
+                    stdout_log=task_stdout,
+                    stderr_log=task_stderr,
+                    parent_job_id=slurm_job_id,
+                    submission_intent_id=intent_id,
+                    mps_slot=idx,
+                    hold_for_group=True,
+                )
+                if stamp_err:
+                    result["errors"].append(stamp_err)
+                    return result
 
-        result["success"] = True
-    finally:
-        release = followers if result["success"] else leaders + followers
-        if not result.get("slurm_job_id") and result.get("code") != "slurm_submit_failed":
-            release = []
-        for jd, nid, intent_id, _prior_status in release:
-            _clear_slurm_submission_intent(
-                jd, nid, intent_id, submitted_job_id=None if result["success"] else result.get("slurm_job_id"),
-            )
+                result["tasks"].append({
+                    "mps_slot": idx,
+                    "gpu_slot": idx % gpus,
+                    "slurm_job_id": slurm_job_id,
+                    "job_dir": task["job_dir"],
+                    "node_id": task["node_id"],
+                    "stdout_log": task_stdout,
+                    "stderr_log": task_stderr,
+                })
 
-    return result
+            # Only complete groups can run. Tracker and human-readable metadata
+            # publication cannot change those grants.
+            if not mps_group.activate(group_path, attempt):
+                result["errors"].append("An MPS leader changed while the group was being registered.")
+                return result
+            for tracker_record in tracker_records:
+                result["warnings"].extend(_append_job_record(tracker_record) or ())
+
+            meta_path = out_dir / "job_metadata.json"
+            try:
+                meta_path.write_text(json.dumps({
+                    "slurm_job_id": slurm_job_id,
+                    "job_name": job_name,
+                    "script_file": str(script_file),
+                    "stdout_log": result["stdout_log"],
+                    "stderr_log": result["stderr_log"],
+                    "output_dir": str(out_dir),
+                    "partition": partition,
+                    "gpus": gpus,
+                    "time_limit": time_limit,
+                    "mps": result["mps"],
+                    "tasks": result["tasks"],
+                }, indent=2))
+            except OSError as e:
+                result["warnings"].append(f"Could not save MPS job metadata: {e}")
+
+            result["success"] = True
+
+        return result

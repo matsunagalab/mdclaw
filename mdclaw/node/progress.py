@@ -1,16 +1,18 @@
 """progress.json index: init, per-node sync, summaries, rebuild."""
 
 import logging
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
 from mdclaw._event import write_event
 from mdclaw._lock import file_lock
+from mdclaw.node import publication, round_registry
 
 logger = logging.getLogger(__name__)
 
-from mdclaw.node.constants import SCHEMA_VERSION  # noqa: E402
+from mdclaw.node.constants import NODE_STATUSES, NODE_TYPES, SAMPLING_SCHEMES, SCHEMA_VERSION, TERMINAL_NODE_STATUSES  # noqa: E402
 from mdclaw.node.io import _atomic_write_json, _load_json_settled, _read_node_json_path  # noqa: E402
 
 
@@ -98,8 +100,56 @@ def _sync_progress_node_entry(job_dir: str, node_id: str, node_data: dict) -> No
         latest_data = _read_node_json_path(node_json, strict=True)
         if latest_data is None:
             latest_data = node_data
-        nodes[node_id] = _node_progress_summary(latest_data)
-        _atomic_write_json(pj, progress)
+        summary = _node_progress_summary(latest_data)
+        if nodes.get(node_id) != summary:
+            nodes[node_id] = summary
+            _atomic_write_json(pj, progress)
+
+
+def _verified_summary(jd: Path, node_id: str) -> dict:
+    """Only a complete, matching node record may supply an index entry."""
+    data = _read_node_json_path(jd / "nodes" / node_id / "node.json", strict=True)
+    if (not isinstance(data, dict) or data.get("node_id") != node_id
+            or data.get("node_type") not in NODE_TYPES or data.get("status") not in NODE_STATUSES):
+        raise ValueError(f"Cannot verify node.json for {node_id}")
+    return _node_progress_summary(data)
+
+
+def reconcile_active_nodes(job_dir: str, index: dict, node_ids, *, publish: bool) -> None:
+    """Refresh selected nonterminal entries in a private index snapshot.
+
+    A worker can seal node.json but fail to publish progress.json. Inspection
+    uses the corrected snapshot only. The driver repairs discrepancies in one
+    write, rereading both records under the writer lock. Never acquire a node
+    lock here (the opposite lock order), or write back a stale job snapshot.
+    """
+    jd = Path(job_dir)
+    changed = {}
+    for nid in node_ids:
+        cached = index[nid]
+        if cached.get("status") not in TERMINAL_NODE_STATUSES:
+            actual = _verified_summary(jd, nid)
+            if actual["status"] != cached.get("status"):
+                changed[nid] = actual
+    if publish and changed:
+        path = jd / "progress.json"
+        with file_lock(jd / "progress.lock"):
+            progress = _existing_progress_v3(path)
+            current = progress.get("nodes") or {}
+            dirty = False
+            for nid in changed:
+                actual = _verified_summary(jd, nid)
+                cached = current.get(nid)
+                if not cached or (cached.get("status") in TERMINAL_NODE_STATUSES
+                                  and cached.get("status") != actual["status"]):
+                    raise ValueError(f"Cannot safely reconcile {nid} with progress.json")
+                changed[nid] = actual
+                if cached != actual:
+                    current[nid] = actual
+                    dirty = True
+            if dirty:
+                _atomic_write_json(path, progress)
+    index.update(changed)
 
 
 # ── Progress JSON helpers ──────────────────────────────────────────────────
@@ -109,6 +159,7 @@ def _load_progress_v3(
     progress_path: Path,
     *,
     create_if_missing: bool = False,
+    locked: bool = False,
 ) -> Optional[dict]:
     """Read ``progress.json`` and require schema v3.
 
@@ -142,7 +193,10 @@ def _load_progress_v3(
             "Unsupported progress.json schema_version "
             f"{version!r} at {progress_path}. MDClaw now supports schema v3 only."
         )
-    return data
+    try:
+        return round_registry.restore(progress_path, data, locked=locked or create_if_missing)
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"Cannot verify sampling schemes: {exc}") from exc
 
 
 # ── Init progress ──────────────────────────────────────────────────────────
@@ -150,7 +204,7 @@ def _load_progress_v3(
 
 def _existing_progress_v3(path: Path) -> dict:
     """Updating an existing node can never initialize a new job index."""
-    progress = _load_progress_v3(path)
+    progress = _load_progress_v3(path, locked=True)
     if progress is None:
         raise ValueError(f"Missing progress.json for an existing job: {path}")
     return progress
@@ -201,7 +255,21 @@ def _next_node_id(nodes_index: dict, node_type: str) -> str:
     return f"{node_type}_{max_seq + 1:03d}"
 
 
-# ── create_node ────────────────────────────────────────────────────────────
+def _job_params_error(params: dict) -> Optional[dict]:
+    """Validate a generic params merge before any part of a tool call runs."""
+    if not isinstance(params, dict):
+        raise TypeError("params must be a dict")
+    if SAMPLING_SCHEMES in params:
+        message = f"{SAMPLING_SCHEMES} is managed by the round tools."
+        return {
+            "success": False, "code": "rounds_scheme_invalid", "error": message, "errors": [message],
+            "next_action": "Omit sampling_schemes. Use setup_rounds with a new scheme_id or close_rounds.",
+        }
+    mode = params.get("execution_mode")
+    if mode is not None and mode not in ("autonomous", "human_in_the_loop"):
+        return {"success": False,
+                "error": f"execution_mode must be one of ['autonomous', 'human_in_the_loop'] (got {mode!r})"}
+    return None
 
 
 def update_job_summaries(
@@ -216,7 +284,10 @@ def update_job_summaries(
     Tools call this after :func:`complete_node` to update job-level metadata
     (e.g. system info from prepare_complex, solvation params from solvate).
     """
+    if params is not None and (invalid := _job_params_error(params)):
+        raise ValueError(invalid["error"])
     jd = Path(job_dir)
+    jd.mkdir(parents=True, exist_ok=True)
     with file_lock(jd / "progress.lock"):
         pj = jd / "progress.json"
         progress = _load_progress_v3(pj, create_if_missing=True)
@@ -239,20 +310,8 @@ def update_job_params(job_dir: str, params: dict) -> dict:
     job has not been initialized yet, schema v3 ``progress.json`` is
     created first.
     """
-    if not isinstance(params, dict):
-        raise TypeError("params must be a dict")
-
-    allowed_execution_modes = {"autonomous", "human_in_the_loop"}
-
-    execution_mode = params.get("execution_mode")
-    if execution_mode is not None and execution_mode not in allowed_execution_modes:
-        return {
-            "success": False,
-            "error": (
-                "execution_mode must be one of "
-                f"{sorted(allowed_execution_modes)} (got {execution_mode!r})"
-            ),
-        }
+    if invalid := _job_params_error(params):
+        return invalid
 
     jd = Path(job_dir).resolve()
     progress = update_job_summaries(str(jd), params=params)
@@ -274,27 +333,9 @@ def rebuild_progress_index(job_dir: str) -> dict:
     nodes_dir = jd / "nodes"
     warnings: list[str] = []
     rebuilt_nodes: dict[str, dict] = {}
-
-    if nodes_dir.is_dir():
-        for node_dir in sorted(nodes_dir.iterdir()):
-            if not node_dir.is_dir():
-                continue
-            node_json = node_dir / "node.json"
-            if not node_json.exists():
-                warnings.append(f"missing node.json for {node_dir.name}")
-                continue
-            data = _read_node_json_path(node_json)
-            if data is None:
-                warnings.append(f"unreadable node.json for {node_dir.name}")
-                continue
-            node_id = data.get("node_id") or node_dir.name
-            if node_id != node_dir.name:
-                warnings.append(
-                    f"node_id mismatch for {node_dir.name}: node.json says {node_id}"
-                )
-            rebuilt_nodes[str(node_id)] = _node_progress_summary(data)
-    else:
-        warnings.append(f"nodes directory missing under {jd}")
+    if not jd.is_dir():
+        return {"success": False, "code": "progress_unreadable", "errors": [f"Missing job directory: {jd}"],
+                "next_action": "Restore access to the original job and retry rebuild_progress_index."}
 
     with file_lock(jd / "progress.lock"):
         pj = jd / "progress.json"
@@ -310,11 +351,58 @@ def rebuild_progress_index(job_dir: str) -> dict:
                 "next_action": "Restore access to the original progress.json with its job parameters "
                                "and retry rebuild_progress_index.",
             }
-        progress["nodes"] = rebuilt_nodes
-        if warnings:
-            progress.setdefault("warnings", []).extend(warnings)
-        progress["updated_at"] = datetime.now(timezone.utc).isoformat()
-        _atomic_write_json(pj, progress)
+        # Serialize the snapshot with publication. Read atomically replaced
+        # node files without acquiring node.lock here: writers take node.lock
+        # before progress.lock and will publish any later change themselves.
+        # A valid node id may disappear from a directory listing just as
+        # its node.json can disappear during rename. Never interpret either
+        # as deletion. Still allow repair of non-node keys in a stale index.
+        known = {nid for nid in progress.get("nodes") or {} if nid.partition("_")[0] in NODE_TYPES}
+        try:
+            batch = publication.recover_batch(jd)
+            known.update(batch)
+            if nodes_dir.is_dir():
+                directories = sorted(nodes_dir.iterdir())
+            else:
+                warnings.append(f"nodes directory missing under {jd}")
+                directories = []
+            for node_dir in directories:
+                if not node_dir.is_dir():
+                    continue
+                node_json = node_dir / "node.json"
+                if not node_json.exists():
+                    warnings.append(f"missing node.json for {node_dir.name}")
+                    continue
+                data = _read_node_json_path(node_json)
+                if (not isinstance(data, dict) or str(data.get("node_type")) not in NODE_TYPES
+                        or str(data.get("status")) not in NODE_STATUSES):
+                    warnings.append(f"unreadable node.json for {node_dir.name}")
+                    continue
+                node_id = data.get("node_id")
+                if node_id != node_dir.name:
+                    warnings.append(
+                        f"node_id mismatch for {node_dir.name}: node.json says {node_id}"
+                    )
+                    continue
+                rebuilt_nodes[node_id] = _node_progress_summary(data)
+            missing = sorted(known - rebuilt_nodes.keys())
+            if missing:
+                raise OSError(f"Cannot verify {len(missing)} indexed node(s): {', '.join(missing[:10])}")
+            progress["nodes"] = rebuilt_nodes
+            if warnings:
+                progress.setdefault("warnings", []).extend(warnings)
+            progress["updated_at"] = datetime.now(timezone.utc).isoformat()
+            _atomic_write_json(pj, progress)
+            if batch:
+                with tempfile.TemporaryDirectory(dir=jd) as tmp:
+                    publication.finish_batch(jd, Path(tmp))
+        except (OSError, ValueError) as exc:
+            return {
+                "success": False, "code": "progress_unreadable", "errors": [str(exc)],
+                "job_dir": str(jd), "progress_file": str(pj), "warnings": warnings,
+                "next_action": "Check the publication plan and restore access to matching "
+                               "node.json files, then retry rebuild_progress_index.",
+            }
 
     write_event(
         str(jd),

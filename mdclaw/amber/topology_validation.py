@@ -354,18 +354,20 @@ def ion_conservation_refusal(expected: Counter, topology: Any, *, system: Any = 
     }
 
 
+def _residue_address(r):
+    return str(r.chain.id or "").strip(), str(r.id), str(getattr(r, "insertionCode", "") or "").strip()
+
+
 def heavy_atom_inventory(topology: Any):
     """Count heavy-atom identities, including multiplicity and insertion codes."""
+    from mdclaw._topology_pablo import is_topology_water
     from mdclaw.chemistry_constants import AMBER_RESTORED_VARIANT_BASES
 
     aliases = {**AMBER_RESTORED_VARIANT_BASES,
-               **dict.fromkeys(("HID", "HIE", "HIP", "HSD", "HSE", "HSP"), "HIS"),
-               "WAT": "HOH"}
+               **dict.fromkeys(("HID", "HIE", "HIP", "HSD", "HSE", "HSP"), "HIS")}
     return Counter(
-        (str(a.residue.chain.id or "").strip(), str(a.residue.id),
-         str(getattr(a.residue, "insertionCode", "") or "").strip(),
-         aliases.get(a.residue.name, a.residue.name), a.name)
-        for a in topology.atoms()
+        (*_residue_address(r), "HOH" if is_topology_water(r) else aliases.get(r.name, r.name), a.name)
+        for r in topology.residues() for a in r.atoms()
         if a.element is not None and a.element.atomic_number > 1
     )
 
@@ -374,17 +376,16 @@ def _water_oxygen_sites(topology, positions):
     """Keep residue order and coordinates, including duplicate water numbers."""
     import numpy as np
     from openmm import unit
-    from mdclaw.chemistry_constants import water_resnames
+    from mdclaw._topology_pablo import is_topology_water
 
-    names = water_resnames()
-    oxygens = [a for a in topology.atoms() if a.element and a.element.atomic_number == 8
-               and a.residue.name.upper() in names]
+    oxygens = [a for r in topology.residues() if is_topology_water(r)
+               for a in r.atoms() if a.element and a.element.atomic_number == 8]
     xyz = np.asarray(positions.value_in_unit(unit.nanometer))
-    return [a.residue.index for a in oxygens], xyz[[a.index for a in oxygens]]
+    return [(a.residue.index, _residue_address(a.residue)) for a in oxygens], xyz[[a.index for a in oxygens]]
 
 
 def validate_loader_conservation(reference: Any, loaded: Any, *, reference_positions: Any,
-                                 loaded_positions: Any) -> dict:
+                                 loaded_positions: Any, expected_water_sites=None) -> dict:
     """Compare the effective prepared input with loader output, before patching.
 
     PDBFile resolves altlocs and standard atom aliases on the reference side.
@@ -400,12 +401,21 @@ def validate_loader_conservation(reference: Any, loaded: Any, *, reference_posit
     # recorded water with the same identifiers. No geometry may move yet.
     original, xyz = _water_oxygen_sites(reference, reference_positions)
     current, loaded_xyz = _water_oxygen_sites(loaded, loaded_positions)
-    waters_match = original == current and bool(np.allclose(xyz, loaded_xyz, atol=1e-6, rtol=0))
+    # Both loaders can silently discard the *same* duplicate. Anchor the
+    # comparison to the selected input before either loader parsed the box.
+    baseline = xyz
+    addresses = tuple(address for _, address in original)
+    if expected_water_sites is not None:
+        addresses = tuple(key for key, _ in expected_water_sites)
+        baseline = np.asarray([pos for _, pos in expected_water_sites]).reshape(-1, 3)
+    waters_match = (original == current and tuple(address for _, address in original) == addresses
+                    and bool(np.allclose(baseline, xyz, atol=1e-6, rtol=0))
+                    and bool(np.allclose(baseline, loaded_xyz, atol=1e-6, rtol=0)))
     return {
         "status": "passed" if (not missing and not added and waters_match
                                and reference.getNumResidues() == loaded.getNumResidues()) else "failed",
         "source": "effective_prepared_pdb_before_loader",
-        "input_water_oxygens": len(original),
+        "input_water_oxygens": len(baseline),
         "loaded_water_oxygens": len(current),
         "water_oxygen_sites_preserved": waters_match,
         "input_heavy_atoms": sum(expected.values()),

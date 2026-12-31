@@ -25,6 +25,7 @@ from mdclaw.amber import ion_1264  # noqa: E402
 from mdclaw.amber.build_system import build_amber_system  # noqa: E402
 from mdclaw.amber.openmm_build import _standard_ion_residue_templates  # noqa: E402
 from mdclaw.forcefield_catalog import resolve_xml_bundle  # noqa: E402
+from tests.test_crystal_waters import _water  # noqa: E402
 
 _ELEMENTS = {"NA": "Na", "CL": "Cl", "TB": "Tb", "ZN": "Zn", "MG": "Mg", "EU": "Eu", "YT3": "Y", "IOD": "I"}
 _BOX = {"box_a": 30.0, "box_b": 30.0, "box_c": 30.0}
@@ -116,7 +117,8 @@ def test_requests_that_cannot_be_met_are_refused_before_the_node_runs(tmp_path):
     for code, kwargs in cases.items():
         refused = build_amber_system(output_dir=str(tmp_path), **kwargs)
         assert refused["success"] is False and refused["code"] == code, (code, refused.get("code"), refused.get("errors"))
-    refusal = ion_1264.check_ion_1264_request(solvent_type="explicit", water_model="tip3pfb", ion_residue_names=["Nd"])
+    refusal = ion_1264.check_ion_1264_request(solvent_type="explicit", water_model="tip3pfb", has_waters=True,
+                                               ion_residue_names=["Nd"])
     assert refusal.code == "ion_1264_water_model_unsupported"
 
     job = tmp_path / "job"
@@ -244,11 +246,14 @@ def _topo_under_solv(tmp_path, pdb_text):
     return str(job), create_node(str(job), "topo", parent_node_ids=[parent])["node_id"]
 
 
-def test_packmol_salt_alone_builds_and_the_model_is_recorded(tmp_path):
-    """The apo arm: packmol writes salt as ATOM records, which the ion scan skips."""
+@pytest.mark.slow
+def test_packmol_salt_in_water_builds_and_the_model_is_recorded(tmp_path):
+    """Detect the packmol salt written as ATOM records in the apo arm."""
     from mdclaw._node import read_node
 
     text = open(_pdb(tmp_path / "salt.pdb", [("Na+", "Na+", "Na"), ("Cl-", "Cl-", "Cl")])).read()
+
+    text = text.replace("END\n", _water(1, -7) + "END\n")
     job, topo = _topo_under_solv(tmp_path, text.replace("HETATM", "ATOM  "))
     built = build_amber_system(job_dir=job, node_id=topo, ion_lj_model="12-6-4")
     assert built["success"], built.get("errors")
@@ -259,13 +264,15 @@ def test_packmol_salt_alone_builds_and_the_model_is_recorded(tmp_path):
     assert metadata["forcefield_provenance"]["ion_lj_model"]["ion_counts"] == {"Na+": 1, "Cl-": 1}
 
 
+@pytest.mark.slow
 def test_a_refused_ion_leaves_the_node_pending(tmp_path):
     from mdclaw._node import read_node
 
     text = open(_pdb(tmp_path / "eu.pdb", [("EU", "EU", "EU"), ("CL", "CL", "CL"), ("CL", "CL", "CL")])).read()
-    job, topo = _topo_under_solv(tmp_path, text)
+
+    job, topo = _topo_under_solv(tmp_path, text.replace("END\n", _water(1, -7) + "END\n"))
     refused = build_amber_system(job_dir=job, node_id=topo, ion_lj_model="12-6-4")
-    assert refused["code"] == "ion_1264_parameters_unavailable" and "same node" in refused["next_action"]
+    assert refused["code"] == "ion_1264_parameters_unavailable" and "pending node" in refused["next_action"]
     assert read_node(job, topo)["status"] == "pending"
     assert build_amber_system(job_dir=job, node_id=topo)["success"]
 
@@ -292,7 +299,7 @@ def test_gaff_ligand_types_have_polarizabilities(tmp_path):
     ions = [f"HETATM{90 + n:5d} {name:<4s} {name:>3s} B{n:4d}    {12.0 + 5 * n:8.3f}{12.0:8.3f}{12.0:8.3f}  1.00  0.00"
             f"          {name:>2s}" for n, name in enumerate(("MG", "CL", "CL"), start=1)]
     both = tmp_path / "both.pdb"
-    both.write_text("\n".join([*body, *ions, "END"]) + "\n")
+    both.write_text("\n".join([*body, *ions, _water(1, -7).rstrip(), "END"]) + "\n")
     built = build_amber_system(pdb_file=str(both), ligand_chemistry=ligands, box_dimensions=_BOX,
                                ion_lj_model="12-6-4", output_dir=str(tmp_path / "out"))
     assert built["success"], built.get("errors")
@@ -362,3 +369,59 @@ def test_forces_match_tleap_and_parmed(tmp_path, water):
         _, found = _energy_forces(system, inpcrd.positions, select)
         assert np.abs(expected).max() > 10.0
         assert np.abs(found - expected).max() < tolerance
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("fixed", ["12-6-4", ["12-6-4"]])
+def test_fixed_ion_model_survives_next_and_refusal(tmp_path, capsys, fixed):
+    import shlex
+
+    from mdclaw._envelope import next_step
+    from mdclaw._node import create_node, read_node
+    from tests.test_envelope import _tools
+    from tests.test_md_run_guard import _cli
+
+    text = open(_pdb(tmp_path / "eu.pdb", [("EU", "EU", "EU"), ("CL", "CL", "CL"), ("CL", "CL", "CL")])).read()
+    job, topo = _topo_under_solv(tmp_path, text.replace("END\n", _water(1, -7) + "END\n"))
+    parents = read_node(job, topo)["parent_node_ids"]
+    fixed_topo = create_node(job, "topo", parent_node_ids=parents, conditions={"ion_lj_model": fixed})["node_id"]
+    command = next_step(job, fixed_topo, _tools())["run_command"]
+    refused = build_amber_system(job_dir=job, node_id=fixed_topo, ion_lj_model="12-6-4")
+    assert refused["code"] == "ion_1264_parameters_unavailable"
+    assert "--ion-lj-model 12-6-4" in command, (command, refused.get("next_action"))
+    assert "same node" not in refused["next_action"]
+    step = next_step(job, fixed_topo, _tools())
+    assert step["action"] == "branch" and read_node(job, fixed_topo)["status"] == "pending"
+    code, sibling = _cli(shlex.split(step["create_command"])[1:], capsys)
+    assert code == 0, sibling
+    assert read_node(job, sibling["node_id"])["parent_node_ids"] == parents
+    code, built = _cli(shlex.split(sibling["next"]["run_command"])[1:], capsys)
+    assert code == 0 and built["parameters"]["ion_lj_model"] == "12-6", built
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("via_solv", [False, True])
+def test_periodic_dry_salt_is_not_explicit_water(tmp_path, via_solv):
+    from mdclaw._node import read_node
+
+    pdb = _pdb(tmp_path / "salt.pdb", [("Na+", "Na+", "Na"), ("Cl-", "Cl-", "Cl")])
+    if via_solv:
+        job, topo = _topo_under_solv(tmp_path, open(pdb).read())
+        kwargs = dict(job_dir=job, node_id=topo)
+    else:
+        kwargs = dict(pdb_file=pdb, box_dimensions=_BOX, output_dir=str(tmp_path / "out"))
+    result = build_amber_system(**kwargs, ion_lj_model="12-6-4")
+    assert not result["success"] and result["code"] == "ion_1264_requires_explicit_solvent"
+    if via_solv:
+        assert read_node(job, topo)["status"] == "pending"
+
+
+@pytest.mark.parametrize("bad", ["1264", ["12-6", "12-6-4"], True, None])
+def test_invalid_fixed_ion_model_cannot_create_a_topology(tmp_path, bad):
+    from mdclaw._node import create_node, read_node
+
+    job, topo = _topo_under_solv(tmp_path, "END\n")
+    result = create_node(job, "topo", parent_node_ids=read_node(job, topo)["parent_node_ids"],
+                         conditions={"ion_lj_model": bad})
+    assert result["code"] == "invalid_parameter_value"
+    assert "ion_lj_model" in result["next_action"] and "12-6-4" in result["next_action"]

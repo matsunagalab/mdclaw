@@ -25,6 +25,7 @@ from typing import Any, Optional
 from mdclaw._common import setup_logger
 from mdclaw.chemistry_constants import INSPECTED_PROTEIN_RESNAMES
 from mdclaw.structure.crystal_waters import METAL_WATER_ANGSTROM, SHELL_LIMIT, is_water_block, multivalent_metal
+from mdclaw.structure.source_io import pdb_residues
 
 logger = setup_logger(__name__)
 
@@ -52,14 +53,11 @@ def _read(pdb_file: str | Path) -> dict:
     """Residues of an exported PDB, waters apart, and the unit cell."""
     import numpy as np
 
-    from mdclaw.structure.pdb_utils import _pdb_residue_blocks
-
     lines = Path(pdb_file).read_text(errors="ignore").splitlines()
     residues: list[dict] = []
     waters: list[dict] = []
-    for ordinal, block in enumerate(_pdb_residue_blocks(lines)):
-        first = lines[block[0]].ljust(80)
-        resname = first[17:21].strip()
+    for ordinal, (address, block, _) in enumerate(pdb_residues(lines)):
+        chain, number, insertion, resname = address
         is_water = is_water_block(lines, block)
         atoms = []
         for index in block:
@@ -71,7 +69,7 @@ def _read(pdb_file: str | Path) -> dict:
             atoms.append((name, element, (float(line[30:38]), float(line[38:46]), float(line[46:54]))))
         residue = {
             "ordinal": ordinal, "resname": resname, "atoms": atoms,
-            "label": f"{resname} {first[21].strip()}:{first[22:27].strip()}",
+            "label": f"{resname} {chain}:{number}{insertion}",
             "size": len(block)}
         if resname.upper() in INSPECTED_PROTEIN_RESNAMES:
             names = {lines[i][12:16].strip() for i in block}
@@ -142,8 +140,8 @@ def _shells(structure: dict, n_solute: int) -> dict[int, dict]:
 
 
 def has_multivalent_metal(pdb_file: str | Path) -> bool:
-    return any(line.startswith(("ATOM  ", "HETATM")) and multivalent_metal(line[17:21])
-               for line in Path(pdb_file).read_text(errors="ignore").splitlines())
+    lines = Path(pdb_file).read_text(errors="ignore").splitlines()
+    return any(len(rows) == 1 and multivalent_metal(key[3]) for key, rows, _ in pdb_residues(lines))
 
 
 def _equivalent_oxygens(resname: str, names: set[str]) -> dict[str, str]:

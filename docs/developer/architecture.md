@@ -334,6 +334,36 @@ DAG invariants:
   `topo` directly for legacy records, but skills should not create that shape.
 - Terminal (`completed` or `failed`) node.json records are sealed. Create a new
   node for further work; later scheduler observations belong in events.
+- Only creation allocates a node directory. Locking requires the directory
+  to exist. Sequential allocation skips old unindexed directories containing
+  just an empty lock and preserves their contents. All other collisions
+  require inspection and index repair.
+- Under `progress.lock`, round creation stages the entire plan and its node
+  directories. A single rename to `.node-publication/` makes the plan
+  recoverable. Each subsequent rename publishes one complete member.
+  After an interruption, `run_rounds` or `rebuild_progress_index` verifies
+  every member before moving the remaining directories. Published records
+  may have advanced in status but must retain their creation identity,
+  parents, conditions and scheme metadata. Only a successful index write
+  retires the plan. Preserve the staging data when recovering a job.
+- `sampling_schemes.json` holds the complete sampling registry, including
+  irreversible closures. Keep it with the job. Registration and closure
+  publish it under the progress lock before refreshing the index. A failed
+  index refresh can be repaired by `rebuild_progress_index`. Readers project
+  the registry into `params.sampling_schemes`. Changes to that cache have no
+  effect on planning. Before the first write to a legacy job, the loader
+  checks the original settings and imports any `closed_schemes/*.json` records.
+  If the only copy was already lost, restore the job from a consistent backup.
+- The driver checks its scheme against the locked registration at publication
+  and before advancing an existing round. A replacement stops an older plan
+  with `rounds_scheme_changed`. Inspect the current settings before resuming.
+  A worker checks closure under the progress lock at execution. A manual
+  batch resolves every planned segment's temperature before starting work.
+- The rounds driver checks nonterminal index entries against the latest
+  attempt's node record before scheduling or waiting. Inspection reports the
+  same view without writing. Only the driver repairs stale entries, taking
+  the progress lock and rereading the records before publishing a fresh index.
+  A persistent error stops the driver with a recovery command.
 - Open needs are work-routing hints for unfinished nodes.
   Completion clears those operational hints before sealing the node.
 - Events are append-only files, not a shared JSON array.

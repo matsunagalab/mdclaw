@@ -96,7 +96,9 @@ def _strip_pin(jd, scheme_id):
     stored = progress["params"]["sampling_schemes"][scheme_id]
     for key in ("segment_temperature_kelvin", "segment_temperature_source", "start_temperatures_kelvin"):
         stored.pop(key)
-    path.write_text(json.dumps(progress))
+    from tests.pipeline_helpers import write_legacy_round_index
+
+    write_legacy_round_index(jd, progress)
 
 
 def test_310_start_pins_the_scheme_and_every_segment_runs_there(tmp_path, periodic_triple):  # noqa: F811

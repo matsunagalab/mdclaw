@@ -97,6 +97,21 @@ signature, update the relevant section here and the matching skill examples.
   before splitting, counting counterions or loading a topology. Select one
   species if the retained alternatives disagree on element or charge.
   Independent TER or mmCIF label partitions can reuse author numbering.
+  Within a PDB model and TER interval, a site uses the full chain ID,
+  residue number and insertion code even if its records are interleaved.
+  A blank oxygen altloc or a repeated label starts a new water site.
+  Preparation and box loading partition the oxygens in input order,
+  including interleaved water aliases. Each assembly copy and explicit
+  PDB override preserves the deposit order for this decision. For repeated
+  or alternate sites the loader checks the labels and geometry of H/D
+  atoms against their oxygens. Keep a molecule in one periodic image and
+  give independent waters distinct IDs if the assignment is ambiguous.
+  The loader recognizes equivalent hydrogen names such as `1H` and `H1`.
+  Intervening records from another chain do not change water membership.
+  For input with extended PDB chain IDs, topology builders reserve the
+  existing one-character IDs and record the translation of longer IDs in
+  `parameters.pdb_chain_map` and topology metadata. If the mapping cannot
+  be reversed, the tool refuses the build. Keep this mapping with the PDB.
   The disulfide check considers only retained metal positions when checking
   for a bridge between sulfurs. Detected bonds and thiolate assignments
   follow the protein label, residue number and insertion code through the
@@ -128,8 +143,9 @@ signature, update the relevant section here and the matching skill examples.
   declaration. Prep checks the original mmCIF integer before conversion
   to Gemmi's signed byte and the single-digit PDB charge field. This
   prevents an out-of-range value such as 258 from becoming +2.
-  Duplicate ion records without distinct altloc labels fail validation
-  even when an alias such as MG2 lacks element and charge fields.
+  Repeated records for the same ion name at one site need distinct
+  nonblank altloc labels, even when an alias such as MG2 lacks element
+  and charge fields. Different unlabelled residue names remain independent.
   Single-atom aliases such as LI1 and SOD use the same 1.5 Å water clash
   distance as their canonical ions. Charged aliases with an unresolved
   element also fail validation. A conflict leaves
@@ -376,7 +392,8 @@ signature, update the relevant section here and the matching skill examples.
   `solvation_charged_without_ions` in node mode and warned about outside it.
 - With direct PDB input, solvation validates ion records before selecting
   one position per site. Charge estimation, packing, fallback solvation
-  and identity restoration use that same selection.
+  and identity restoration use that same selection. Two-character chains
+  retain their author identity even when the Packmol copy needs short IDs.
 - `solvate_structure(...)`: explicit water box generation. In node mode the PDB
   resolves from the nearest prep ancestor. The solv receipt distinguishes
   crystal waters by zero-based residue position from bulk solvent. Solvation
@@ -604,7 +621,18 @@ signature, update the relevant section here and the matching skill examples.
   Both topology builders omit default crystal waters from an unsolvated
   prep for vacuum and implicit solvent, reporting the count. The same
   residue classifier identifies waters during validation and removal,
-  including H2O, TIP3, SPC, OPC and T5P. Explicit retention requires
+  including H2O, TIP3, SPC, OPC and T5P. The loaders check composition
+  before translating water aliases and preserve separate oxygen sites,
+  even at a repeated residue number. Selection keeps each oxygen with
+  its assigned hydrogens and extra sites. Separate an ambiguous ligand
+  and water sharing an alias and alternate positions with TER or distinct
+  residue IDs. Both builders compare ordered oxygen addresses and positions
+  against the selected first model before accepting the topology. Mixed
+  site counts do not identify a water model. The selected force field supplies
+  the water model. For a four-letter residue such as CALA, the whole
+  residue determines the chain boundary even if one element field is
+  blank. A monatomic CAL on a two-letter chain remains calcium.
+  Explicit retention requires
   periodic explicit solvent. A recognized solvated box
   cannot be used for a nonperiodic build. Start directly from prep and skip solv.
   An explicit-solvent sibling branch does not change this route.
@@ -675,7 +703,9 @@ signature, update the relevant section here and the matching skill examples.
   `CustomNonbondedForce` named `IonC4Force` carries `-C4/r^4`, with C4 toward
   other atoms scaled by the polarizabilities in AmberTools'
   `lj_1264_pol.dat` as ParmEd's `add12_6_4` does. Explicit solvent with OPC,
-  OPC3, TIP3P, SPC/E or TIP4P-Ew only. Refusals: `ion_1264_*` codes, before the
+  OPC3, TIP3P, SPC/E or TIP4P-Ew only. The selected coordinates must contain
+  water residues even when the box dimensions are provided. A topo with a
+  fixed ion model requires a sibling to switch models. Refusals: `ion_1264_*` codes, before the
   node begins when the solvent, water model or a recognized ion rules it out
   and on a sealed node when only the built System shows it; ff19SB
   phospho-residues have oxygen types without a published polarizability
@@ -1194,19 +1224,54 @@ from a suitable unsolvated structure.
   does the same from an explicit (possibly partial) index, which is how a
   killed node's finished windows are recovered under a new node. Parent
   windows that are not re-sampled are carried into the new index unchanged
-  (`carried_over_windows`; they need only their `energies.npz`, a `state.xml`
-  is required only for windows that are continued), so a chain's leaf always
-  lists every window.
-  Ensemble follows the eq node (NPT pressure inherited, NVT stays NVT;
-  `pressure_bar` 0 forces NVT); timestep/HMR follow the topology.
+  (`carried_over_windows`). New runs need each window's `energies.npz` and
+  the `state.xml` of any window they continue. A chain's leaf always
+  lists every window. New indices record hashes of the base System XML
+  and protocol, plus the dummy signature for mutation legs. Both extension
+  and pooling check each contributing index against the same leg.
+  Each new segment records hashes of its sample archive and restart state.
+  The archive binds the state to the sampling conditions, System, protocol
+  and window. Pooling counts a verified archive only once across copies.
+  Older archives without hashes receive a warning and checks against the
+  physical evidence still present. An old implicit HMR default can be
+  reconciled in memory only with corroborating build, mass and timing records.
+  Preserve the original files. Effective intervals and durations follow the
+  executed steps. The `requested_*` fields preserve requested times. An
+  unverifiable legacy duration leaves the cumulative duration unknown.
+  New samples preserve `timestep_fs`, `equilibration_steps` and
+  `sample_interval_steps` in the archive and segment record. Keep the
+  original `window.json` with each legacy archive. A single frame alone
+  cannot establish the split between equilibration and sampling.
+  Mutation windows must progress from physical state A to B and match any
+  explicit endpoint declarations, including in builds without hashes.
+  Free-energy comparisons require finite inputs and valid restraint geometry.
+  An unavailable uncertainty on an older report remains null with a warning.
+  In node mode the DAG supplies the System, topology, protocol and initial
+  state. A solvent protocol cannot replace a restrained complex protocol.
+  New builds bind the protocol to the System XML hash. The manifest records
+  hashes for the System, protocol and lambda schedule. Adding a Boresch
+  restraint checks the parent System against its recorded hash first.
+  Periodic NVT sampling requires the same box vectors throughout a leg,
+  including the restart states. Equal volume alone is insufficient. The
+  box may fluctuate under NPT. For older periodic NVT samples lacking
+  `fixed_box_nm`, preserve each segment's `state.xml` alongside the
+  energies so the tool can check its box against the recorded volumes.
+  A legacy vacuum NVT segment can contain a placeholder box. Preserve the
+  original System XML so extension and analysis can verify periodicity.
+  Ensemble follows the eq node. NPT inherits its pressure and NVT stays
+  NVT. Set `pressure_bar` to 0 to force NVT. The default timestep follows
+  HMR, checked against the build records and solute hydrogen masses.
+  Additional positional restraints are available only for mutation FEP.
+  ABFE uses the complex leg's Boresch protocol.
   `restraint_atoms` (`solute_heavy`, `CA`, `backbone`, `heavy`) with
   `restraint_force_constant` (kJ/mol/nm², default 100) adds one harmonic
   positional restraint to the equilibrated coordinates that is identical in
   every window of the leg (it cancels in the reduced-potential differences
   but changes the ensemble, e.g. to hold a fold the mutation would loosen);
-  an extension inherits the parent's restraint and refuses a different one,
-  the index records it, and `analyze_fep` never pools restrained with
-  unrestrained windows. Argument
+  an extension inherits the parent's restraint. Both extension and pooling
+  require matching selection, force constant and `targets_sha256` over the
+  selected particle indices and their reference positions in nm. A legacy
+  restrained index without this evidence can still be analyzed alone. Argument
   and input-resolution errors are reported before the node starts (it stays
   pending). A fresh window with `equilibration_time_ns` below 0.05 gets a
   warning (the start minimisation cools the box). Trajectories are off by default
@@ -1230,12 +1295,23 @@ from a suitable unsolvated structure.
   `fep_result.json` with `dG_kj_mol` / `dG_error_kj_mol` (and kcal/mol),
   cumulative dG per window, per-phase contributions, neighbour overlaps
   (warning below 0.03), the overlap matrix and per-window sample statistics.
+  Each adjacent window difference contributes once. If an interval
+  crosses a phase boundary its contribution goes into `mixed_kj_mol`.
+  A warning identifies those edges. An interval with no fully sampled
+  step has no separate estimate. Unusable or conflicting phase definitions
+  across parents leave the overall MBAR result available with a warning
+  about the decomposition.
   The result and `fep_result.json` also repeat the leg's Hamiltonian record:
   `restraint` and `charge_correction` (`method`, `charge_change_e`, and for a
   co-alchemical ion its `lambda_range` / `window_indices`, copied from
   `hybrid_manifest.json`; `null` when no manifest is readable), so a leg can
   be judged on its own and an overlap dip can be placed inside or outside the
   co-ion windows.
+  Extension and analysis validate the window index, sample matrix and
+  any archived lambda index together. A file can belong to only one
+  window. Repeated references within a window contribute once to MBAR.
+  Correct a bad analysis option on the pending node. For incompatible
+  completed parents, create a new analysis with compatible inputs.
   Direct mode: `fep_windows_files`. Codes: `fep_windows_missing`,
   `fep_windows_incomplete` (lists the unsampled indices),
   `fep_windows_incompatible`, `fep_analysis_failed`, `pymbar_not_installed`.
@@ -1262,9 +1338,20 @@ from a suitable unsolvated structure.
   `"unfolded"`); otherwise `analysis_subjects` with the cycle's two leg names
   in parent order decide (`fep_leg_role_ambiguous` when neither). Before
   subtracting it checks mutation, lambda protocol (`protocols_equivalent`),
-  force field, water model, HMR, temperature and pressure of both legs
+  force field, solvent type, water model, periodicity, HMR, temperature,
+  ensemble and pressure of both legs
   (`fep_legs_incompatible`; the node stays pending) — a positional restraint
   may differ between legs and is reported per leg.
+  Analysis results require a positive temperature and agreement with
+  any recorded thermal energy. Two legacy mutation summaries with
+  neither quantity nor sampling evidence can still be compared with a
+  warning. A schema version alone does not establish that samples exist.
+  A build-time manifest alone cannot establish a sampling temperature.
+  A manifest that contradicts the sampled mutation, charge correction
+  or dummy signature blocks comparison. Check both the explicit manifest
+  and any adjacent `hybrid_manifest.json` when moving results. Both legs
+  missing legacy ensemble metadata produce a warning. A known ensemble on
+  just one leg is insufficient for comparison.
   Writes `artifacts/ddg.json` and records `analysis = "fep_ddg"` with ddG on
   the node; appends a study-log decision when the job's params carry
   `study_dir`. Direct (Python) mode with `folded` / `unfolded` result files
@@ -1318,7 +1405,18 @@ Absolute binding free energy of a ligand (`fep/abfe.py`, `fep/decouple.py`,
   `select_boresch_restraint` scores (N, C, CA) receptor triples against bonded
   heavy-atom ligand triples by the six coordinates' fluctuation in thermal
   widths, excludes theta outside [40, 140] degrees, refuses a loose pose
-  (`abfe_restraint_unstable`). Ligand bonds come from the System
+  (`abfe_restraint_unstable`). The selection uses a 2 fs integration grid.
+  It rounds the requested number of frames and the steps per frame,
+  with at least one step per frame. In `selection_run`, `sampling_time_ps`
+  and `frame_interval_ps` are the executed times. New records also include
+  `requested_sampling_time_ps`, `requested_frame_interval_ps`, `n_frames`,
+  the integration grid and the step count. Older records stored only the
+  requested times. Force constants must be finite and strictly positive.
+  Anchor selection requires defined torsions in every sampled frame. For
+  reduced periodic cells, a restraint also requires a unique nearest
+  image consistent with OpenMM. Bulk ion exclusions use the shortest
+  image. The ordinary topology builder's box restrictions still apply.
+  Ligand bonds come from the System
   (`bonded_pairs`), since `topology.pdb` has no CONECT records. Re-issues the
   XML triple with one `CustomCompoundBondForce` scaled by the global
   `fep_restraint` (default 1) and writes the 24-window protocol (`restrain`,
@@ -1326,8 +1424,20 @@ Absolute binding free energy of a ligand (`fep/abfe.py`, `fep/decouple.py`,
   their parameters (`global_parameters`, `protocol_parameter_names`) and may
   name their `phases`.
 - `extract_ligand(ligand)` (`prep` child of the complex's `prep`): the
-  ligand's atoms by residue name and number (merge relabels chains; `--ligand`
-  accepts the author chain), its `ligand_chemistry` record, `leg_role =
+  ligand's atoms and matching `ligand_chemistry` record. The parent chain
+  map ties the selected copy to one complete atom range. Each new merge
+  keeps its own map and chemistry alongside the PDB. Keep these files
+  together, including the referenced ligand files. They are checked against
+  the prepared PDB and ligand content before selection. Derived preparations
+  publish offsets for the final coordinates after removing water clashes.
+  Solvation preserves the selected solute prefix. Decoupling checks the
+  projected residue address and ordered ligand atom names after alternate
+  positions and virtual sites have changed the absolute numbering.
+  When using a hash-verified solvated box directly, keep the original preparation accessible at the location in
+  the solvation receipt. A shared author
+  chain alone cannot distinguish copies. A unique ligand in a legacy prep
+  with a generated Gemmi subchain label can still be matched after chain
+  relabelling with a warning. The derived node carries `leg_role =
   solvent`. The receipt lists only the extracted ligand in
   `applied.facts.ligands`, using the author chain for its instance when available.
 - `estimate_binding_dg(...)` (`comparison` analyze over two `analyze_fep`
@@ -1337,7 +1447,13 @@ Absolute binding free energy of a ligand (`fep/abfe.py`, `fep/decouple.py`,
   `--ligand-symmetry-number` (refused as `abfe_symmetry_already_sampled` when
   the ligand turned in its site during the selection run, since the restrain
   phase already paid for that). `abfe_legs_invalid` / `abfe_legs_incompatible`
-  otherwise. Writes `artifacts/binding_dg.json`, `analysis = "abfe_binding"`.
+  otherwise. Both reports must give the same positive temperature. Any
+  recorded thermal energy must agree. Compare the two shared phases after
+  normalizing endpoint roundoff and check the actual protocol windows
+  against their declarations when available. Both binding and mutation
+  comparisons require a signed value in kJ/mol and check any kcal/mol
+  counterpart for consistency. Writes `artifacts/binding_dg.json`,
+  `analysis = "abfe_binding"`.
 
 ## `visualization/`
 
@@ -1439,6 +1555,8 @@ optional DCD after connection. See [deployment](../agents/deployment.md#molstar-
   `next_action` the run-time guard gives (until 2026-09-28 a prod under a
   topo passed submission and failed only inside the job, after the agent had
   left). `submit_array_job` and `submit_mps_job` apply it per task.
+  The `multi_gpu_device_index` refusal suggests a one-GPU stage command
+  with the device selection removed from flags or `--json-input`.
   A literal `run_production` command is also sized against the job's
   `--time-limit` (`production_time_budget`): the parent eq/prod's measured
   `ns_per_day` on the same platform family, plus its setup overhead (at least
@@ -1464,6 +1582,13 @@ optional DCD after connection. See [deployment](../agents/deployment.md#molstar-
   reservation identifies its array task or packed slot. Follow the
   returned `check_job` commands before retrying. A delayed worker cannot
   run on the strength of an unresolved or withdrawn submission.
+  Within a submission, all tasks of each DAG use the same index and
+  member records for structure and dependencies. A parent can finish
+  while the checks run. Its current node record supplies the status and
+  allocation together. If the index, registered settings or a required
+  member cannot be read, inspect storage and retry (`progress_unreadable`).
+  A repair directory without an index or sampling records retains the
+  existing checks on the node alone.
   Every literal `mdclaw ...` (or `python -m mdclaw._cli ...`) line of the
   script, inline or in a script file, is parsed by the CLI's own parser
   before sbatch (`mdclaw/slurm/script_check.py`; lines the shell evaluates --
@@ -1527,9 +1652,28 @@ optional DCD after connection. See [deployment](../agents/deployment.md#molstar-
   host-local check for a single-machine Slurm.
   When the run command requests a GPU OpenMM platform (`--platform CUDA`/
   `OpenCL`) but no `--gpus`/`--gres` is given, it auto-sets `--gpus 1` (warning
-  emitted) so a CUDA run is never scheduled on a CPU-only node. Container
-  runtime commands in the payload are refused unless `allow_container_command`
-  is explicitly set; `configure_container` normally owns that wrapper.
+  emitted). Static inspection follows simple calls to grouped shell
+  functions, unmodified quoted `"$@"` forwarding, `coproc`, substitutions,
+  pipelines and nested launchers, including the argument-vector forms of
+  `srun`, `conda run`, `pixi run`, `uv run`, `taskset` and `numactl`.
+  Pass the executable and its arguments separately. A launcher that
+  interprets a single quoted command string is outside this check.
+  An exit handler
+  can fire before a later reset when a command or a child shell fails.
+  This is a conservative resource estimate. Use literal arguments in place
+  of positional rewrites, dynamic dispatch or custom wrappers.
+  It inspects possible branches without executing the script. Each call
+  contributes its own resource selectors. Setup lines, logs, unused function
+  bodies and redirection operands do not supply resource flags. A JSON
+  payload replaces the tool arguments and uses defaults for omitted keys.
+  Dynamic platform settings need an explicit allocation. Use simple
+  commands when the invocation itself cannot be verified (for example,
+  here-documents, dynamic dispatch or unknown launcher options). Allocating
+  GPUs cannot establish the executable or the device list. Only a literal
+  command can establish node conditions or authorize an ordered MPS batch.
+  Container runtime commands in the payload are refused unless
+  `allow_container_command` is explicitly set. `configure_container` normally
+  owns that wrapper.
   Before sbatch, the container runtime is resolved to an absolute path on the
   worker search path (`MDCLAW_SLURM_PATH`, else the launcher's host PATH when
   readable, else PATH) and written into the script
@@ -1553,6 +1697,10 @@ optional DCD after connection. See [deployment](../agents/deployment.md#molstar-
   under Singularity/Apptainer whose flags lack `--nv` gets `--nv` for that
   submission with a `container_gpu_flag_added:` warning. A partition copied
   from sinfo with its default mark (`gpu*`) is submitted as `gpu` (warning).
+  For single, array and MPS submissions use the returned `script_file`
+  to inspect that attempt. The script is written exclusively per attempt,
+  even if an output directory and job name are reused. Existing script
+  paths remain readable.
 - `submit_array_job(...)`: submit one SLURM array where each task maps to a DAG
   node command. The array parent id is returned as both `parent_job_id` and
   `slurm_job_id` (the latter is what `submit_job` returns, so
@@ -1565,20 +1713,35 @@ optional DCD after connection. See [deployment](../agents/deployment.md#molstar-
   `condition_preflight` is indexed by `task_index`, and parents' jobs missing
   from the one `--dependency` of the array are added to it.
 - `submit_mps_job(...)`: run several DAG nodes concurrently on one GPU
-  allocation under NVIDIA MPS (Multi-Process Service). Takes the same
+  allocation under NVIDIA MPS (Multi-Process Service). If the process
+  cannot hold all registration locks at once, `mps_file_descriptor_limit`
+  asks for a smaller submission or a larger file limit before sbatch.
+  Takes the same
   `tasks` list as `submit_array_job`; one sbatch job holds `gpus` whole GPUs
   (default 1), starts a per-job MPS control daemon (private
   `CUDA_MPS_PIPE_DIRECTORY` under `$TMPDIR`, logs next to the job's), exports
   `CUDA_MPS_ACTIVE_THREAD_PERCENTAGE = 200 / tasks_per_gpu` (NVIDIA's rule
   for OpenMM, overridable), launches every task in the background round-robin
   over `CUDA_VISIBLE_DEVICES`, waits, stops the daemon, and exits non-zero if
-  any task failed. Every task command must say `--platform CUDA`
+  any task failed. Each task must select CUDA in its effective arguments
+  (`--json-input` takes precedence over separate flags)
   (`mps_task_requires_cuda_platform`); more than 16 tasks per GPU is refused
   (`mps_tasks_per_gpu_exceeded`), more than 8 warned. `cpus_per_task` defaults
   to `cpus_per_sim` (2) per task. For packed rounds, the driver supplies
   `batch_node_ids` in execution order, starting with the tracked node.
-  Submission reserves the full group and revokes every member if job
-  registration fails. Each tracked node is stamped with the shared
+  The command must name exactly those nodes once each in that order.
+  Workers check the job and slot even for a single member, plus the registered
+  list for a batch. A clean container receives the worker's MPS pipe, active
+  thread percentage and device mask when set. Submission holds each leader
+  until all leaders have durable registrations. A partial registration revokes
+  the group. A per-attempt file under the output directory records ordered
+  slots, members and the registration decision. Preserve these files along
+  with the job directories. When the submitter dies, a worker with access
+  to the group or a node-directed `check_job` can finish registration.
+  Resume a round through `run_rounds`. For standalone tasks with no tracker
+  entry use `check_job --job-dir ... --node-id ...` from a host that sees
+  the entire group. After registration, interrupted tracker bookkeeping
+  leaves the workers authorized. Each tracked node is stamped with the shared
   `slurm_job_id`, `slurm_parent_job_id` and its `slurm_mps_slot`, and its own
   `<job_name>_<id>.task<slot>.out/.err`; the tracker carries one record per
   node under the same job id (`mps_slot`, `job_stdout_log`/`job_stderr_log`
@@ -1600,6 +1763,10 @@ optional DCD after connection. See [deployment](../agents/deployment.md#molstar-
   leaves the reservation (`slurm_status_unavailable`). A worker that starts
   before the submitter receives its job ID waits through the submitter's
   queue confirmation window and final query. The job ID must still match.
+  If submission stopped after stamping an MPS leader but before publishing
+  its tracker record, a node-directed check can recover the record and
+  release that submission's pending followers once Slurm confirms the
+  job has ended.
   If a worker seals a node after a refusal, `next`, `trace_failure` and
   subsequent CLI attempts reconstruct the recorded branch from the current job directory. For
   example, retained waters in an alchemical input require a new prep from
@@ -1733,13 +1900,22 @@ optional DCD after connection. See [deployment](../agents/deployment.md#molstar-
   worker ID. This includes unstamped array tasks (`parent_task`) and the
   shared job ID of an MPS group. A late worker remains blocked across
   further releases unless a new submission explicitly registers its ID.
+  A release records the event details on the node. Retrying a release or
+  reserving the node again replays a missing event once. A `REVOKED` job
+  is terminal for dependencies, ownership and packed task recovery.
   `--abandon [--reason]` seals a never-run `pending` node without a
   SLURM job or live children as `failed` / `node_abandoned`
   (`node_abandon_refused` otherwise). Invalid legacy execution conditions
   do not prevent recording abandonment or failure. A failed status write
   reports the recording error and the status read back from disk.
+  Generic parameter updates cannot overwrite `sampling_schemes`. Use
+  `setup_rounds` or `close_rounds` to manage a scheme.
 - `rebuild_progress_index(...)` refreshes the node index while preserving
-  the job's parameters and named study plan. If the original index remains
+  the job's parameters and named study plan. A status update retries a
+  failed index write without repeating the node transition. If the write
+  still fails, restore write access and rebuild the index from the nodes.
+  A missing node file for a known entry blocks rebuilding. Restore
+  visibility before retrying. If the original index remains
   unreadable, restore it before retrying (`progress_unreadable`).
 - `manage_node_need(...)`: manage a node's open needs behind an `--action`
   selector (`add` / `clear` / `record_attempt`). Merges the former
@@ -1800,7 +1976,7 @@ default; `run_sst2` accepted), so restart resolution,
 unchanged. Design notes: `docs/research/weighted-ensemble-plan.md`.
 
 - `setup_rounds(job_dir, scheme, overwrite=False)`: validate and record a
-  scheme under `progress.json.params.sampling_schemes[<scheme_id>]`. `scheme`
+  scheme in `sampling_schemes.json`, visible in `progress.json.params.sampling_schemes[<scheme_id>]`. `scheme`
   is a JSON object: `scheme_id` (`[a-z][a-z0-9]{0,15}`), `policy`
   (`replicas` or an analyze-stage tool), `policy_args`, `stage_tool` (a
   prod-stage tool), `stage_args` (its arguments; never `job_dir`, `node_id`,
@@ -1868,6 +2044,14 @@ unchanged. Design notes: `docs/research/weighted-ensemble-plan.md`.
   node on a 26k-node index, the bulk path 0.003 s). Returns at a round
   boundary on `max_rounds`, `max_aggregate_ns`, `max_wall_hours` or the
   policy's `stop`; rerun to continue — the state is read from the DAG.
+  When another round can run, `next.run_command` and `next_action` give
+  the same continuation with the requested executor, limits and MPS
+  options. The aggregate target applies across calls. The driver finishes
+  a started round and its policy before applying the target to the next
+  round. Once reached, running again with the same target advances zero
+  rounds. New schemes pin the stage duration when available. For older
+  schemes, keep the completed segments' recorded durations. An unverifiable
+  duration blocks a time-limited run.
   The driver retains ownership through policy result handling. If the
   launcher exits with its policy node still running, the driver records
   failure before releasing the node. Codes:
@@ -1955,7 +2139,8 @@ unchanged. Design notes: `docs/research/weighted-ensemble-plan.md`.
   non-segment or missing node, `rounds_tool_invalid` for an unknown stage
   tool.
 - `close_rounds(job_dir, scheme_id, reason=None)`: end a scheme on purpose
-  (`scheme.closed = {at, reason}` in `progress.json`): `run_rounds` answers
+  (a durable closure in `sampling_schemes.json`, cached as
+  `scheme.closed = {at, reason}` in `progress.json`). `run_rounds` answers
   `rounds_scheme_closed`, `inspect_rounds` and the envelope's `next` of every
   node of the scheme say `done`; running segments finish, pending ones stay
   pending (retire them with `update_workflow_state --abandon`). A scheme with

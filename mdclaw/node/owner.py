@@ -150,7 +150,7 @@ def owner_is_this_process(record: Optional[dict]) -> bool:
     """Whether ``record`` was written by this process or one of its ancestors
     on this host: an in-process driver that runs the stage tool itself, or
     that runs it through the launcher, owns the node the tool then begins."""
-    if not isinstance(record, dict) or record.get("host") != socket.gethostname():
+    if not isinstance(record, dict) or record.get("released_at") or record.get("host") != socket.gethostname():
         return False
     pid = record.get("pid")
     return isinstance(pid, int) and not isinstance(pid, bool) and pid in _ancestor_pids()
@@ -168,10 +168,6 @@ def _pid_alive(pid: int) -> Optional[bool]:
     return True
 
 
-_SLURM_GONE = frozenset({"COMPLETED", "FAILED", "CANCELLED", "TIMEOUT", "NODE_FAIL", "OUT_OF_MEMORY",
-                         "BOOT_FAIL", "DEADLINE", "PREEMPTED"})
-
-
 def slurm_job_alive(job_id: str) -> Optional[bool]:
     """Whether the Slurm job an owner ran under is still in the queue:
     ``False`` when squeue lists it as ended or no longer knows it, ``True``
@@ -179,6 +175,8 @@ def slurm_job_alive(job_id: str) -> Optional[bool]:
     for another reason (the heartbeat then decides). Lets a driver killed
     with its job be detected at once instead of after ``STALE_SECONDS``
     (WE-16b); only a host with Slurm clients can tell."""
+    from mdclaw.slurm.states import TERMINAL_STATES, normalize_state
+
     if not shutil.which("squeue"):
         return None
     try:
@@ -192,7 +190,7 @@ def slurm_job_alive(job_id: str) -> Optional[bool]:
     states = [line.strip().upper() for line in proc.stdout.splitlines() if line.strip()]
     if not states:
         return False
-    return any(state.split()[0] not in _SLURM_GONE for state in states)
+    return any(normalize_state(state) not in TERMINAL_STATES for state in states)
 
 
 def owner_liveness(job_dir: str, node_id: str, *, now: Optional[datetime] = None,
@@ -219,6 +217,8 @@ def owner_record_liveness(record: Optional[dict], *, now: Optional[datetime] = N
     host, pid = record.get("host"), record.get("pid")
     who = f"pid {pid} on {host}" + (f" (Slurm job {record['slurm_job_id']})" if record.get("slurm_job_id") else "")
     base = {"owner": record, "age_seconds": None if age is None else round(age, 1)}
+    if _parse(record.get("released_at")) is not None:
+        return {**base, "alive": False, "reason": f"owner {who} relinquished its claim before sealing"}
     if host == socket.gethostname() and isinstance(pid, int) and not isinstance(pid, bool):
         alive = _pid_alive(pid)
         if alive is False:

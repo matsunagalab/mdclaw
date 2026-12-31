@@ -15,6 +15,7 @@ from pathlib import Path
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+pytestmark = pytest.mark.usefixtures("isolated_cli_registry")
 
 
 @pytest.mark.parametrize("flag,success", [("--nv", True), ("-nv", False)])

@@ -498,7 +498,7 @@ def build_openmm_system(
 
     has_pdb = bool(pdb_file and Path(pdb_file).is_file())
     if has_pdb:
-        from mdclaw.amber.content_detection import validate_pdb_ion_identities
+        from mdclaw.solvation.preflight import topology_positions
 
         water_record = topology_water_record(pdb_file, job_dir, node_id)
         refusal = membrane_topology_refusal(water_record, job_dir=job_dir, node_id=node_id)
@@ -508,9 +508,11 @@ def build_openmm_system(
             )
         if refusal:
             return _emit_failure(refusal)
-        refusal = validate_pdb_ion_identities(Path(pdb_file), xml_requests=declared_ions)
+        solute, refusal = topology_positions(Path(pdb_file), xml_requests=declared_ions)
         if refusal:
             return _emit_failure(refusal)
+        if solute.chain_map:
+            result["parameters"]["pdb_chain_map"] = solute.chain_map
         defer_begin = bool(_node_mode and not dry and (water_record.get("solvated") or water_record.get("kept")))
 
     # A portable solv bundle and its DAG have the same water-model contract.
@@ -666,16 +668,6 @@ def build_openmm_system(
             "code": "openmm_version_too_old",
         })
 
-    # A user-supplied nonperiodic water cluster is a valid custom XML
-    # system. Only strip the default waters in an unsolvated prep.
-    if dry and water_record.get("kept"):
-        from mdclaw.amber.water_utils import dry_topology_input
-
-        try:
-            pdb_path = dry_topology_input(result, pdb_path, out_dir / f"{output_name}.dry.pdb")
-        except OSError as exc:
-            return _emit_failure({**result, "errors": [str(exc)]})
-
     system_xml_file = out_dir / f"{output_name}.system.xml"
     topology_pdb_file = out_dir / f"{output_name}.topology.pdb"
     state_xml_file = out_dir / f"{output_name}.state.xml"
@@ -704,26 +696,42 @@ def build_openmm_system(
 
     _stage("pablo_load")
     from mdclaw.amber.content_detection import pdb_ion_inventory
-    from mdclaw.solvation.preflight import SolutePositions
+    from mdclaw.chemistry_constants import CHARMM_MONATOMIC_IONS
     from mdclaw.structure.pdb_utils import stamp_source_resnames
 
     # Pablo, PDBFile and the residue-name overlay must all read the same
     # physical sites. The original file was validated before any selection.
-    with SolutePositions(pdb_path, custom_xml=True).path() as selected:
+    with solute.path() as selected:
+        expected_water_sites = solute.waters.sites
+        # A user-supplied nonperiodic water cluster is a valid custom XML
+        # system. Only strip the default waters in an unsolvated prep.
+        if dry and water_record.get("kept"):
+            from mdclaw.amber.water_utils import dry_topology_input
+
+            try:
+                expected_water_sites = ()
+                selected = dry_topology_input(result, selected, out_dir / f"{output_name}.dry.pdb")
+            except OSError as exc:
+                return _emit_failure({**result, "errors": [str(exc)]})
+        # Include known CHARMM ions with an empty input charge field in
+        # template matching, particle charge checks and PDB charge export.
+        declared_ions = {**CHARMM_MONATOMIC_IONS, **declared_ions}
         expected_ions = pdb_ion_inventory(selected, declared_ions=declared_ions)
         # Different aliases can occur on unselected positions. Bind only
         # declarations present in the selected input, before the loader.
         declared_ions = {name: (symbol, charge) for name, symbol, charge in expected_ions
                          if name in declared_ions}
+        # Freeze the reference identities before either fallback can change the input.
+        reference = PDBFile(str(selected))
         pablo_result = _topology_pablo.load_topology(
             selected,
             extra_smiles=extra_smiles_pairs,
             auto_download=pablo_auto_download,
         )
-        reference = PDBFile(str(selected))
         input_conservation = validate_loader_conservation(
             reference.topology, pablo_result.topology,
             reference_positions=reference.positions, loaded_positions=pablo_result.positions,
+            expected_water_sites=expected_water_sites,
         )
         del reference
         _stamped = stamp_source_resnames(pablo_result.topology, selected)
@@ -1247,6 +1255,7 @@ def build_openmm_system(
             warnings=result.get("warnings") or None,
             artifacts=artifacts,
             metadata={
+                "pdb_chain_map": result["parameters"].get("pdb_chain_map"),
                 "metal_coordination": result.get("metal_coordination"),
                 "crystal_waters": result.get("crystal_waters"),
                 "system_artifact_kind": "openmm_system_xml",

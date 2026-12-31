@@ -18,8 +18,8 @@ import shutil
 from pathlib import Path
 from typing import Any
 from mdclaw.structure.source_io import (
-    PDB_QUALITY_PREFIX, cif_quality_value, distinguish_source_partitions, is_ion_site,
-    pdb_charge_flag, read_indexed_source, read_source_structure, source_format,
+    PDB_QUALITY_PREFIX, cif_quality_value, distinguish_source_partitions, is_ion_site, labelled_water,
+    pdb_charge_flag, preserve_pdb_ion_partitions, read_indexed_source, read_source_structure, source_format,
 )
 from mdclaw.structure.pdb_utils import overlay_source_resnames  # noqa: E402
 
@@ -89,6 +89,8 @@ def _read_structure(path: Path, model_index: int = 0):
         # Assembly operations act on complete author chains. Join the parts
         # only after Gemmi has built distinct residues for each label ID.
         structure.merge_chain_parts()
+    else:
+        preserve_pdb_ion_partitions(structure)
     return structure, gemmi, block, quality
 
 
@@ -216,11 +218,15 @@ def _write_structure(structure, out_file: Path, *, quality, polymer_scheme=None)
         sites = {}
         for residue in chain:
             name = residue.name
-            identity = (name, str(residue.seqid))
-            if identity in sites and sites[identity] != residue.subchain:
+            # Labelled ions and waters compete across aliases on PDB input. Their TER
+            # partition must therefore not depend on the residue spelling.
+            identities = [(name, str(residue.seqid))]
+            if labelled_water(residue) or (is_ion_site(residue) and all(a.altloc.strip("\0 ") for a in residue)):
+                identities.append((None, str(residue.seqid)))
+            if any(key in sites and sites[key] != residue.subchain for key in identities):
                 boundaries.add(offset)
                 sites.clear()
-            sites[identity] = residue.subchain
+            sites.update(dict.fromkeys(identities, residue.subchain))
             if len(name) == 4 and is_water_residue(name, (a.element.name for a in residue)):
                 if len(chain.name) > 1:
                     raise ValueError(f"Water {name} on chain {chain.name} needs mmCIF output.")

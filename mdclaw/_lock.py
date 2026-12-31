@@ -17,7 +17,8 @@ logger = logging.getLogger(__name__)
 def file_lock(lock_path: Path) -> Generator[None, None, None]:
     """Acquire an exclusive lock on *lock_path*.
 
-    Creates the lock file (and parent directories) if it does not exist.
+    Creates the lock file in an existing directory. Only the caller that
+    owns allocation may create the parent (in particular a node directory).
     Blocks until the lock is acquired.  The lock is released when the
     context manager exits.
 
@@ -29,11 +30,10 @@ def file_lock(lock_path: Path) -> Generator[None, None, None]:
             (job_dir / "progress.json").write_text(json.dumps(data, indent=2))
     """
     lock_path = Path(lock_path)
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
     fd = None
     locked = False
     try:
-        fd = open(lock_path, "w")
+        fd = open(lock_path, "a")
         fcntl.flock(fd, fcntl.LOCK_EX)
         locked = True
         yield

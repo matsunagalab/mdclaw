@@ -177,6 +177,7 @@ _SLURM_JOB_ID_RE = re.compile(r"^\d+(?:_\d+)?$")
 
 
 _SLURM_SUBMISSION_METADATA_KEYS = (
+    "slurm_registration",
     "slurm_job_id",
     "slurm_script_file",
     "slurm_stdout_log",
@@ -197,6 +198,7 @@ _SLURM_SUBMISSION_INTENT_KEYS = (
     # What check_job needs to adopt a job whose sbatch answer was lost.
     "slurm_submission_job_name",
     "slurm_submission_batch_nodes",
+    "slurm_submission_group",
     "slurm_submission_script_file",
     "slurm_submission_stdout_log",
     "slurm_submission_stderr_log",
