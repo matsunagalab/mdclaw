@@ -1,5 +1,6 @@
 """Public Slurm contracts for external path declarations and array recovery."""
 
+import csv
 from itertools import permutations, product
 import json
 from pathlib import Path
@@ -77,7 +78,9 @@ def test_declared_paths_and_argv_reach_the_same_task(scheduler, array, container
                        check=True, timeout=5)
         assert Path("argv").read_bytes() == ("\0".join(argv) + "\0").encode()
         if container:
-            assert set(Path("bind").read_text().split(",")) == {str(tmp_path), *paths}
+            # Singularity reads one CSV record. A raw newline truncates the input.
+            with Path("bind").open(newline="") as handle:
+                assert list(csv.reader(handle, strict=True)) == [sorted([str(tmp_path), *paths])]
         else:
             assert not Path("bind").exists()
     assert not Path("mark").exists()

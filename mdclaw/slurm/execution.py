@@ -5,6 +5,10 @@ import shlex
 from pathlib import Path
 from dataclasses import dataclass
 from enum import Enum, auto
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from mdclaw.slurm.mounts import Mount
 
 
 class PayloadKind(Enum):
@@ -38,6 +42,7 @@ class Execution:
     kind: PayloadKind = PayloadKind.STRUCTURED
     # An empty declaration is meaningful. None retains legacy option inference.
     declared_paths: tuple[str, ...] | None = None
+    mounts: tuple[Mount, ...] | None = None
 
     @property
     def external_argv(self):

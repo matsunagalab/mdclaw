@@ -14,6 +14,22 @@ add the correction and say what it overturns.
 ---
 
 
+## 2027-01-01 — Validate container destinations before Slurm reservation
+
+Single and array probes reproduced two conflicting sources for the working
+or output directory. The earlier check covered declared external inputs
+only. Each task now carries one [mount plan](developer/slurm-execution.md#container-mounts)
+through submission and rendering. The MPS worker checks its dynamic pipe
+before daemon startup.
+
+Local Singularity 4.3.7 probes with a read-only image showed that a later
+parent hid an earlier child and an inherited mount could replace an input.
+After ordering by destination ancestry and clearing inherited overrides,
+six image and overlay launches verified nested content, read-only access
+and per-task files. The runtime parses CSV and trims fields. Two recorder
+tests now check the encoded argument and the exact decoded names, including
+quotes and newlines. The scheduler was mocked throughout these probes.
+
 ## 2027-01-01 — Separate Slurm path declarations from application data
 
 Git returned the same 518 tracked files for two pathspec orders. In mock

@@ -1795,9 +1795,8 @@ optional DCD after connection. See [deployment](../agents/deployment.md#molstar-
   a bare `--runtime singularity`, never the refused path again); inside an
   image, where host binaries are not mounted, it is used unchecked with a
   note. `configure_container --runtime` pins the binary or its command name.
-  The container's bind list is built from the script split as the shell
-  splits it (`--job-dir '/data1/x'` binds `/data1/x`; before 2026-10 the
-  quotes were kept and the container died at start). A bind source that does
+  Each submitted task carries the [validated mount plan](slurm-execution.md#container-mounts)
+  used to write its runtime command. A bind source that does
   not exist here is `container_bind_missing` (`next_action` keeps the
   configured binds that do exist); a missing `--*-dir` of the script whose
   parent exists is created first for eligible script options. External
@@ -1910,6 +1909,10 @@ optional DCD after connection. See [deployment](../agents/deployment.md#molstar-
   payload has no container config and no `environment` while the submitting
   mdclaw itself runs from an image (`uncontained_mdclaw_warning`).
 - `configure_container(...)`: configure Singularity wrapping for SLURM jobs.
+  Put files and directories in `bind_paths` as `src[:/dest[:ro|rw]]`.
+  Conflicting destinations and redirects of required paths fail before
+  reservation. Move mounts out of `extra_flags`. Unsupported switches and
+  incomplete arguments give `container_extra_flags_invalid`.
   Use `--extra-flags=--nv` for GPU passthrough. The invalid `-nv` flag is
   rejected with `container_extra_flags_invalid` when configuring or submitting
   a container job (including arrays), also for previously saved settings.

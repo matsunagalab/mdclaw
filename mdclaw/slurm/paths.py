@@ -185,21 +185,6 @@ def literal_path(value: str) -> Optional[Path]:
     return Path(os.path.abspath(os.path.expanduser(value)))
 
 
-def bind_path_of(flag: str, value: str) -> Optional[str]:
-    """What a container must bind for one path argument: the directory, or
-    a file's parent directory."""
-    path = literal_path(value)
-    if path is None:
-        return None
-    path = Path(os.path.realpath(path))
-    return str(path.parent if flag.endswith("file") else path)
-
-
-def bind_source(entry: str) -> str:
-    """The host side of a ``src[:dst[:opts]]`` bind entry."""
-    return str(entry).split(":", 1)[0]
-
-
 def check_paths(items: Iterable[tuple[str, str, bool]], *, on_error=None) -> Optional[dict]:
     """The ``submission_path_not_shared`` refusal for the first path a compute
     node cannot see. ``items``: ``(role, path, must_exist)``."""

@@ -150,7 +150,9 @@ rm() { :; }
         binds = sorted({str(tmp_path), source, job, mapped} | ({str(output)} if kind == "single" else set()))
         if kind == "mps":
             binds.append(pipe)
-        expected = ["exec", *flags, "--bind", ",".join(binds),
+        # The runtime consumes a CSV record, including the newline in the job name.
+        fields = ['"' + item.replace('"', '""') + '"' if '"' in item else item for item in binds]
+        expected = ["exec", *flags, "--bind", ",".join(fields),
                     "--env", "SLURM_JOB_ID=123", "--env", "SLURM_ARRAY_JOB_ID=101",
                     "--env", "SLURM_ARRAY_TASK_ID=0", "--env", "MDCLAW_MPS_SLOT=" + ("0" if kind == "mps" else "")]
         if kind == "mps":

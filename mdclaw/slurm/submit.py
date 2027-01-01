@@ -14,7 +14,7 @@ import re
 import shlex
 import subprocess
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
@@ -33,9 +33,10 @@ from mdclaw._common import (
 
 from mdclaw._tool_meta import tool_parameter_examples
 from mdclaw.slurm import _base
-from mdclaw.slurm.config import validate_container_flags
+from mdclaw.slurm.config import validate_container_options
 from mdclaw.slurm._base import _SUBMITTED_BATCH_JOB_RE
-from mdclaw.slurm.config import container_bind_error, ensure_gpu_passthrough, normalize_partition, resolve_container_runtime, resolve_container_source, uncontained_mdclaw_warning, _get_container_config, _get_policy, _is_partition_allowed, _load_cluster_config, _resolve_job_command, _validate_against_policy, _validate_sbatch_directive_values
+from mdclaw.slurm.mounts import MountError, mount_plan
+from mdclaw.slurm.config import ensure_gpu_passthrough, normalize_partition, resolve_container_runtime, resolve_container_source, uncontained_mdclaw_warning, _get_container_config, _get_policy, _is_partition_allowed, _load_cluster_config, _resolve_job_command, _validate_against_policy, _validate_sbatch_directive_values
 from mdclaw.slurm.node_sync import _clear_slurm_submission_intent, _mark_slurm_submission_uncertain, _reserve_slurm_submission_on_node, _rollback_slurm_stamp_on_node, _stamp_slurm_on_node, _try_scancel_submitted_job, _validate_node_ready_for_slurm_submit, find_marked_job, sbatch_outcome_uncertain, submission_marker
 from mdclaw.slurm.execution import Execution, MdclawCommand, external_execution
 from mdclaw.slurm.preflight import task_advice
@@ -484,26 +485,12 @@ def submit_job(
     if directive_error:
         return {**result, **directive_error}
 
-    # Container config — used when environment is not explicitly provided
-    # (``command`` was resolved above, before GPU-platform autodetection).
-    # Same gate the sbatch generator uses: an explicit environment takes
-    # precedence over container execution, so there is no container to resolve
-    # a source root for.
     if container and not environment:
-        flags_error = validate_container_flags(container)
-        if flags_error:
-            return {**result, **flags_error}
-        container_error = resolve_container_source(container)
-        if container_error:
-            return {**result, **container_error}
-        runtime_error = resolve_container_runtime(container, warnings=result.setdefault("warnings", []),
-                                                  notes=result.setdefault("notes", []))
-        if runtime_error:
-            return {**result, **runtime_error}
-        ensure_gpu_passthrough(container, gpus, gres, result["warnings"])
-        bind_error = container_bind_error([(command, str(out_dir))], container, result["warnings"])
-        if bind_error:
-            return {**result, **bind_error}
+        task = dict(command=command, job_dir=job_dir)
+        error = prepare_container([task], container, out_dir, result, gpus, gres, single=True)
+        if error:
+            return {**result, **error}
+        command = task["command"]
     if not result.get("notes"):
         result.pop("notes", None)
     uncontained = uncontained_mdclaw_warning([command], container, environment)
@@ -1003,24 +990,10 @@ def submit_array_job(
     if directive_error:
         return {**result, **directive_error}
 
-    # Same gate the sbatch generator uses: an explicit environment takes
-    # precedence over container execution, so there is no container to resolve
-    # a source root for.
     if container and not environment:
-        flags_error = validate_container_flags(container)
-        if flags_error:
-            return {**result, **flags_error}
-        container_error = resolve_container_source(container)
-        if container_error:
-            return {**result, **container_error}
-        runtime_error = resolve_container_runtime(container, warnings=result.setdefault("warnings", []),
-                                                  notes=result.setdefault("notes", []))
-        if runtime_error:
-            return {**result, **runtime_error}
-        ensure_gpu_passthrough(container, gpus, gres, result["warnings"])
-        bind_error = tasks_bind_error(normalized_tasks, container, result["warnings"], out_dir=out_dir)
-        if bind_error:
-            return {**result, **bind_error}
+        error = prepare_container(normalized_tasks, container, out_dir, result, gpus, gres)
+        if error:
+            return {**result, **error}
     if not result.get("notes"):
         result.pop("notes", None)
     uncontained = uncontained_mdclaw_warning(
@@ -1396,10 +1369,24 @@ def tasks_path_error(tasks: list[dict], out_dir: Path, *, mps=False, host=True) 
     return check_paths(owners, on_error=advise)
 
 
-def tasks_bind_error(tasks, container, warnings, *, mps=False, out_dir=None):
-    """Keep shared container settings separate from command-specific binds."""
-    def advise(idx, error):
-        return _task_path_advice(tasks, idx, error, mps)
-
-    return container_bind_error([(t["command"], t["job_dir"] or str(out_dir)) for t in tasks], container, warnings,
-                                on_command_error=advise)
+def prepare_container(tasks, container, out_dir, result, gpus, gres, *, single=False, mps=False):
+    """Freeze the container settings and a separate mount plan for every launch."""
+    error = validate_container_options(container) or resolve_container_source(container)
+    if error:
+        return error
+    error = resolve_container_runtime(container, warnings=result["warnings"], notes=result.setdefault("notes", []))
+    if error:
+        return error
+    ensure_gpu_passthrough(container, gpus, gres, result["warnings"])
+    for i, task in enumerate(tasks):
+        command = task["command"]
+        # Array and MPS workers bind their own DAG, not a shared log directory.
+        primary = out_dir if single else task["job_dir"] or out_dir
+        try:
+            binds = mount_plan(command, container, primary, job_dir=task["job_dir"], warnings=result["warnings"])
+        except MountError as exc:
+            if exc.task and not single:
+                return _task_path_advice(tasks, i, exc.error, mps)
+            return exc.error
+        task["command"] = replace(command, mounts=binds)
+    return None

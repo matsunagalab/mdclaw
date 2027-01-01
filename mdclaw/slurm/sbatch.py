@@ -310,17 +310,34 @@ def _generate_mps_sbatch_script(
     )
 
     mps_log_dir = str(Path(output_dir) / f"{job_name}_%j.mps")
-    if container and not environment:
-        # This bind is the only one whose path is unknown at submission.
-        lines.extend([
-            'case "${TMPDIR:-/tmp}" in',
-            '  *[,:]*) echo "[mdclaw mps] TMPDIR must not contain a comma or colon for --bind" >&2; exit 1 ;;',
-            "esac",
-        ])
     lines.extend([
         f"# NVIDIA MPS: {n_tasks} OpenMM process(es) share the {gpus} GPU(s) of this job",
-        'MDCLAW_MPS_ROOT="${TMPDIR:-/tmp}/mdclaw-mps-${SLURM_JOB_ID:-$$}"',
+        'MDCLAW_MPS_TMP="${TMPDIR:-/tmp}"',
+        'MDCLAW_MPS_ROOT="${MDCLAW_MPS_TMP%/}/mdclaw-mps-${SLURM_JOB_ID:-$$}"',
         'export CUDA_MPS_PIPE_DIRECTORY="${MDCLAW_MPS_ROOT}/pipe"',
+    ])
+    if container and not environment:
+        # The worker alone knows TMPDIR and the job ID. Check the pipe
+        # against the static plans before starting the daemon or any client.
+        plans = [m for task in tasks for m in getattr(task["command"], "mounts", None) or ()]
+        destinations = sorted({str(m.destination) for m in plans})
+        blocked = sorted({str(m.destination) for m in plans if m.mode == "ro" or m.source != m.destination})
+        lines.extend([
+            'case "$CUDA_MPS_PIPE_DIRECTORY" in',
+            r"""  [!/]*|*//*|*/./*|*/../*|*[,:\"]*|*$'\n'*|*$'\r'*) echo "[mdclaw mps] invalid pipe bind" >&2; exit 1 ;;""",
+            "esac",
+            f"for dest in {shlex.join(destinations)}; do",
+            '  if [[ "$dest/" == "$CUDA_MPS_PIPE_DIRECTORY/"* ]]; then',
+            '    echo "[mdclaw mps] bind at $dest conflicts with the MPS pipe" >&2; exit 1',
+            '  fi',
+            "done",
+            f"for dest in {shlex.join(blocked)}; do",
+            '  if [[ "$CUDA_MPS_PIPE_DIRECTORY/" == "${dest%/}/"* ]]; then',
+            '    echo "[mdclaw mps] pipe shadowed by bind at $dest" >&2; exit 1',
+            '  fi',
+            "done",
+        ])
+    lines.extend([
         f"export CUDA_MPS_LOG_DIRECTORY={_mps_log_word(mps_log_dir)}",
         f"export CUDA_MPS_ACTIVE_THREAD_PERCENTAGE={active_thread_percentage}",
         'mkdir -p "$CUDA_MPS_PIPE_DIRECTORY" "$CUDA_MPS_LOG_DIRECTORY"',

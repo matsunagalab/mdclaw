@@ -10,6 +10,8 @@ these tools only handle the SLURM layer.
 
 from __future__ import annotations
 
+import csv
+import io
 import os
 import shutil
 
@@ -24,6 +26,7 @@ from mdclaw._common import (
     create_validation_error,
 )
 
+from mdclaw.slurm.mounts import MountError, mount_plan, _extract_bind_paths as _extract_bind_paths
 from mdclaw.slurm._base import _SLURM_JOB_ID_RE, logger
 from mdclaw.slurm.execution import Execution, MdclawCommand, PayloadKind, render_command
 
@@ -320,150 +323,13 @@ def uncontained_mdclaw_warning(
     )
 
 
-def _extract_bind_paths(command: str | Execution) -> list[str]:
-    """Extract directories from --*-file and --*-dir arguments in a command.
-
-    Returns unique, resolved parent directories of referenced files/dirs.
-    Checked commands carry effective CLI paths. Only raw text is split.
-    Until 2026-10 a ``\\S+`` pattern kept the quotes of ``--job-dir '/data1/x'``, so the
-    container was asked to bind ``<cwd>/'/data1/x'`` and died at start
-    (``mount source ... doesn't exist``; 4 MDDataBench v5 attempts). Values
-    the shell expands (``$JD``) are left out: only the job knows them.
-    """
-    from mdclaw.slurm.paths import bind_path_of, command_path_arguments
-
-    if isinstance(command, Execution) and command.declared_paths is not None:
-        # Mount each declared input at its own location, including individual files.
-        return list(command.declared_paths)
-    paths: set[str] = set()
-    for flag, value in command_path_arguments(command):
-        bound = bind_path_of(flag, value)
-        if bound:
-            paths.add(bound)
-    return sorted(paths)
-
-
-def _automatic_binds(command: str | Execution, container: dict, output_dir: str) -> set[str]:
-    """Paths bound at the same location on the host and in the image."""
-    sources = {str(Path(output_dir).resolve()), str(Path.cwd().resolve())}
-    sources.update(_extract_bind_paths(command))
-    if container.get("source_mode") == "overlay" and container.get("source_root"):
-        sources.add(str(Path(container["source_root"]).resolve()))
-    if isinstance(command, Execution) and command.declared_paths is not None:
-        return _uncovered_binds(sources, command.declared_paths, container.get("bind_paths") or ())
-    return sources
-
-
-def _uncovered_binds(sources, declared, configured):
-    """Reuse same-location mounts with their configured permissions, including parents."""
-    for entry in filter(None, configured):
-        host, _, tail = entry.partition(":")
-        dest = Path(os.path.abspath(tail.partition(":")[0] or host))
-        if os.path.realpath(host) == str(dest):
-            sources = {s for s in sources if not Path(s).is_relative_to(dest)}
-            continue
-        for path in map(Path, declared):
-            if path.is_relative_to(dest) or dest.is_relative_to(path):
-                raise ValueError(f"Configured bind {entry!r} remaps part of external.paths at {path!s}.")
-    return sources
-
-
-def container_bind_sources(command: str | Execution, container: dict, output_dir: str) -> list[str]:
-    """The host paths ``_build_singularity_command`` binds for ``command``
-    (runtime-only binds such as the MPS pipe directory aside)."""
-    from mdclaw.slurm.paths import bind_source
-
-    sources = _automatic_binds(command, container, output_dir)
-    sources.update(bind_source(entry) for entry in container.get("bind_paths", []) or [] if entry)
-    sources.discard("")
-    return sorted(sources)
-
-
-def _invalid_bind(path: str) -> dict:
-    error = create_validation_error(
-        "container.bind_paths", f"Cannot represent {path!r} as a single container bind",
-        expected="paths without commas or colons", actual=path, code="invalid_parameter_value",
-    )
-    error["next_action"] = "Use a path without commas or colons for each bind and resubmit"
-    return error
-
-
-def container_bind_error(commands_and_dirs: list[tuple[str | Execution, str]], container: dict,
-                         warnings: Optional[list] = None, *, on_command_error=None) -> Optional[dict]:
-    """``container_bind_missing`` when a path the container must bind does not
-    exist here: the runtime refuses to start the container on the node
-    (``FATAL: ... mount source ... doesn't exist``). A missing ``--*-dir``
-    output directory of the command whose parent exists is created instead
-    (the tool would create it, but only after the container started)."""
-    from mdclaw.slurm.paths import bind_path_of, bind_source, command_path_arguments, unshared_reason
-
-    # Shell quoting protects argv, but --bind still parses commas between
-    # entries and colons within each configured src[:dst[:opts]] mapping.
-    configured = set()
-    for entry in container.get("bind_paths") or []:
-        if entry:
-            if "," in entry:
-                return _invalid_bind(entry)
-            configured.add(bind_source(entry))
-
-    def refuse(index, source, error):
-        if on_command_error and source not in configured and source in _extract_bind_paths(commands_and_dirs[index][0]):
-            return on_command_error(index, error)
-        return error
-
-    for index, (command, output_dir) in enumerate(commands_and_dirs):
+def container_bind_error(commands_and_dirs, container, warnings=None, *, on_command_error=None):
+    """Compatibility check for callers that do not need to render the result."""
+    for index, (command, directory) in enumerate(commands_and_dirs):
         try:
-            sources = container_bind_sources(command, container, output_dir)
-        except ValueError as exc:
-            error = create_validation_error("container.bind_paths", str(exc), code="invalid_parameter_value")
-            error["next_action"] = ("Reconcile container.bind_paths with external.paths so each declared "
-                                    "input is visible at its original location.")
-            return on_command_error(index, error) if on_command_error else error
-        for path in sources:
-            if "," in path or ":" in path:
-                return refuse(index, path, _invalid_bind(path))
-        # Only the legacy contract assigns directory creation semantics to flags.
-        external = isinstance(command, Execution) and command.external_argv
-        for flag, value in (() if external else command_path_arguments(command)):
-            if not flag.endswith("dir") or flag in {"--job-dir", "--study-dir"}:
-                continue
-            bound = bind_path_of(flag, value)
-            if not bound or Path(bound).exists():
-                continue
-            parent = Path(bound).parent
-            if parent.is_dir() and unshared_reason(parent) is None:
-                try:
-                    Path(bound).mkdir(parents=False, exist_ok=True)
-                except OSError:
-                    continue
-                if warnings is not None:
-                    warnings.append(f"Created {bound} ({flag} of the script) so the container can bind it.")
-        for source in sources:
-            # Uninspectable bind paths (including overlong names) are unavailable.
-            if os.path.exists(source):
-                continue
-            from_config = source in configured
-            message = (f"the container would bind {source}, which does not exist on this host"
-                       + (" (configured with configure_container --bind-paths)" if from_config
-                          else " (named by an argument of the script)"))
-            field = "external" if external else "script"
-            error = create_validation_error(
-                "container.bind_paths" if from_config else field,
-                message + "; the container cannot start without it",
-                expected="existing directories on shared storage",
-                actual=source,
-                code="container_bind_missing",
-                context_extra={"bind_source": source},
-            )
-            if from_config:
-                kept = [entry for entry in container.get("bind_paths", []) if os.path.exists(bind_source(entry))]
-                error["next_action"] = (
-                    "mdclaw configure_container --bind-paths " + " ".join(shlex.quote(k) for k in kept)
-                    if kept else "mdclaw configure_container --bind-paths '' (drop the missing bind)")
-            else:
-                error["next_action"] = (f"Fix the path {source} in the submitted command (check it for a typo), or "
-                                        "create it on shared storage first, then resubmit")
-            return refuse(index, source, error)
+            mount_plan(command, container, directory, warnings=warnings)
+        except MountError as exc:
+            return on_command_error(index, exc.error) if exc.task and on_command_error else exc.error
     return None
 
 
@@ -540,15 +406,41 @@ def resolve_overlay_source_root() -> Optional[str]:
     return None
 
 
+def _supported_flags(tokens):
+    """Closed, fixed arities so a flag cannot consume the generated --bind."""
+    options = iter(tokens)
+    for token in options:
+        if token in {"--nv", "--nvccli", "--rocm", "--cleanenv", "-e", "--no-home",
+                     "--contain", "-c", "--containall", "-C", "--writable-tmpfs",
+                     "--fakeroot", "-f", "--no-eval", "--no-umask", "--no-init",
+                     "--pid", "-p", "--ipc", "-i", "--net", "-n", "--userns", "-u", "--compat"}:
+            continue
+        option, eq, value = token.partition("=")
+        if option not in {"--env", "--env-file"}:
+            return False
+        if not eq:
+            value = next(options, "")
+        if not value or value.startswith("-"):
+            return False
+    return True
 
-def validate_container_flags(container: dict) -> Optional[dict]:
+
+def _validate_flags(container: dict) -> Optional[dict]:
     """Validate stored flags as well as new configure_container input."""
     flags = container.get("extra_flags", "")
     try:
-        tokens = shlex.split(flags)
+        tokens = shlex.split(flags) if isinstance(flags, str) else None
     except ValueError as exc:
         reason = f"Container extra_flags has invalid shell quoting: {exc}"
     else:
+        if tokens is None or ("-nv" not in tokens and not _supported_flags(tokens)):
+            error = create_validation_error(
+                "extra_flags", "Unsupported or incomplete container options.",
+                code="container_extra_flags_invalid")
+            error["next_action"] = ("Set extra_flags to supported switches (e.g. --cleanenv --nv) or "
+                                    "--env NAME=value / --env-file FILE. Supply mounts in configure_container "
+                                    "bind_paths as src[:/dest[:ro|rw]].")
+            return error
         if "-nv" not in tokens:
             return None
         reason = "Singularity/Apptainer GPU passthrough requires '--nv', not '-nv'."
@@ -559,6 +451,21 @@ def validate_container_flags(container: dict) -> Optional[dict]:
         hints=["Correct the setting with: mdclaw configure_container --extra-flags=--nv"],
         code="container_extra_flags_invalid",
     )
+
+
+def validate_container_options(container: dict) -> Optional[dict]:
+    error = _validate_flags(container)
+    if error:
+        return error
+    image = container.get("image")
+    if isinstance(image, str) and image.strip() and not image.startswith("-") and "\0" not in image:
+        return None
+    error = create_validation_error(
+        "image", "Container image path is required and cannot be a runtime option.",
+        code="invalid_parameter_value")
+    error["errors"] = [error["message"]]
+    error["next_action"] = "mdclaw configure_container --image /absolute/path/to/image.sif"
+    return error
 
 
 def resolve_container_source(container: Optional[dict]) -> Optional[dict]:
@@ -590,7 +497,7 @@ def resolve_container_source(container: Optional[dict]) -> Optional[dict]:
                 "from a checkout."
             ],
         }
-    container["source_root"] = source_root
+    container["source_root"] = str(Path(source_root).resolve())
     return None
 
 
@@ -738,6 +645,7 @@ def _container_runtime_preamble(container: dict) -> list[str]:
         "    [ -r /etc/profile ] && . /etc/profile >/dev/null 2>&1 || true",
         '    [ -r "${MDCLAW_MODULE_INIT:-/etc/profile.d/modules.sh}" ] && . "${MDCLAW_MODULE_INIT:-/etc/profile.d/modules.sh}" >/dev/null 2>&1 || true',
         "fi",
+        "unset SINGULARITY_{BIND,BINDPATH,MOUNT} APPTAINER_{BIND,BINDPATH,MOUNT} || exit 1",
         "",
     ]
 
@@ -778,8 +686,11 @@ def _build_singularity_command(
         The singularity exec ... command string.
     """
     flags = shlex.split(container.get("extra_flags") or "")
-    bind_set = _automatic_binds(command, container, output_dir)
-    bind_set.update(entry for entry in container.get("bind_paths") or [] if entry)
+    # Direct script previews can describe paths that do not exist here.
+    # Every submitted command already carries its immutable, checked plan.
+    binds = command.mounts if isinstance(command, Execution) else None
+    if binds is None:
+        binds = mount_plan(command, container, output_dir, preview=True)
 
     # In overlay mode the payload runs this checkout instead of the image's
     # baked package, matching what bin/mdclaw does on the login node. The
@@ -800,9 +711,13 @@ def _build_singularity_command(
     # Absolute path when resolve_container_runtime() ran (every submission
     # path does); the bare word only for callers that build a preview.
     runtime = container.get("runtime_resolved") or container.get("runtime") or "singularity"
-    static = shlex.join([runtime, "exec", *flags, "--bind", ",".join(sorted(bind_set))])
+    # Singularity reads one CSV record before interpreting bind syntax.
+    # Shell quoting alone cannot protect newlines or quotes inside a field.
+    record = io.StringIO()
+    csv.writer(record, lineterminator="\n").writerow(m.spec() for m in binds)
+    static = shlex.join([runtime, "exec", *flags, "--bind", record.getvalue().removesuffix("\n")])
     parts = [static + "".join(f',"{var}"' for var in runtime_binds or [] if var)]
-    if set(flags) & {"--cleanenv", "-e", "--containall", "-C"}:
+    if set(flags) & {"--cleanenv", "-e", "--containall", "-C", "--compat"}:
         # Expand on the compute host. The numeric job id in a container's
         # cgroup alone cannot identify which array element owns this node.
         for key in ("SLURM_JOB_ID", "SLURM_ARRAY_JOB_ID", "SLURM_ARRAY_TASK_ID", "MDCLAW_MPS_SLOT"):
@@ -811,7 +726,7 @@ def _build_singularity_command(
             # An empty CUDA_VISIBLE_DEVICES would hide every available GPU.
             parts.append(f'${{{key}:+--env "{key}=${key}"}}')
     if source_root:
-        parts.append(shlex.join(["--env", f"PYTHONPATH={Path(source_root).resolve()}"]))
+        parts.append(shlex.join(["--env", f"PYTHONPATH={source_root}"]))
     parts.append(shlex.quote(container["image"]))
     parts.append(_container_payload(command))
 

@@ -61,7 +61,9 @@ from the DAG.
   set it explicitly with `mdclaw set_policy` (partitions, GPU/time/memory
   caps, default partition). For containerized compute nodes, run
   `mdclaw configure_container --image /abs/path/mdclaw.sif --extra-flags=--nv`;
-  submission tools then auto-bind each task's `job_dir`.
+  submission tools then auto-bind each task's `job_dir`. Put additional
+  mounts in `bind_paths` as `src[:/dest[:ro|rw]]`. Keep the working directory,
+  job, outputs and overlay checkout at their original locations.
 
 ## Route To The Right Guidance
 

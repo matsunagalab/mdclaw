@@ -37,9 +37,7 @@ from mdclaw._common import (
 
 from mdclaw.slurm import _base, mps_group
 from mdclaw.slurm.config import (
-    ensure_gpu_passthrough,
     normalize_partition,
-    resolve_container_runtime,
     MPS_MAX_TASKS_PER_GPU,
     MPS_RECOMMENDED_MAX_TASKS_PER_GPU,
     _get_container_config,
@@ -49,9 +47,7 @@ from mdclaw.slurm.config import (
     _validate_against_policy,
     _validate_sbatch_directive_values,
     mps_active_thread_percentage,
-    resolve_container_source,
     uncontained_mdclaw_warning,
-    validate_container_flags,
 )
 from mdclaw.slurm.node_sync import (
     _clear_slurm_submission_intent,
@@ -65,7 +61,7 @@ from mdclaw.slurm.execution import render_command
 from mdclaw.slurm.sbatch import _generate_mps_sbatch_script, _mps_task_log_paths, write_submission_script
 from mdclaw.slurm.submit import (
     _SchedulerReply, allocation_gpus, require_gpu, normalize_tasks, _submit_sbatch, preflight_tasks, tasks_path_error,
-    tasks_bind_error,
+    prepare_container,
 )
 from mdclaw.slurm.tracker import _append_job_record
 
@@ -362,20 +358,9 @@ def submit_mps_job(
 
     container = _get_container_config(config)
     if container and not environment:
-        flags_error = validate_container_flags(container)
-        if flags_error:
-            return {**result, **flags_error}
-        container_error = resolve_container_source(container)
-        if container_error:
-            return {**result, **container_error}
-        runtime_error = resolve_container_runtime(container, warnings=result.setdefault("warnings", []),
-                                                  notes=result.setdefault("notes", []))
-        if runtime_error:
-            return {**result, **runtime_error}
-        ensure_gpu_passthrough(container, gpus, gres, result["warnings"])
-        bind_error = tasks_bind_error(normalized_tasks, container, result["warnings"], mps=True)
-        if bind_error:
-            return {**result, **bind_error}
+        error = prepare_container(normalized_tasks, container, out_dir, result, gpus, gres, mps=True)
+        if error:
+            return {**result, **error}
     if not result.get("notes"):
         result.pop("notes", None)
     uncontained = uncontained_mdclaw_warning(

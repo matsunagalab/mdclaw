@@ -24,7 +24,7 @@ from mdclaw._common import (
 )
 
 from mdclaw.slurm import _base
-from mdclaw.slurm.config import CONTAINER_SOURCE_MODES, _is_partition_allowed, _load_cluster_config, _save_cluster_config, validate_container_flags
+from mdclaw.slurm.config import CONTAINER_SOURCE_MODES, _is_partition_allowed, _load_cluster_config, _save_cluster_config, validate_container_options
 
 
 _GRES_GPU_RE = re.compile(r"gpu:(?:([^:,(]+):)?(\d+)")
@@ -614,11 +614,10 @@ def configure_container(
 
     Args:
         image: Path to the Singularity .sif image file.
-        bind_paths: Additional host directories to bind-mount into the
-            container.  Output directories and file arguments are
-            auto-detected.
-        extra_flags: Extra flags for singularity exec (e.g., ``--nv``
-            for GPU support; CLI: ``--extra-flags=--nv``).
+        bind_paths: Shared files or directories as src[:/dest[:ro|rw]].
+            Each task checks these together with its required mounts.
+        extra_flags: Runtime switches such as ``--cleanenv --nv``.
+            Supply all additional mounts through bind_paths.
         source_mode: Which mdclaw the compute node runs. ``"image"``
             (default) runs the package baked into the .sif, so a queued job
             is unaffected by later edits. ``"overlay"`` binds this checkout
@@ -694,7 +693,7 @@ def configure_container(
                 return {**result, **runtime_not_found_error(runtime)}
         container["runtime"] = runtime
         container.pop("runtime_resolved", None)
-    flags_error = validate_container_flags(container)
+    flags_error = validate_container_options(container)
     if flags_error:
         return {**result, **flags_error}
     if source_mode is not None:
@@ -712,13 +711,6 @@ def configure_container(
         # tool ran the second.
         container.pop("source_root", None)
         container["source_mode"] = mode
-
-    if not container.get("image"):
-        result["errors"].append(
-            "Container image path is required. "
-            "Provide --image /path/to/mdclaw.sif"
-        )
-        return result
 
     config["container"] = container
 

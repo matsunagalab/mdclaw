@@ -65,13 +65,13 @@ existing regular files or directories using their real names. Use the same
 names in application arguments. The tracker records absolute paths. Each
 declaration is checked for shared storage and bound at that same location
 when using a container. A file declaration binds the file itself. Use a
-directory to expose its contents. Container bind names cannot contain
-commas or colons. Working directory, submission output, host executable
+directory to expose its contents. Use canonical names in argv too. Resolving
+`subdir/../input` requires access to `subdir` even if only `input` was declared.
+Working directory, submission output, host executable
 paths and cluster bind settings retain their independent checks.
 An existing same-location mount also covers its children and retains its
 configured permissions. A mapping in `bind_paths` that remaps a declared
-location, its ancestor or its contents is refused. Keep custom runtime
-flags and the worker environment consistent with these mounts.
+location, its ancestor or its contents is refused.
 
 **Migration.** Omitting the key selects compatibility mode. It still checks
 recognized `--*-file` and `--*-dir` options, binding the parent for files.
@@ -85,6 +85,52 @@ resources the application actually uses and declare them together.
 An explicit list replaces **all** option inference, including for
 `--input-file`. Undeclared inputs cannot be checked. No application directory
 is created from argv or a declaration.
+
+## Container mounts
+
+Use `configure_container` with `bind_paths` for additional files and directories.
+For example, `{"bind_paths":["/shared/models:/models:ro","/shared/results:/results"]}`
+exposes models read-only and results at a different name. Each entry is
+`src[:/destination[:ro|rw]]`. Relative sources start in the submission
+directory. The source follows host symlinks. The default destination keeps
+the absolute name supplied, including aliases. Explicit destinations are
+absolute names in the image. Use real paths in MDClaw command arguments
+and remove intermediate `name/..` components before submitting.
+
+Each task gets a checked, frozen list before reservation. The list combines
+configuration, working directory, submission output for single or external
+jobs, the task's DAG, overlay checkout and effective inputs. Array and MPS
+workflow logs are opened by the host. Sharing a file as an input does not
+add its parent. The working directory and configured directories are already
+visible, so work outside private input directories when isolating tasks.
+
+Equal mappings coalesce. Different sources or modes for one destination
+give `invalid_parameter_value` with the conflicting origins and destination.
+Required paths cannot be redirected. Matching read-only parents cover
+automatic children. DAG state and known tool outputs require write access.
+An explicit writable child can narrow a read-only parent's scope. A read-only
+reference directory can sit beside the DAG's writable nodes and events.
+Bind the job directory as a unit. Individual file mounts in writable DAG
+state block atomic replacement even with `:rw`.
+Mount parents precede their children. Avoid child targets that pass through
+symlinks or incompatible file types in a mounted parent.
+
+Emitted bind paths cannot contain commas, colons or carriage returns.
+The writer quotes embedded double quotes and newlines as CSV, then quotes
+the resulting argument for Bash. Missing sources give `container_bind_missing`.
+Filesystems local to the submitter give `submission_path_not_shared`.
+The worker checks its dynamic MPS pipe against the static destinations
+before starting the daemon. Use a canonical absolute `TMPDIR`.
+
+Move mounts from `extra_flags` into `bind_paths`. Unknown flags, positional
+arguments, missing values and alternate mount options such as `-B`, `--bind`
+and `--mount` give `container_extra_flags_invalid`. Supported flags include
+`--nv`, `--rocm`, `--nvccli`, `--cleanenv`, `--no-home`, `--contain`,
+`--containall`, `--compat`, `--env NAME=value` and `--env-file FILE`.
+See `_supported_flags` for the complete set. The worker clears inherited
+`BIND`, `BINDPATH` and `MOUNT` variables with either runtime prefix.
+Administratively configured mounts, image contents and later filesystem
+changes remain outside the submitter's checks.
 
 ## Where validation stops
 
