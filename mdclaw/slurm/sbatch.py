@@ -21,6 +21,7 @@ from mdclaw._common import (
 )
 
 from mdclaw.slurm.config import _build_singularity_command, _container_runtime_preamble
+from mdclaw.slurm.execution import Execution, render_command
 
 
 # A job whose afterok parent failed can never run, and a scheduler without
@@ -38,15 +39,80 @@ def write_submission_script(directory: Path, content: str, intent: Optional[str]
     The job name is a scheduler label. Another submitter can render the same
     label before either node reservation succeeds.
     """
-    with tempfile.NamedTemporaryFile(mode="w", dir=directory, prefix=f"mdclaw-{intent or 'job'}-",
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=directory, prefix=f"mdclaw-{intent or 'job'}-",
                                      suffix=".sbatch", delete=False) as script:
         script.write(content)
         os.fchmod(script.fileno(), 0o500)
     return Path(script.name)
 
 
+def _environment_setup(environment: Optional[str]) -> list[str]:
+    """Only an explicit environment is a shell fragment. Module names are data."""
+    if environment:
+        return ["# Environment setup", environment.strip(), ""]
+    modules = get_module_loads()
+    if not modules:
+        return []
+    module_init = os.getenv("MDCLAW_MODULE_INIT", "/etc/profile.d/modules.sh")
+    return ["# Environment setup", f"source {shlex.quote(module_init)}",
+            *(f"module load {shlex.quote(m)}" for m in modules), ""]
+
+
+def _sbatch_header(
+    *, job_name, partition, cpus_per_task, gpus, gres, time_limit, memory, dependency,
+    stdout_log, stderr_log, account, qos, comment, extra_sbatch, environment,
+    nodes=1, ntasks=1, nodelist=None, array_spec=None,
+) -> list[str]:
+    """Print one directive per option and close the header before any shell input."""
+    lines = ["#!/bin/bash"]
+
+    def add(name, value):
+        lines.append(f"#SBATCH --{name}={shlex.quote(str(value))}")
+
+    add("job-name", job_name)
+    if partition:
+        add("partition", partition)
+    add("nodes", nodes)
+    add("ntasks", ntasks)
+    add("cpus-per-task", cpus_per_task)
+    if gres:
+        add("gres", gres)
+    elif gpus > 0:
+        # Job total. Some sites reject per-node spellings because Slurm
+        # chooses the placement.
+        add("gpus", gpus)
+    add("time", time_limit)
+    if memory:
+        add("mem", memory)
+    if nodelist:
+        add("nodelist", nodelist)
+    if dependency:
+        add("dependency", dependency)
+        lines.extend(_KILL_ON_INVALID_DEPENDENCY)
+    if array_spec:
+        add("array", array_spec)
+    add("output", stdout_log)
+    add("error", stderr_log)
+    if account:
+        add("account", account)
+    if qos:
+        add("qos", qos)
+    for line in (extra_sbatch or "").splitlines():
+        line = line.strip()
+        if line:
+            lines.append(line if line.startswith("#SBATCH") else f"#SBATCH {line}")
+    if comment:
+        add("comment", comment)
+
+    # Slurm reads directives up to the first executable line. Neither a
+    # blank line nor a comment stops it from parsing the user's script.
+    lines.extend([":", ""])
+    lines.extend(_environment_setup(environment))
+    return lines
+
+
 def _generate_sbatch_script(
-    command: str,
+    command: str | Execution,
     job_name: str,
     partition: Optional[str],
     nodes: int,
@@ -79,74 +145,21 @@ def _generate_sbatch_script(
             marker there, so the queue can be searched for a job whose
             sbatch answer was lost).
     """
-    lines = ["#!/bin/bash"]
-
-    # SBATCH directives
-    lines.append(f"#SBATCH --job-name={job_name}")
-    if partition:
-        lines.append(f"#SBATCH --partition={partition}")
-    lines.append(f"#SBATCH --nodes={nodes}")
-    lines.append(f"#SBATCH --ntasks={ntasks}")
-    lines.append(f"#SBATCH --cpus-per-task={cpus_per_task}")
-    if gres:
-        lines.append(f"#SBATCH --gres={gres}")
-    elif gpus > 0:
-        # Job-total form. Some sites reject the per-node spellings
-        # (--gpus-per-node, --gres=gpu:N) because the scheduler owns node
-        # placement, and --gpus is equivalent at the default --nodes=1.
-        lines.append(f"#SBATCH --gpus={gpus}")
-    lines.append(f"#SBATCH --time={time_limit}")
-    if memory:
-        lines.append(f"#SBATCH --mem={memory}")
-    if nodelist:
-        lines.append(f"#SBATCH --nodelist={nodelist}")
-    if dependency:
-        lines.append(f"#SBATCH --dependency={dependency}")
-        lines.extend(_KILL_ON_INVALID_DEPENDENCY)
-    lines.append(f"#SBATCH --output={stdout_log}")
-    lines.append(f"#SBATCH --error={stderr_log}")
-    if account:
-        lines.append(f"#SBATCH --account={account}")
-    if qos:
-        lines.append(f"#SBATCH --qos={qos}")
-    if comment:
-        lines.append(f"#SBATCH --comment={comment}")
-
-    if extra_sbatch:
-        for line in extra_sbatch.strip().splitlines():
-            line = line.strip()
-            if line:
-                if not line.startswith("#SBATCH"):
-                    line = f"#SBATCH {line}"
-                lines.append(line)
-
-    lines.append("")
-
-    # Environment setup — explicit `environment` takes precedence over container
-    env_lines = environment
-    if not env_lines:
-        modules = get_module_loads()
-        if modules:
-            module_init = os.getenv("MDCLAW_MODULE_INIT", "/etc/profile.d/modules.sh")
-            env_parts = [f"source {module_init}"]
-            env_parts.extend(f"module load {m}" for m in modules)
-            env_lines = "\n".join(env_parts)
-
-    if env_lines:
-        lines.append("# Environment setup")
-        lines.append(env_lines.strip())
-        lines.append("")
+    lines = _sbatch_header(
+        job_name=job_name, partition=partition, cpus_per_task=cpus_per_task, gpus=gpus,
+        gres=gres, time_limit=time_limit, memory=memory, dependency=dependency,
+        stdout_log=stdout_log, stderr_log=stderr_log, account=account, qos=qos,
+        comment=comment, extra_sbatch=extra_sbatch, environment=environment,
+        nodes=nodes, ntasks=ntasks, nodelist=nodelist,
+    )
 
     # Command — wrap with singularity if container is configured and no
     # explicit environment was provided (environment takes precedence)
-    actual_command = command.strip()
-    if container and not environment:
-        actual_command = _build_singularity_command(
-            actual_command, container, output_dir,
-        )
-
     if container and not environment:
         lines.extend(_container_runtime_preamble(container))
+        actual_command = _build_singularity_command(command, container, output_dir)
+    else:
+        actual_command = render_command(command)
     lines.append("# Job command")
     lines.append(actual_command)
     lines.append("")
@@ -185,81 +198,31 @@ def _generate_array_sbatch_script(
     arm's bind list tight makes it obvious which job_dir each task touches
     and avoids accidental cross-job writes through the container.
     """
-    lines = ["#!/bin/bash"]
-
     n_tasks = len(tasks)
     last_idx = n_tasks - 1
     array_spec = f"0-{last_idx}"
     if max_concurrent is not None and max_concurrent > 0:
         array_spec = f"{array_spec}%{max_concurrent}"
 
-    lines.append(f"#SBATCH --job-name={job_name}")
-    if partition:
-        lines.append(f"#SBATCH --partition={partition}")
-    lines.append("#SBATCH --nodes=1")
-    lines.append("#SBATCH --ntasks=1")
-    lines.append(f"#SBATCH --cpus-per-task={cpus_per_task}")
-    if gres:
-        lines.append(f"#SBATCH --gres={gres}")
-    elif gpus > 0:
-        # Job-total form. Some sites reject the per-node spellings
-        # (--gpus-per-node, --gres=gpu:N) because the scheduler owns node
-        # placement, and --gpus is equivalent at the default --nodes=1.
-        lines.append(f"#SBATCH --gpus={gpus}")
-    lines.append(f"#SBATCH --time={time_limit}")
-    if memory:
-        lines.append(f"#SBATCH --mem={memory}")
-    if dependency:
-        lines.append(f"#SBATCH --dependency={dependency}")
-        lines.extend(_KILL_ON_INVALID_DEPENDENCY)
-    lines.append(f"#SBATCH --array={array_spec}")
-    lines.append(f"#SBATCH --output={stdout_log}")
-    lines.append(f"#SBATCH --error={stderr_log}")
-    if account:
-        lines.append(f"#SBATCH --account={account}")
-    if qos:
-        lines.append(f"#SBATCH --qos={qos}")
-
-    if extra_sbatch:
-        for line in extra_sbatch.strip().splitlines():
-            line = line.strip()
-            if line:
-                if not line.startswith("#SBATCH"):
-                    line = f"#SBATCH {line}"
-                lines.append(line)
-
-    if comment:
-        lines.append(f"#SBATCH --comment={comment}")
-
-    lines.append("")
-
-    env_lines = environment
-    if not env_lines:
-        modules = get_module_loads()
-        if modules:
-            module_init = os.getenv("MDCLAW_MODULE_INIT", "/etc/profile.d/modules.sh")
-            env_parts = [f"source {module_init}"]
-            env_parts.extend(f"module load {m}" for m in modules)
-            env_lines = "\n".join(env_parts)
-
-    if env_lines:
-        lines.append("# Environment setup")
-        lines.append(env_lines.strip())
-        lines.append("")
+    lines = _sbatch_header(
+        job_name=job_name, partition=partition, cpus_per_task=cpus_per_task, gpus=gpus,
+        gres=gres, time_limit=time_limit, memory=memory, dependency=dependency,
+        stdout_log=stdout_log, stderr_log=stderr_log, account=account, qos=qos,
+        comment=comment, extra_sbatch=extra_sbatch, environment=environment,
+        array_spec=array_spec,
+    )
 
     if container and not environment:
         lines.extend(_container_runtime_preamble(container))
-    lines.append("# Array dispatch: one DAG node per SLURM_ARRAY_TASK_ID")
+    lines.append("# Array dispatch by SLURM_ARRAY_TASK_ID")
     lines.append('case "$SLURM_ARRAY_TASK_ID" in')
     for idx, task in enumerate(tasks):
-        cmd = task["command"].strip()
-        # Wrap with singularity per-task (only when no explicit environment was
-        # provided — explicit environment takes precedence just like in
-        # submit_job).
         if container and not environment:
             cmd = _build_singularity_command(
-                cmd, container, output_dir=task["job_dir"],
+                task["command"], container, output_dir=task["job_dir"] or output_dir,
             )
+        else:
+            cmd = render_command(task["command"])
         banner = (
             "printf '%s %s %s\\n' "
             '"[array_task=${SLURM_ARRAY_TASK_ID}]" '
@@ -267,7 +230,8 @@ def _generate_array_sbatch_script(
             f"{shlex.quote('node_id=' + str(task['node_id']))}"
         )
         lines.append(f"  {idx})")
-        lines.append(f"    {banner}")
+        if task["job_dir"]:
+            lines.append(f"    {banner}")
         lines.append(f"    {cmd}")
         lines.append("    ;;")
     lines.append("  *)")
@@ -290,6 +254,11 @@ def _mps_task_log_paths(output_dir: str, job_name: str, slot: int) -> tuple[str,
     """
     stem = str(Path(output_dir) / f"{job_name}_%j.task{slot}")
     return f"{stem}.out", f"{stem}.err"
+
+
+def _mps_log_word(template: str) -> str:
+    """Only the job id expands on the worker, even for paths containing $."""
+    return '"${SLURM_JOB_ID:-$$}"'.join(shlex.quote(part) for part in template.split("%j"))
 
 
 def _generate_mps_sbatch_script(
@@ -333,64 +302,26 @@ def _generate_mps_sbatch_script(
     client inside the container needs to reach the daemon on the host.
     """
     n_tasks = len(tasks)
-    lines = ["#!/bin/bash"]
-    lines.append(f"#SBATCH --job-name={job_name}")
-    if partition:
-        lines.append(f"#SBATCH --partition={partition}")
-    lines.append("#SBATCH --nodes=1")
-    lines.append("#SBATCH --ntasks=1")
-    lines.append(f"#SBATCH --cpus-per-task={cpus_per_task}")
-    if gres:
-        lines.append(f"#SBATCH --gres={gres}")
-    elif gpus > 0:
-        # Job-total form; see _generate_sbatch_script.
-        lines.append(f"#SBATCH --gpus={gpus}")
-    lines.append(f"#SBATCH --time={time_limit}")
-    if memory:
-        lines.append(f"#SBATCH --mem={memory}")
-    if dependency:
-        lines.append(f"#SBATCH --dependency={dependency}")
-        lines.extend(_KILL_ON_INVALID_DEPENDENCY)
-    lines.append(f"#SBATCH --output={stdout_log}")
-    lines.append(f"#SBATCH --error={stderr_log}")
-    if account:
-        lines.append(f"#SBATCH --account={account}")
-    if qos:
-        lines.append(f"#SBATCH --qos={qos}")
+    lines = _sbatch_header(
+        job_name=job_name, partition=partition, cpus_per_task=cpus_per_task, gpus=gpus,
+        gres=gres, time_limit=time_limit, memory=memory, dependency=dependency,
+        stdout_log=stdout_log, stderr_log=stderr_log, account=account, qos=qos,
+        comment=comment, extra_sbatch=extra_sbatch, environment=environment,
+    )
 
-    if extra_sbatch:
-        for line in extra_sbatch.strip().splitlines():
-            line = line.strip()
-            if line:
-                if not line.startswith("#SBATCH"):
-                    line = f"#SBATCH {line}"
-                lines.append(line)
-
-    if comment:
-        lines.append(f"#SBATCH --comment={comment}")
-
-    lines.append("")
-
-    env_lines = environment
-    if not env_lines:
-        modules = get_module_loads()
-        if modules:
-            module_init = os.getenv("MDCLAW_MODULE_INIT", "/etc/profile.d/modules.sh")
-            env_parts = [f"source {module_init}"]
-            env_parts.extend(f"module load {m}" for m in modules)
-            env_lines = "\n".join(env_parts)
-
-    if env_lines:
-        lines.append("# Environment setup")
-        lines.append(env_lines.strip())
-        lines.append("")
-
-    mps_log_dir = str(Path(output_dir) / f"{job_name}_${{SLURM_JOB_ID:-$$}}.mps")
+    mps_log_dir = str(Path(output_dir) / f"{job_name}_%j.mps")
+    if container and not environment:
+        # This bind is the only one whose path is unknown at submission.
+        lines.extend([
+            'case "${TMPDIR:-/tmp}" in',
+            '  *[,:]*) echo "[mdclaw mps] TMPDIR must not contain a comma or colon for --bind" >&2; exit 1 ;;',
+            "esac",
+        ])
     lines.extend([
         f"# NVIDIA MPS: {n_tasks} OpenMM process(es) share the {gpus} GPU(s) of this job",
         'MDCLAW_MPS_ROOT="${TMPDIR:-/tmp}/mdclaw-mps-${SLURM_JOB_ID:-$$}"',
         'export CUDA_MPS_PIPE_DIRECTORY="${MDCLAW_MPS_ROOT}/pipe"',
-        f'export CUDA_MPS_LOG_DIRECTORY="{mps_log_dir}"',
+        f"export CUDA_MPS_LOG_DIRECTORY={_mps_log_word(mps_log_dir)}",
         f"export CUDA_MPS_ACTIVE_THREAD_PERCENTAGE={active_thread_percentage}",
         'mkdir -p "$CUDA_MPS_PIPE_DIRECTORY" "$CUDA_MPS_LOG_DIRECTORY"',
         "if ! command -v nvidia-cuda-mps-control >/dev/null 2>&1; then",
@@ -426,26 +357,25 @@ def _generate_mps_sbatch_script(
     ])
 
     for idx, task in enumerate(tasks):
-        cmd = task["command"].strip()
         if container and not environment:
             cmd = _build_singularity_command(
-                cmd, container, output_dir=task["job_dir"],
+                task["command"], container, output_dir=task["job_dir"],
                 runtime_binds=["$CUDA_MPS_PIPE_DIRECTORY"],
                 runtime_env=("CUDA_MPS_PIPE_DIRECTORY", "CUDA_MPS_ACTIVE_THREAD_PERCENTAGE", "CUDA_VISIBLE_DEVICES"),
             )
+        else:
+            cmd = render_command(task["command"])
         task_stdout, task_stderr = _mps_task_log_paths(output_dir, job_name, idx)
-        task_stdout = task_stdout.replace("%j", "${SLURM_JOB_ID:-$$}")
-        task_stderr = task_stderr.replace("%j", "${SLURM_JOB_ID:-$$}")
         label = shlex.quote(f"job_dir={task['job_dir']} node_id={task['node_id']}")
         lines.extend([
-            f"# slot {idx}: {task['job_dir']} {task['node_id']}",
+            f"# slot {idx}: {task['job_dir']!r} {task['node_id']!r}",
             "(",
             f"  export MDCLAW_MPS_SLOT={idx}",
             "  if [ ${#MDCLAW_MPS_DEVICES[@]} -gt 0 ]; then",
             f'    export CUDA_VISIBLE_DEVICES="${{MDCLAW_MPS_DEVICES[$(({idx} % ${{#MDCLAW_MPS_DEVICES[@]}}))]}}"',
             "  fi",
             f"  {cmd}",
-            f') > "{task_stdout}" 2> "{task_stderr}" &',
+            f") > {_mps_log_word(task_stdout)} 2> {_mps_log_word(task_stderr)} &",
             f"MDCLAW_MPS_PIDS[{idx}]=$!",
             f"MDCLAW_MPS_NODES[{idx}]={label}",
             f'echo "[mdclaw mps] slot {idx} started pid=${{MDCLAW_MPS_PIDS[{idx}]}}: ${{MDCLAW_MPS_NODES[{idx}]}}"',

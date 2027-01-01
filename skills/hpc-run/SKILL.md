@@ -1,6 +1,6 @@
 ---
 name: hpc-run
-description: "SLURM-based HPC submission for MDClaw workflow nodes. Handles cluster inspection, single-node and job-array submission, status sync to the DAG, and production restart extensions."
+description: "SLURM-based HPC submission for MDClaw workflow nodes and external applications. Handles cluster inspection, single-node and job-array submission, status sync to the DAG, and production restart extensions."
 ---
 
 # HPC Run Skill
@@ -11,6 +11,25 @@ node loop), and `skills/common/tool-output.md` for error handling.
 Use this skill when the user wants to run minimization, equilibration, or
 production nodes on SLURM, submit multiple replicates or systems, monitor/recover
 jobs, configure cluster policy, or extend production runs.
+
+## Choose the input
+
+- For an independent application, inspect cluster policy and prefer literal
+  argv. For example, use
+  `mdclaw submit_job --external '{"executable":"python","argv":["-m","train"],"paths":[]}' --gpus 1`
+  or `mdclaw submit_array_job --tasks '[{"external":{"executable":"./solver","argv":["a b"],"paths":[]}}]'`.
+  In each `paths` list declare every required shared file and existing
+  directory. Use `[]` only for no additional paths. Omitting the key selects
+  legacy inference. Keep DAG tasks separate and preserve their node mapping
+  and dependencies when splitting arrays.
+  Use actual values. Variables and globs stay literal. Request resources
+  explicitly and omit DAG fields. Track or cancel by Slurm ID. If a reply
+  is lost, check the submission marker before retrying. Skip the node loop.
+- For a workflow node, follow the steps below. Keep generated commands intact.
+  Submit stages directly and keep MPS for verified CUDA stages.
+- Use hand-written shell for existing scripts and simple setup or redirection.
+  Move complex external work into a trusted executable file. Never hide a
+  workflow stage in an external program.
 
 Structure preparation remains a login-node or interactive step: run
 `prepare_complex`, `solvate_structure` / `embed_in_membrane` and
@@ -82,11 +101,13 @@ from the DAG.
   children: a child whose parent has no Slurm job is refused
   (`parent_not_submitted`), and an `afterok` you left out on a queued parent's
   job is added for you (`dependency_added`).
-- `submit_job` parses every literal `mdclaw` line of `--script` with the CLI's
-  own parser and checks the node's declared conditions before sbatch. On
-  `script_arguments_invalid`, `script_placeholder_unfilled` or a
-  `condition_mismatch`, resubmit with the `corrected_command` in `next_action`;
-  never paste `...` or `<job_dir>` from an example. Keep job and output
+- For DAG array and MPS corrections edit the indicated `tasks[i].command`
+  and preserve node membership and order.
+- For MDClaw stages submit a direct `mdclaw` command with literal arguments for each node.
+  For `script_arguments_invalid`, follow `next_action`. Replace computed
+  shell dispatch with the direct command. If using `--json-input`, include
+  every tool parameter in one literal object. Allocating a GPU cannot
+  validate a variable platform. Never paste `...` or `<job_dir>`. Keep job and output
   directories on shared storage (`submission_path_not_shared` names the path).
 - A shared-SIF deployment calls host SLURM clients through standard binds;
   follow [sif-slurm.md](sif-slurm.md), including bind-environment cleanup.
@@ -129,6 +150,6 @@ from the DAG.
   `--gpus 1` and emit a warning, so a CUDA run never lands on a CPU-only node.
   On a GPU cluster, default `min`/`eq`/`prod` to `--platform CUDA` so they
   request a GPU. Pass `--gpus N` for multi-GPU, or `--gres gpu:<type>:N` on
-  clusters that require GRES form (`--gres` also suppresses the autodetection).
+  clusters that require GRES form (`--gres` must include a GPU for CUDA or OpenCL).
   `--platform auto` does NOT trigger a GPU request on HPC: without an allocated
   GPU it falls back to CPU, so make GPU intent explicit with `--platform CUDA`.

@@ -76,9 +76,10 @@ _TOOLS_CACHE: Optional[dict] = None
 class RoundsError(Exception):
     """Structured failure with a stable ``code``."""
 
-    def __init__(self, code: str, message: str):
+    def __init__(self, code: str, message: str, *, retry_args: Optional[dict] = None):
         super().__init__(message)
         self.code = code
+        self.retry_args = retry_args or {}
 
 
 # ---------------------------------------------------------------------------
@@ -439,7 +440,7 @@ def segment_duration(stage_args: dict, stage_fn: Optional[Callable]) -> Optional
 
 def aggregate_time(job_dir: str, scheme: dict, state: dict) -> Optional[float]:
     """Use the pinned duration, or actual completed records for unpinned legacy jobs."""
-    duration = segment_duration(scheme.get("stage_args") or {}, None)
+    duration = segment_duration(recorded_stage_args(scheme), None)
     if duration is not None:
         count = sum(r["status_counts"].get("completed", 0) for r in state["rounds"])
         # Compare the decimal ns requested by the user. In binary floats
@@ -598,6 +599,14 @@ def resolve_segment_temperature(job_dir: str, *, stage_tool: str, stage_fn: Opti
             "node_temperatures": node_temperatures}
 
 
+def recorded_stage_args(scheme: dict) -> dict:
+    """A missing legacy field uses defaults. A malformed record does not."""
+    args = scheme.get("stage_args", {})
+    if not isinstance(args, dict):
+        raise _bad("Recorded stage_args must be a JSON object.")
+    return args
+
+
 def scheme_segment_temperature(scheme: dict, stage_fn: Optional[Callable] = None) -> Optional[float]:
     """The ``temperature_kelvin`` the driver passes to every segment of a
     scheme, or None when the stage tool takes none.
@@ -608,12 +617,10 @@ def scheme_segment_temperature(scheme: dict, stage_fn: Optional[Callable] = None
     segments ran at run_production's former 300 K default, and an explicit
     value keeps a running scheme there (continued walkers would otherwise
     inherit 300 K from their parents and recycled ones the basis's
-    temperature). Every segment command then carries an explicit flag the
+    temperature). Every segment command then carries a value the
     Slurm preflight can check.
     """
-    stage_args = scheme.get("stage_args", {})
-    if not isinstance(stage_args, dict):
-        raise _bad("Recorded stage_args must be a JSON object.")
+    stage_args = recorded_stage_args(scheme)
     given = stage_args.get("temperature_kelvin")
     if given is not None and (not _real_number(given) or given <= 0):
         raise _bad("Recorded stage_args.temperature_kelvin must be a positive number.")
@@ -951,16 +958,17 @@ def inspect_rounds(job_dir: str, scheme_id: str) -> dict:
     aggregate sampled time and what to do next."""
     try:
         scheme = read_scheme(job_dir, scheme_id)
+        per_segment = recorded_stage_args(scheme).get("simulation_time_ns")
         state = scheme_state(job_dir, scheme_id)
         aggregate_ns = aggregate_time(job_dir, scheme, state)
     except RoundsError as exc:
-        return _error(exc, job_dir=job_dir, scheme_id=scheme_id)
+        return _error(exc, job_dir=job_dir, scheme_id=scheme_id,
+                      next_action="Check the recorded scheme and its original setup before running more rounds.")
     jd = Path(job_dir).resolve()
     rounds_out = []
     total_events = 0
     total_flux_weight = 0.0
     policy_keys = ("n_in", "n_out", "flux_events", "flux_weight", "target_weight", "weight_min", "weight_max")
-    per_segment = (scheme.get("stage_args") or {}).get("simulation_time_ns")
     for summary in state["rounds"]:
         failed = [rec["node_id"] for rec in summary["latest"].values() if rec["status"] == "failed"]
         pending = [rec["node_id"] for rec in summary["latest"].values()

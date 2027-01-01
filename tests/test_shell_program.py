@@ -1,7 +1,20 @@
-"""Shell bodies contribute resource hints only when reached."""
+"""Fixed calls supply resource evidence. Dynamic shell programs require a rewrite."""
 import pytest
 
 from mdclaw.slurm.script_check import check_script
+
+
+def _assert_unresolved(script, *, mps_members=None):
+    """An allocation cannot establish a command's arguments or execution target."""
+    from mdclaw.slurm.preflight import submission_preflight
+
+    check = check_script(script)
+    assert check.unresolved_shell
+    assert not check.commands and not check.resource_commands and not check.platforms
+    for allocated in (False, True):
+        result = submission_preflight(script, gpu_allocated=allocated, mps_members=mps_members)
+        assert result["error"]["code"] == "script_arguments_invalid"
+        assert result["error"]["next_action"].strip()
 
 
 @pytest.mark.parametrize("block, expected", [
@@ -19,7 +32,11 @@ from mdclaw.slurm.script_check import check_script
     ("# cmd\nCMD --platform CPU\n# comment\nCMD --platform CUDA", {"cpu", "cuda"}),
 ])
 def test_program(block, expected):
-    result = check_script(block.replace("CMD", "mdclaw --job-dir job --node-id prod_001 run_production"))
+    script = block.replace("CMD", "mdclaw --job-dir job --node-id prod_001 run_production")
+    if block.count("f()") > 1:
+        _assert_unresolved(script)
+        return
+    result = check_script(script)
     assert not result.error and not result.unresolved_shell
     assert result.platforms == expected
     if block.startswith(("function", "f", "coproc", "cmd()")):
@@ -55,15 +72,22 @@ def test_wrapped_executable(launcher, runs):
     "apptainer exec --overlay myfile.img --nv base.sif ",
 ])
 def test_setup_and_wrapper_parameters(prefix):
-    result = check_script(prefix + "mdclaw --job-dir job --node-id prod_001 run_production --platform CUDA --device-index 0,1")
+    script = prefix + "mdclaw --job-dir job --node-id prod_001 run_production --platform CUDA --device-index 0,1"
+    if prefix.startswith(("case ", "srun --chdir ")):
+        _assert_unresolved(script)
+        return
+    result = check_script(script)
     assert result.platforms == {"cuda"}
     assert [c.values["device_index"] for c in result.resource_commands] == ["0,1"]
 
 
 @pytest.mark.parametrize("call", ["time f", "time -p f", "unset -v f; f", "case abc in abc) f ;; esac"])
 def test_implicit_function_invocations(call):
-    result = check_script("f() { mdclaw run_production --platform CUDA; }; " + call)
-    assert result.platforms == {"cuda"}
+    script = "f() { mdclaw run_production --platform CUDA; }; " + call
+    if call.startswith("time "):
+        assert check_script(script).platforms == {"cuda"}
+    else:
+        _assert_unresolved(script)
 
 
 @pytest.mark.parametrize("script", [
@@ -72,7 +96,11 @@ def test_implicit_function_invocations(call):
     "f() { CMD; }; if false; then f() { true; }; fi; f",
 ])
 def test_no_grants_from_unverified_code(script):
-    result = check_script(script.replace("CMD", "mdclaw --job-dir job --node-id prod_001 run_production --platform CUDA"))
+    command = script.replace("CMD", "mdclaw --job-dir job --node-id prod_001 run_production --platform CUDA")
+    if script.startswith("f()"):
+        _assert_unresolved(command)
+        return
+    result = check_script(command)
     assert not result.commands
     assert result.unresolved_shell or result.platforms == {"cuda"}
 
@@ -93,16 +121,14 @@ def test_forwarded_options(call, platform, devices):
     "{ f() { :; }; } & wait",
 ])
 def test_possible_calls_preserved(middle):
-    result = check_script("f() { mdclaw run_production --platform CUDA; }; " + middle + "; f")
-    assert result.platforms == {"cuda"}
+    _assert_unresolved("f() { mdclaw run_production --platform CUDA; }; " + middle + "; f")
 
 
 @pytest.mark.parametrize("block", [
     "if false\nthen CMD\nfi", "if false; then\nCMD\nfi", "false ||\nCMD", "true &&\nCMD",
 ])
 def test_control_flow_is_not_a_literal_stage(block):
-    result = check_script(block.replace("CMD", "mdclaw --job-dir job --node-id prod_001 run_production --platform CUDA"))
-    assert result.platforms == {"cuda"} and not result.commands
+    _assert_unresolved(block.replace("CMD", "mdclaw --job-dir job --node-id prod_001 run_production --platform CUDA"))
 
 
 @pytest.mark.parametrize("launcher", ["srun --unknown-option arg", "srun --unknown-option"])
@@ -125,6 +151,9 @@ def test_function_scope_cannot_mask_device_list(block):
     from mdclaw.slurm.preflight import multi_gpu_preflight
 
     command = block.replace("ARGS", "--job-dir job --node-id prod_001 run_production --platform CUDA --device-index 0,1")
+    if block.startswith("f()"):
+        _assert_unresolved(command)
+        return
     result = check_script(command)
     assert result.platforms == {"cuda"}
     assert multi_gpu_preflight(result)["code"] == "multi_gpu_device_index"
@@ -147,8 +176,7 @@ def test_warned_container_option_preserves_the_cli(runtime):
 
 @pytest.mark.parametrize("tail", ["| true", "|& true", "& wait", ">/dev/null | true"])
 def test_defining_an_unused_function_outside_the_parent_is_not_a_call(tail):
-    check = check_script("f() { :; }\nf() { mdclaw run_production --platform CUDA; } " + tail + "\nf")
-    assert not check.platforms and not check.unresolved_shell
+    _assert_unresolved("f() { :; }\nf() { mdclaw run_production --platform CUDA; } " + tail + "\nf")
 
 
 @pytest.mark.parametrize("setup", [
@@ -159,7 +187,11 @@ def test_defining_an_unused_function_outside_the_parent_is_not_a_call(tail):
 ])
 def test_unrelated_setup_cannot_hide_a_literal_cpu_stage(setup):
     command = "mdclaw --job-dir job --node-id prod_001 run_production --platform "
-    result = check_script(setup.replace("CMD", command + "CUDA") + "\n" + command + "CPU")
+    script = setup.replace("CMD", command + "CUDA") + "\n" + command + "CPU"
+    if "trap " in setup or "f()" in setup:
+        _assert_unresolved(script)
+        return
+    result = check_script(script)
     assert result.platforms == {"cpu"} and not result.unresolved_shell
 
 
@@ -168,8 +200,7 @@ def test_unrelated_setup_cannot_hide_a_literal_cpu_stage(setup):
     "trap live EXIT", "builtin trap live EXIT", "true | live() { :; }\nlive",
 ])
 def test_dispatch_retains_the_active_function(call):
-    result = check_script("live() { mdclaw run_production --platform CUDA; }\n" + call)
-    assert result.platforms == {"cuda"} and not result.commands and not result.unresolved_shell
+    _assert_unresolved("live() { mdclaw run_production --platform CUDA; }\n" + call)
 
 
 @pytest.mark.parametrize("call", ["trap 'CMD' EXIT", "builtin eval 'CMD'", "command eval 'CMD'"])
@@ -180,14 +211,12 @@ def test_opaque_shell_source_cannot_mask_a_command(call):
 @pytest.mark.parametrize("cancel", ["false && trap - EXIT", "if false; then trap - EXIT; fi"])
 def test_uncertain_reset_cannot_erase_a_possible_exit_action(cancel):
     script = "live() { mdclaw run_production --platform CUDA; }\ntrap live EXIT\n" + cancel
-    check = check_script(script)
-    assert check.platforms == {"cuda"} and not check.unresolved_shell
+    _assert_unresolved(script)
 
 
 @pytest.mark.parametrize("body", ["echo mdclaw done", "echo /tmp/mdclaw.log"])
 def test_interpreter_data_is_not_an_executable(body):
-    check = check_script(f"trap '{body}' EXIT\nmdclaw run_production --platform CPU")
-    assert check.platforms == {"cpu"} and not check.unresolved_shell
+    _assert_unresolved(f"trap '{body}' EXIT\nmdclaw run_production --platform CPU")
 
 
 @pytest.mark.parametrize("call", ["bash -o pipefail -c 'CMD'", """bash -c '"$@"' _ CMD"""])
@@ -227,12 +256,8 @@ def test_eval_definition_cannot_be_lost_before_use(body):
     "f() { CMD; }\nexport -f f mdclaw\n/bin/bash -o pipefail -c f",
 ])
 def test_deferred_and_exported_calls_remain_visible(script):
-    from mdclaw.slurm.preflight import multi_gpu_preflight
-
     command = "mdclaw --job-dir job --node-id prod_001 run_production --platform CUDA --device-index 0,1"
-    check = check_script(script.replace("CMD", command))
-    assert check.platforms == {"cuda"} and not check.commands
-    assert multi_gpu_preflight(check)["code"] == "multi_gpu_device_index"
+    _assert_unresolved(script.replace("CMD", command))
 
 
 @pytest.mark.parametrize("actions", [
@@ -243,17 +268,13 @@ def test_deferred_and_exported_calls_remain_visible(script):
     "trap f EXIT\ncommand exit 0\ntrap - EXIT",
 ])
 def test_trap_uses_binding_live_when_it_can_fire(actions):
-    from mdclaw.slurm.preflight import multi_gpu_preflight
-
     cmd = "mdclaw --job-dir job --node-id prod_001 run_production --platform CUDA --device-index 0,1"
-    check = check_script("f() { " + cmd + "; }\n" + actions)
-    assert multi_gpu_preflight(check)["code"] == "multi_gpu_device_index"
+    _assert_unresolved("f() { " + cmd + "; }\n" + actions)
 
 
 @pytest.mark.parametrize("body", ["echo /tmp/mdclaw.log", "export CACHE=/tmp/mdclaw"])
 def test_eval_data_never_supplies_execution_evidence(body):
-    check = check_script(f"eval '{body}'\nmdclaw run_production --platform CPU")
-    assert check.platforms == {"cpu"} and not check.unresolved_shell
+    _assert_unresolved(f"eval '{body}'\nmdclaw run_production --platform CPU")
 
 
 def test_indirect_function_binding_cannot_hide_an_alias():
@@ -264,8 +285,7 @@ def test_indirect_function_binding_cannot_hide_an_alias():
 @pytest.mark.parametrize("termination", ["set -e\nfalse", "set -o errexit\nfalse", "exit 3"])
 def test_unreached_reset_after_shell_termination(termination):
     cmd = "mdclaw run_production --platform CUDA"
-    result = check_script(f"f() {{ {cmd}; }}\ntrap f EXIT\n{termination}\ntrap - 0")
-    assert result.platforms == {"cuda"}
+    _assert_unresolved(f"f() {{ {cmd}; }}\ntrap f EXIT\n{termination}\ntrap - 0")
 
 
 @pytest.mark.parametrize("termination", [
@@ -273,13 +293,9 @@ def test_unreached_reset_after_shell_termination(termination):
     "stop() ( exit 1; )\nstop", "true && (false)", "{ false; }",
 ])
 def test_termination_in_caller_before_reset(termination):
-    from mdclaw.slurm.preflight import submission_preflight
-
     cmd = "mdclaw --job-dir job --node-id prod_001 run_production --platform CUDA --device-index 0,1"
     script = f"set -e\nf() {{ {cmd}; }}\ntrap f EXIT\n{termination}\ntrap - EXIT"
-    result = submission_preflight(script)
-    assert result["requests_gpu"]
-    assert result["error"]["code"] == "multi_gpu_device_index"
+    _assert_unresolved(script)
 
 
 @pytest.mark.parametrize("launch, runs", [
@@ -313,16 +329,21 @@ def _compare_exit_handler(operation, setup=""):
     _compare_resource_calls(f"set -eu\nshopt -s failglob\n{setup}f() {{ CMD; }}\ntrap f EXIT\n{operation}\ntrap - EXIT")
 
 
-def _compare_resource_calls(body):
+def _compare_resource_calls(body, *, supported=False):
     import subprocess
     from mdclaw.slurm.preflight import submission_preflight
 
     command = "mdclaw --job-dir job --node-id prod_001 run_production --platform CUDA --device-index 0,1"
     script = body.replace("CMD", command)
-    recorder = "mdclaw() { echo called; }\n"
+    recorder = 'mdclaw() { printf "%s\\n" "$@"; }\n'
     observed = subprocess.run(["bash", "--noprofile", "--norc", "-c", recorder + script],
                               env={"PATH": "/bin:/usr/bin"}, capture_output=True, text=True)
-    assert observed.stdout in {"", "called\n"}
+    assert observed.stdout.splitlines() in ([], command.split()[1:])
+    # Bash may call the recorder or skip it, depending on scope and exit status.
+    # Either outcome requires a rewrite when dispatch depends on mutable state.
+    if not supported:
+        _assert_unresolved(script)
+        return
     result = submission_preflight(script)
     assert result["requests_gpu"] == bool(observed.stdout)
     assert (result["error"] or {}).get("code") == ("multi_gpu_device_index" if observed.stdout else None)
@@ -376,14 +397,10 @@ def test_array_index_evaluation_can_terminate_the_shell(index):
 
 
 def test_an_array_word_is_not_a_shell_variable_assignment():
-    from mdclaw.slurm.preflight import submission_preflight
-
     cmd = "mdclaw --job-dir job --node-id prod_001 run_production --platform CUDA --device-index 0,1"
     setup = f"set -eu\nshopt -s failglob\nf() {{ {cmd}; }}\ntrap f EXIT\n"
     # Bash versions differ on expansion of a name=value array element.
-    # Observe the possible exit even when the local shell skips the glob.
-    result = submission_preflight(setup + "x=(a name=/dev/null/*)\ntrap - EXIT")
-    assert result["requests_gpu"] and result["error"]["code"] == "multi_gpu_device_index"
+    _assert_unresolved(setup + "x=(a name=/dev/null/*)\ntrap - EXIT")
     _compare_exit_handler('x=(a name="/dev/null/*")')
 
 
@@ -510,7 +527,6 @@ def test_python_setup_in_a_mdclaw_environment_is_not_a_launch(args):
 ])
 def test_removing_an_override_exposes_the_executable(launch, remove, tmp_path):
     import subprocess
-    from mdclaw.slurm.preflight import submission_preflight
 
     name = launch.split()[0]
     recorder = tmp_path / name
@@ -520,8 +536,8 @@ def test_removing_an_override_exposes_the_executable(launch, remove, tmp_path):
     called = subprocess.run(["/bin/bash", "--noprofile", "--norc", "-c", script], env={"PATH": str(tmp_path)},
                             text=True, capture_output=True, check=True)
     assert called.stdout == "called\n"
-    assert submission_preflight(script)["requests_gpu"]
-    assert submission_preflight(script + " --device-index 0,1")["error"]["code"] == "multi_gpu_device_index"
+    _assert_unresolved(script)
+    _assert_unresolved(script + " --device-index 0,1")
 
 
 @pytest.mark.parametrize("remove", [
@@ -529,8 +545,7 @@ def test_removing_an_override_exposes_the_executable(launch, remove, tmp_path):
 ])
 def test_a_possible_removal_cannot_grant_a_stage(remove):
     script = f"mdclaw() {{ :; }}\n{remove}\nmdclaw run_production --platform CUDA"
-    check = check_script(script)
-    assert not check.commands and check.platforms == {"cuda"}
+    _assert_unresolved(script)
 
 
 @pytest.mark.parametrize("op", ["unset -f f;", "builtin unset -f f", "{ unset -f f; }"])
@@ -569,11 +584,9 @@ def test_argument_vector_does_not_depend_on_the_spelling_of_the_variable(launch)
 
 
 def test_an_unset_override_exposes_cpu_to_mps():
-    from mdclaw.slurm.preflight import submission_preflight
-
     cmd = " --job-dir j --node-id prod_001 run_production --platform "
     script = f"python() {{ :; }}\nunset -f python;\npython -m mdclaw._cli{cmd}CPU\nmdclaw{cmd}CUDA"
-    assert submission_preflight(script, mps_members=["prod_001"])["error"]["code"] == "mps_task_requires_cuda_platform"
+    _assert_unresolved(script, mps_members=["prod_001"])
 
 
 @pytest.mark.parametrize("end", ["return 0", "true && return", "{ return; }", "if true; then return; fi"])
@@ -589,7 +602,7 @@ def test_return_is_local_to_its_function_or_subshell(end):
 
 @pytest.mark.parametrize("filename", ['"/dev/${dev}"', 'report-$id.py', './"$script"'])
 def test_fixed_python_script_prefix_cannot_turn_into_an_option(filename):
-    _compare_resource_calls(f"dev=null\nid=1\nscript=a.py\npython {filename}\nCMD")
+    _compare_resource_calls(f"dev=null\nid=1\nscript=a.py\npython {filename}\nCMD", supported=True)
 
 
 @pytest.mark.parametrize("option, value", [("-W", "ignore"), ("-X", "dev"), ("--check-hash-based-pycs", "default")])
@@ -621,13 +634,11 @@ def test_python_control_values_share_one_static_boundary(flag, argument):
 
 @pytest.mark.parametrize("prefix", ["command --", "command -p", "command -p --", "builtin command --"])
 def test_command_prefix_is_shared_with_builtin_effects(prefix):
-    from mdclaw.slurm.preflight import submission_preflight
-
     _compare_resource_calls(f"f() {{ CMD; }}\ncleanup() {{ {prefix} return 0; unset -f f; }}\ncleanup\nf")
     script = f"python() {{ :; }}\n{prefix} unset -f python\npython -m mdclaw._cli"
     cmd = script + " --job-dir j --node-id prod_001 run_production --platform CUDA"
-    assert submission_preflight(cmd)["requests_gpu"]
-    assert submission_preflight(cmd + " --device-index 0,1")["error"]["code"] == "multi_gpu_device_index"
+    _assert_unresolved(cmd)
+    _assert_unresolved(cmd + " --device-index 0,1")
 
 
 @pytest.mark.parametrize("prefix", ["command -v", "command -V", "command -p -v", "command -p -V"])

@@ -1,23 +1,16 @@
-"""Project executable shell words without evaluating the user's script.
-
-Keep command boundaries, substitution scopes and deferred function bodies.
-A control-flow branch contributes possible commands, never execution rights.
-"""
+"""Admit fixed manual invocations. No evaluation, mutable state or control-flow prediction."""
 from __future__ import annotations
 
+import os
 import re
 import shlex
-import sys
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 
 _REDIRECT = re.compile(r"&>>?|<<<|<<-?|>>|[<>]&|<>|>\||[<>]")
-_PREFIX = {"if", "then", "elif", "else", "while", "until", "do", "!"}
 _FUNCTION = re.compile(r"(?:function\s+(?P<long>[\w.-]+)(?:\s*\(\s*\))?|(?P<short>[\w.-]+)\s*\(\s*\))\s*")
 _GROUP = re.compile(r"\(|\{(?=\s|[;&|])")
-_CONTROL = re.compile(r"(?:if|fi|while|until|for|done|case|esac)(?=\s|[;&|]|$)")
 _TIME = re.compile(r"time\s+(?:-p\s+)?(?:--\s+)?")
-_ELEMENT_ASSIGNMENT = re.compile(r"\[([0-9]+)\]\+?=")
 _COPROC = re.compile(r"coproc\s+(?:[\w.-]+\s+(?=[{(]))?")
 
 
@@ -41,21 +34,23 @@ _LAUNCHERS = {
     "taskset": _Launcher(switches=("-c", "--cpu-list"), operands=1),
     "numactl": _Launcher(("-C", "--physcpubind", "-N", "--cpunodebind", "-m", "--membind",
                           "-i", "--interleave", "-p", "--preferred"), ("-l", "--localalloc", "--all", "-a")),
-    "env": _Launcher(("-u", "--unset", "-C", "--chdir"), ("-i", "--ignore-environment")),
+    "env": _Launcher(("-u", "--unset", "-C", "--chdir"), ("-i", "--ignore-environment", "-0")),
     "timeout": _Launcher(("-s", "--signal", "-k", "--kill-after"),
                          ("--preserve-status", "--foreground", "-v", "--verbose"), operands=1),
     "stdbuf": _Launcher(("-i", "--input", "-o", "--output", "-e", "--error")),
     "nice": _Launcher(("-n", "--adjustment")),
     "command": _Launcher(switches=("-p",)),
     "nohup": _Launcher(),
+    "sudo": _Launcher(switches=("-n",)),
     "exec": _Launcher(("-a",), ("-c", "-l")),
     "time": _Launcher(("-f", "--format", "-o", "--output"), ("-p", "-v")),
     "srun": _Launcher(
-        ("-n", "--ntasks", "-N", "--nodes", "-c", "--cpus-per-task", "-G", "--gpus", "--gres", "--mpi",
-         "--cpu-bind", "--gpu-bind", "--gpus-per-task", "-p", "--partition", "--mem", "--mem-per-cpu",
-         "--mem-per-gpu", "--chdir", "-D", "-o", "--output", "-e", "--error", "--job-name", "-J", "-t",
+        ("-n", "--ntasks", "-N", "--nodes", "-w", "--nodelist", "-c", "--cpus-per-task", "-G", "--gpus", "--gres", "--mpi",
+         "--cpu-bind", "--gpu-bind", "--gpus-per-task", "--ntasks-per-node", "--gpus-per-node",
+         "-p", "--partition", "--mem", "--mem-per-cpu",
+         "--mem-per-gpu", "--hint", "--chdir", "-D", "-o", "--output", "-e", "--error", "--job-name", "-J", "-t",
          "--time", "--account", "-A", "--export", "--constraint", "-C"),
-        ("--exclusive", "--overlap", "--exact", "--unbuffered", "-u", "--pty", "--label", "-l",
+        ("--version", "--exclusive", "--overlap", "--exact", "--unbuffered", "-u", "--pty", "--label", "-l",
          "--kill-on-bad-exit", "--export=ALL", "--verbose", "-v", "--quiet", "-Q")),
     # -nv is diagnosed by the container guard, which can explicitly allow it.
     "singularity": _Launcher(
@@ -65,24 +60,30 @@ _LAUNCHERS = {
 }
 _LAUNCHERS["apptainer"] = _LAUNCHERS["singularity"]
 _LAUNCHERS["mamba"] = _LAUNCHERS["micromamba"] = _LAUNCHERS["conda"]
-# Only these wrappers can invoke a builtin in the calling shell.
-_BUILTIN_PREFIXES = {"command": _LAUNCHERS["command"], "builtin": _Launcher()}
 _ASSIGNMENT = re.compile(r"^[A-Za-z_]\w*=")
+_SCALAR = re.compile(r"\$(?:[A-Za-z_]\w*|\d|\{(?:[A-Za-z_]\w*|\d+)\})")
 
 
-def executable(words: list[str], *, launchers=_LAUNCHERS) -> int:
+def executable(words: list[str], source, i: int) -> int:
     """Locate the executable in an assignment or launcher chain."""
-    i = 0
     while i < len(words):
         if _ASSIGNMENT.match(words[i]):
             i += 1
             continue
+        if isinstance(words[i], Expansion):
+            raise ValueError("Dynamic executable or wrapper")
         head = Path(words[i]).name
-        spec = launchers.get(head)
+        if head in {"apptainer", "singularity", "docker"}:
+            action = next((w for w in words[i + 1:] if not w.startswith("-")), "")
+            if action == "run" or (head != "docker" and action in {"exec", "shell"}):
+                source.containers.append((f"{head} {action}", head != "docker" and "-nv" in words[i + 1:]))
+        spec = _LAUNCHERS.get(head)
         if spec is None:
             return i
         i += 1
         if spec.commands:
+            if i < len(words) and isinstance(words[i], Expansion):
+                raise ValueError("Dynamic launcher subcommand")
             if i == len(words) or words[i] not in spec.commands:
                 if i < len(words) and words[i].startswith("-"):
                     raise ValueError("Cannot locate the launcher subcommand")
@@ -90,14 +91,22 @@ def executable(words: list[str], *, launchers=_LAUNCHERS) -> int:
             i += 1
         while i < len(words) and words[i].startswith("-"):
             flag = words[i]
+            option = flag.partition("=")[0] if flag.startswith("--") else flag[:2]
+            if option in {"--chdir", "--cwd", "--directory", "--pwd", "-D"} or (head == "env" and option == "-C"):
+                raise ValueError("Wrapper may change target directory")
+            if (head, option) in {("env", "-i"), ("env", "--ignore-environment"), ("exec", "-c")}:
+                source.changes_identity = True
+            if head == "env" and option in {"-u", "--unset"}:
+                key = flag[len(option):].lstrip("=") or next(iter(words[i+1:i+2]), "")
+                _check_variable(key)
             if head == "command" and flag in {"-v", "-V"}:
                 return len(words)
             # Never guess a following word is a command when it might be
             # an option value. Attached values do not affect the boundary.
             takes_value = flag in spec.values
-            if not (takes_value or flag == "--" or "=" in flag or flag in spec.switches
+            if not (takes_value or flag == "--" or flag.partition("=")[0] in spec.values + spec.switches
                     or (flag[:2] in spec.values and len(flag) > 2)):
-                raise ValueError("Unknown launcher option arity")
+                raise ValueError(f"Unknown option width for {head} {option}")
             i += 1 + takes_value
             if flag == "--":
                 break
@@ -105,24 +114,67 @@ def executable(words: list[str], *, launchers=_LAUNCHERS) -> int:
     return len(words)
 
 
-_PYTHON = re.compile(r"python(?:[0-9]+(?:\.[0-9]+)*)?")
+# Reserve versioned Python names, including alphabetic ABI tags on builds.
+_PYTHON = re.compile(r"(?:python|pypy)(?:[0-9]+(?:\.[0-9]+)*[a-z]*)?(?:-dbg)?")
 # Short flags may be combined. The first option taking a value consumes
 # the rest of its word, or one following word if nothing is attached.
 _PYTHON_OPTIONS = re.compile(r"-[bBdEiIOPqRsStuvx]*(?:([mcWXhV?])(.*))?")
 
 
-class _SplitWord(str):
-    """An unquoted expansion can supply extra arguments after word splitting."""
+class Expansion(str):
+    """A quoted scalar is one word but its value is unknown."""
 
 
-def _python_module(words: list[str], start: int, dynamic: int | None) -> int | None:
+class _SplitWord(Expansion):
+    """A word that cannot be proven to occupy a single argv position."""
+
+
+def variable_width(words):
+    return any(isinstance(w, _SplitWord) for w in words)
+
+
+def literal_prefix(words):
+    """Only literal argv can be reconstructed with shlex.join.
+
+    Variable expansion and leading shell assignments must retain their
+    original spelling, even when the stage arguments can be corrected.
+    """
+    return not (words and _ASSIGNMENT.match(words[0])) and not any(isinstance(w, Expansion) for w in words)
+
+
+def _literal_output(code):
+    """A constant print is data even when its message names an executable."""
+    import ast
+
+    try:
+        expr = ast.parse(code, mode="eval").body
+    except (ValueError, SyntaxError, RecursionError):
+        return False
+    return (isinstance(expr, ast.Call) and isinstance(expr.func, ast.Name) and expr.func.id == "print"
+            and not expr.keywords and all(isinstance(arg, ast.Constant) for arg in expr.args))
+
+
+def _python_target(words, start, standalone):
     """Consume only the words that select the program, including option values."""
     prefix = enumerate(words[start:], start)
     for index, word in prefix:
+        if isinstance(word, Expansion) and word.startswith("-"):
+            raise ValueError("Dynamic Python option")
         # Once a non-option prefix is fixed, expansion in a script path
         # cannot change how Python treats the following application data.
-        if not word.startswith(("-", "$")) or word in {"-", "--", "--version"} or word.startswith("--help"):
+        if word == "--version" or word.startswith("--help"):
             return None
+        if not word.startswith("-") or word in {"-", "--"}:
+            if word == "--":
+                index, word = next(prefix, (index, ""))
+            # Historical file-only calls allow a variable suffix. This
+            # cannot justify a following argv or a redirected program.
+            if (standalone and index == len(words) - 1 and isinstance(word, Expansion)
+                    and re.match(r"[./a-zA-Z0-9_]", word) and not any(c in word for c in "*?[")):
+                return None
+            if not _script_file(word):
+                raise ValueError("Use a fixed Python script or a direct module invocation")
+            return "file", word, index + 1
         if word == "--check-hash-based-pycs":
             mode, value = word, None
         else:
@@ -132,464 +184,448 @@ def _python_module(words: list[str], start: int, dynamic: int | None) -> int | N
             mode, value = match.groups()
             if mode is None:
                 continue
-            if mode in {"c", "h", "V", "?"}:
+            if mode in {"h", "V", "?"}:
                 return None
         operand = word
         if not value:
             index, operand = next(prefix, (index, ""))
             value = operand
-        if isinstance(operand, _SplitWord) or (dynamic is not None and dynamic <= index):
+        if isinstance(operand, _SplitWord):
             raise ValueError("Dynamic Python argument vector")
-        if mode == "m":
-            if "$" in value:
-                raise ValueError("Dynamic Python module")
-            return index + 1 if value == "mdclaw._cli" else None
+        if mode in {"c", "m"}:
+            if isinstance(operand, Expansion) or not value:
+                raise ValueError("Dynamic Python program")
+            return mode, value, index + 1
+    raise ValueError("Use an explicit Python program instead of reading code from standard input")
+
+
+def program_selector(words, start=0, *, standalone=False):
+    """Inspect only the executable and interpreter prefix of a literal vector."""
+    path = Path(words[start])
+    if path.name == "mdclaw":
+        return "m", "mdclaw._cli", start + 1
+    if _PYTHON.fullmatch(path.name):
+        return _python_target(words, start + 1, standalone)
     return None
 
 
-def mdclaw_argv(words: list[str]) -> tuple[list[str], list[str]] | None:
-    """Separate a launcher prefix from MDClaw arguments before checking the CLI."""
-    start = executable(words)
-    if start == len(words):
-        return None
-    dynamic = next((i for i, w in enumerate(words) if "[@]" in w or "[*]" in w), None)
-    if dynamic is not None and dynamic <= start:
-        raise ValueError("Dynamic launcher")
-    head = Path(words[start]).name
-    if head == "mdclaw":
-        end = start + 1
-    elif _PYTHON.fullmatch(head):
-        end = _python_module(words, start + 1, dynamic)
-        if end is None:
-            return None
-    else:
-        return None
-    if dynamic is not None:
-        raise ValueError("Dynamic MDClaw arguments")
-    return words[:end], words[end:]
+def needs_launcher(head):
+    return head in _LAUNCHERS or head in _SHELLS or head in _INTERPRETERS or head == "docker"
 
 
 @dataclass
 class Invocation:
     words: list[str]
-    line: str | None  # Only an entire top-level line can be a literal CLI.
-    conditional: bool = False
-    indirect: bool = False
-    setup_can_fail: bool = False
+    line: str | None  # Only a complete, direct line can identify a packed batch.
 
 
 @dataclass
-class _Block:
+class _Group:
     body: list
     name: str | None = None
-    isolated: bool = True
-    background: bool = False
-    conditional: bool = False
-    pipeline_tail: bool = False
 
 
-@dataclass
-class _Scope:
-    """Possible function bindings and the shell options affecting their lifetime."""
-
-    functions: dict[str, tuple[_Block | None, ...]] = field(default_factory=dict)
-    protected: dict[str, bool] = field(default_factory=dict)  # name -> definitely read-only
-    lastpipe: bool = False
-
-    def fork(self):
-        return _Scope(self.functions.copy(), self.protected.copy(), self.lastpipe)
-
-    def bind(self, name, body, uncertain):
-        """Both a definition and a removal can leave a previous binding live."""
-        if self.protected.get(name):
-            return
-        old = self.functions.get(name, (None,)) if uncertain or name in self.protected else ()
-        self.functions[name] = old if body is None and None in old else (*old, body)
-
-    def update(self, head, args, definite) -> bool:
-        """Apply binding effects and report a known successful builtin."""
-        if head == "shopt" and "lastpipe" in args:
-            if "-s" in args:
-                self.lastpipe = True
-            elif definite and "-u" in args:
-                self.lastpipe = False
-        elif head == "readonly" and "-f" in args:
-            for name in self.functions.keys() & set(args):
-                self.protected[name] = self.protected.get(name, False) or (
-                    definite and None not in self.functions[name]
-                )
-        elif head == "unset" and "-v" not in args:
-            # Plain unset removes a function only if no variable shadows it.
-            certain = definite and "-f" in args
-            for name in self.functions.keys() & set(args):
-                self.bind(name, None, not certain)
-            return certain and self.protected.keys().isdisjoint(args)
-        return False
+_CONDITIONAL = object()
 
 
-_INTERPRETERS = {"trap", "eval", "bash", "sh", "zsh"}
+# This is an admission grammar, not a model of Bash state changes. Data
+# commands may mention an executable without invoking it. A program using
+# functions admits only fixed calls and these independent setup statements.
+_DATA = {"echo", "printf", "test", "[", ":", "true", "false", "wait", "pwd", "tee", "cat",
+         "export", "module", "mkdir", "date", "hostname", "sleep", "which", "type",
+         "nvidia-smi", "grep", "head", "tail", "wc", "sort", "uniq"}
+_CONTROL = {"if", "then", "else", "elif", "fi", "for", "do", "done", "while", "until", "case", "select", "!", "[[", "function"}
+_SHELLS = {"bash", "sh", "zsh", "dash"}
+_INTERPRETERS = {"xargs", "eval", "trap", "alias", "builtin", "unset", "declare", "typeset", "readonly",
+                 "mapfile", "readarray", "compgen", "complete", "source", "."}
+_LOCATION = {"cd", "pushd", "popd"}
 
 
-def _indirect_body(words):
-    """Separate shell source from data and assign deferred actions to signals."""
-    if not any(w.rsplit("/", 1)[-1] in _INTERPRETERS for w in words):
-        return None
-    command = words[executable(words):]
-    if command[:1] == ["builtin"]:
-        command = command[1:]
-    if len(command) < 2:
-        return None
-    program, *args = command
-    if program == "trap":
-        if args[0] == "--":
-            args = args[1:]
-        if len(args) > 1:
-            return args[0], args[1:]
-    if program == "eval":
-        return " ".join(args), []
-    if Path(program).name in {"bash", "sh", "zsh"}:
-        # The child may execute its positional arguments as well as -c.
-        if any("mdclaw" in arg for arg in args):
-            raise ValueError("Dynamic interpreter")
-        i = 0
-        while i + 1 < len(args) and args[i].startswith("-"):
-            flag = args[i]
-            if not flag.startswith("--") and "c" in flag:
-                return args[i + 1], []
-            i += 2 if flag in {"-o", "-O", "--rcfile", "--init-file"} else 1
-    return None
+_RESERVED = {"SLURM_JOB_ID", "SLURM_ARRAY_TASK_ID", "SLURM_ARRAY_JOB_ID", "MDCLAW_MPS_SLOT"}
 
 
-def shell_commands(script: str) -> list[Invocation]:
-    """Resolve functions at their call sites, in order, with bounded expansion."""
+def _clause_body(words):
+    """Expose the same command boundary after a keyword as after a newline."""
+    head, *args = words
+    if head == "for" and args[1:2] == ["in"]:
+        _check_variable(args[0])
+        return []
+    if head in {"if", "then", "else", "elif", "do", "fi", "done"}:
+        return args
+    if head == "trap" and len(args) == 2 and all(c not in args[0] for c in ";&|<>$`\\()\n"):
+        data = args[0].split()
+        if not data or data[0] in _DATA:
+            return data
+    raise ValueError("Unsupported control syntax")
+
+
+def _literal_document(text):
+    header, _, body = text.partition("\n")
+    head, _, tag = header.partition("<<")
+    tag = tag.strip().strip("'")
+    lines = body.splitlines()
+    return (head.strip() in _DATA and tag.isidentifier() and lines.count(tag) == 1
+            and lines[-1] == tag and not any(x in text for x in ("$", "`", ";", "mdclaw", "\\")))
+
+
+def _identity_operand(word):
+    # Bare variable destinations and launcher key=value operands are
+    # reserved. Reading the value with $VAR is not an assignment.
+    return any(key.rstrip("+") in _RESERVED for key in re.split("[=,]", word))
+
+
+def _check_variable(word):
+    """The assigned value may vary. Its destination must be a fixed user name."""
+    key = word.partition("=")[0]
+    if key in _RESERVED or not key.isidentifier():
+        raise ValueError("Use a literal variable name and keep scheduler identity unchanged")
+
+
+def _check_assignments(words):
+    for word in words:
+        if _ASSIGNMENT.match(word):
+            _check_variable(word)
+
+
+def _setup(words):
+    head, *args = words
+    if head == "export":
+        for item in args:
+            if item.startswith("-"):
+                raise ValueError("Only export NAME or export NAME=value is supported")
+            _check_variable(item)
+        return True
+    return (head in {":", "module"}
+            or (head in {"source", "."} and len(args) == 1 and args[0].endswith("/activate"))
+            or (head in {"conda", "mamba", "micromamba"} and args[:1] == ["activate"]))
+
+
+def validate_environment(text):
+    """Environment setup and payloads have distinct, non-overlapping roles."""
     program = []
-    _scan(script, 0, "", program, 0)
-    calls = []
-    remaining = 100_000
+    _scan(text.strip(), 0, "", program, 0)
+    for item in program:
+        if not isinstance(item, Invocation) or item.line is None or None in item.words:
+            raise ValueError("Use one environment setup statement per line")
+        words = item.words
+        _check_assignments(words)
+        if all(_ASSIGNMENT.match(w) for w in words) or _setup(words):
+            continue
+        raise ValueError("Only environment setup is allowed")
 
-    def visit(block, scope, depth, args, conditional=False, inherited=None):
-        nonlocal remaining
-        # Functions and brace groups share their shell's traps. Only that
-        # shell resolves a surviving exit handler at end of input.
-        deferred = {} if inherited is None else inherited
 
-        may_fail = may_return = False
+# Only for opaque operands. An executable name has word boundaries.
+# A Python module may be attached to its interpreter option (-umMODULE).
+_ENTRY_POINT = re.compile(r"(?<![\w.-])mdclaw(?![\w.-])|mdclaw\._cli(?![\w.])")
 
-        def indirect(body):
-            # A second shell evaluation cannot prove literal MDClaw argv.
-            # Resolve function references in command position only, with
-            # the same scanner and the same depth and expansion budget.
-            nested = []
-            _scan(body, 0, "", nested, depth + 1, indirect=True)
-            failed, _ = visit(nested, scope.fork(), depth + 1, [], True)
-            return failed
 
-        def observe(*, exiting):
-            # ERR, DEBUG and signals can run with any binding seen while
-            # their handler is live. Sample each interval before closing it.
-            for signal, actions in deferred.items():
-                if exiting == (signal == "EXIT"):
-                    for body in actions:
-                        indirect(body)
-
-        def failure_point():
-            nonlocal may_fail
-            may_fail = True
-            observe(exiting=True)
-
-        def enter(group, parameters, uncertain):
-            # Scope controls binding changes. Only foreground commands
-            # return a status to the caller. Shared groups already observe
-            # this shell's traps at the point of failure.
-            nonlocal may_fail, may_return
-            # With lastpipe, the final foreground stage may share this
-            # shell. Keep both possible bindings if job control is unknown.
-            shared_tail = group.pipeline_tail and scope.lastpipe
-            if group.isolated:
-                failed, _ = visit(group.body, scope.fork(), depth + 1, parameters, uncertain)
-                if failed and not group.background:
-                    failure_point()
-            if not group.isolated or shared_tail:
-                failed, returned = visit(group.body, scope, depth + 1, parameters, uncertain or shared_tail, deferred)
-                may_fail |= failed
-                # A return leaves the current function, crossing brace groups
-                # but never the call boundary or an isolated child shell.
-                may_return |= returned and group.name is None
-
-        for item in block:
-            conditional |= may_return
-            remaining -= (1 if isinstance(item, _Block) else
-                          1 + len(item.words) + item.words.count(None) * len(args))
-            if depth > 64 or remaining < 0:
-                raise ValueError("Unbounded shell expansion")
-            if isinstance(item, _Block):
-                if item.name:
-                    observe(exiting=False)
-                    scope.bind(item.name, item, conditional or item.conditional)
-                else:
-                    enter(item, args, conditional or item.conditional)
+def _guard_operands(args, functions=(), *, module=None):
+    """Refuse evidence of forwarding. Never reconstruct or authorize a child."""
+    for i, word in enumerate(args):
+        key, sep, value = word.partition("=")
+        if module:
+            option = _PYTHON_OPTIONS.fullmatch(word)
+            if key == "--module" or (option and option[1] == "m"):
+                selected = (value if key == "--module" else option[2]) or next(iter(args[i+1:i+2]), "")
+                if selected == "mdclaw._cli" or isinstance(selected, Expansion) or isinstance(word, Expansion):
+                    raise ValueError("Unresolved module selector")
+        if word in functions:
+            raise ValueError("Possible function dispatch")
+        if not _ENTRY_POINT.search(word):
+            continue
+        target = value if sep and key.startswith("-") else word
+        if module:
+            path = Path(target)
+            if (path.parts[-2:] != ("mdclaw", "_cli.py")
+                    and not any(w.startswith("-") for w in target.split()[1:])
+                    and not (path.name in {"mdclaw", "mdclaw._cli"} and module.possible_cli(path.name, args[i+1:]))):
                 continue
-            if item.setup_can_fail:
-                failure_point()  # expansion and redirection precede side effects
-            words = [value for word in item.words for value in (args if word is None else [word])]
-            index = next((i for i, w in enumerate(words) if not _ASSIGNMENT.match(w)), len(words))
-            if index == len(words):
-                continue
-            head = words[index]
-            # None preserves the external executable when a definition
-            # can be absent. Such a call cannot grant literal stage rights.
-            bindings = scope.functions.get(head, (None,))
-            # The statement can run unconditionally even when not written on
-            # its own line. Only the latter matters for literal stage rights.
-            definite = len(bindings) == 1
-            certain = definite and not (conditional or item.conditional or item.setup_can_fail)
-            for fn in bindings:
-                if fn is not None:
-                    enter(fn, words[index + 1:], not certain)
-            if None not in bindings:
-                continue
-            if "$" in Path(head).name:
-                raise ValueError("Dynamic command name")
-            elif dispatch := _indirect_body(words):
-                body, signals = dispatch
-                if signals:
-                    observe(exiting=False)
-                elif indirect(body):
-                    failure_point()
-                for signal in signals:
-                    key = "EXIT" if signal == "0" else signal
-                    if definite and not (conditional or item.conditional):
-                        deferred.pop(key, None)
-                    if body not in ("-", ""):
-                        deferred.setdefault(key, []).append(body)
-            else:
-                if head in _BUILTIN_PREFIXES:
-                    index = executable(words, launchers=_BUILTIN_PREFIXES)
-                    if index < len(words):
-                        head = words[index]
-                may_return |= head == "return"
-                if head == "unset":
-                    observe(exiting=False)
-                if scope.update(head, words[index + 1:], certain):
-                    continue
-                # With errexit, any failed command can end this shell.
-                # A later trap reset cannot rule out an earlier invocation.
-                if head not in {":", "true"} and not item.setup_can_fail:
-                    failure_point()
-                calls.append(Invocation(words, item.line if definite else None,
-                                        item.conditional or not definite, item.indirect))
-        if inherited is None:
-            observe(exiting=False)
-            observe(exiting=True)
-        return may_fail, may_return
-
-    visit(program, _Scope(), 0, [])
-    return calls
+        elif target.startswith(("/", "./", "../")) and shlex.quote(target) == target and _script_file(target):
+            continue
+        raise ValueError("Expose the nested invocation as a direct command")
 
 
-def _valid_index(digits: str) -> bool:
-    """Bash evaluates a numeric subscript as a signed shell integer."""
-    base = 8 if digits.startswith("0") else 10
+def _check_external(words, index, target, names, source, opaque):
+    """Only a single terminal call can be a transparent forwarding function."""
+    if target and target[0] != "file":
+        mode, value, end = target
+        if mode == "c" and "mdclaw" in value and not _literal_output(value):
+            raise ValueError("Expose the inline invocation as a direct command")
+        _guard_operands(words[end:], module=source)
+        return
+    # Preserve the dot builtin even though Path(".").name is empty.
+    name = os.path.basename(words[index])
+    if _setup(words[index:]) or name in _DATA or _PYTHON.fullmatch(name):
+        return
+    operands = words[index+1:]
+    if name in _SHELLS:
+        if not operands or not _script_file(operands[0]):
+            raise ValueError("Use a fixed external script file")
+    elif opaque or name in _INTERPRETERS | _LOCATION:
+        raise ValueError(f"Cannot establish a fixed call through {name}")
+    if name not in _LAUNCHERS:
+        _guard_operands(operands, names)
+
+
+def _script_file(path):
+    """An external filename must not select an option or descriptor alias."""
+    if not path or isinstance(path, Expansion) or path.startswith(("-", "+")):
+        return False
+    resolved = Path(os.path.abspath(path))
+    return (resolved.name != "mdclaw" and resolved.parts[-2:] != ("mdclaw", "_cli.py")
+            and resolved.parts[1:2] not in {("dev",), ("proc",)})
+
+
+def _cli_hint(words):
+    """Positive evidence for optional recovery advice, never for authorization."""
+    if words[0] in _CONTROL:
+        words = words[1:]
+    if not words or not words[0]:
+        return False
     try:
-        return int(digits, base) <= sys.maxsize
+        target = program_selector([w if w is not None else _SplitWord("$@") for w in words])
     except ValueError:
         return False
+    return bool(target and target[:2] == ("m", "mdclaw._cli"))
 
 
-def _scan(text, start, end, program, depth, *, indirect=False):
-    if depth > 64:
+def shell_commands(source) -> list[tuple[str | None, list[str], list[str]]]:
+    """Expand only simple, single-definition macros with known call sites."""
+    program = []
+    if "<<" in source.text and _literal_document(source.text):
+        return []
+    _scan(source.text, 0, "", program, 0, source)
+    result = []
+    remaining = 50_000
+    names = set()
+    moves = False
+    conditional = False
+    has_functions = any(isinstance(item, _Group) and item.name for item in program)
+
+    def visit(body, functions, args, depth, definitions):
+        nonlocal remaining, moves, conditional
+        if depth > 32:
+            raise ValueError("Recursive function")
+        for item in body:
+            if item is _CONDITIONAL:
+                conditional = True
+                continue
+            remaining -= 1
+            if remaining < 0:
+                raise ValueError("Too many expansions")
+            if isinstance(item, _Group):
+                if item.name:
+                    if (not definitions or item.name in names or item.name in _LAUNCHERS
+                            or item.name in _DATA | _INTERPRETERS | _SHELLS | _CONTROL | {"mdclaw"}
+                            or _PYTHON.fullmatch(item.name)):
+                        raise ValueError("Mutable or ambiguous function binding")
+                    names.add(item.name)
+                    functions[item.name] = item.body
+                else:
+                    visit(item.body, functions.copy(), args, depth + 1, False)
+                continue
+            words = []
+            for w in item.words:
+                extra = args if w is None else (w,)
+                remaining -= len(extra)
+                if remaining < 0:
+                    raise ValueError("Too many arguments")
+                words.extend(extra)
+            if words and (words[0] in _CONTROL or words[0] == "trap"):
+                conditional = True
+                words = _clause_body(words)
+            first = next((i for i, w in enumerate(words) if not _ASSIGNMENT.match(w)), len(words))
+            if any(_identity_operand(w) for w in words):
+                source.changes_identity = True
+            _check_assignments(words[:first])
+            if first == len(words):
+                continue
+            head = words[first]
+            if isinstance(head, Expansion):
+                raise ValueError("Dynamic command")
+            if head in _CONTROL:
+                raise ValueError("Nested control syntax")
+            if head in functions:
+                visit(functions[head], functions.copy(), words[first + 1:], depth + 1, True)
+                continue
+            if head in names:
+                raise ValueError("Function used outside its static definition scope")
+            if head in _LOCATION:
+                moves = True
+                continue
+            if head == "set" and re.fullmatch(r"-(?:[eux]+|[eux]*o pipefail)", " ".join(words[first + 1:])):
+                continue
+            index = executable(words, source, first)
+            _check_assignments(words[first:index])
+            if variable_width(words[first:index]):
+                raise ValueError("Dynamic executable or wrapper")
+            if index == len(words):
+                continue
+            if "mdclaw" in words[index] and any(c.isspace() for c in words[index]):
+                raise ValueError("Launcher command strings need separate arguments")
+            target = program_selector(words, index, standalone=item.line is not None and index == 0)
+            if not target or target[:2] != ("m", "mdclaw._cli"):
+                source.external.append(words[first:])
+                _check_external(words, index, target, names, source,
+                                has_functions and not (depth and definitions and len(body) == 1))
+                continue
+            end = target[2]
+            prefix, argv = words[:end], words[end:]
+            source.cli_context = True
+            if any(isinstance(word, Expansion) for word in argv):
+                raise ValueError("Use literal CLI arguments and simple redirections")
+            result.append((item.line, prefix, argv))
+
+    # Unbound arguments have unknown width, just like any other vector.
+    # Only the consumer knows whether they can change program selection.
+    visit(program, {}, (_SplitWord("$@"),), 0, True)
+    if conditional and (result or names):
+        raise ValueError("Conditional invocation or function binding")
+    if moves and result:
+        raise ValueError("A directory change can alter a relative MDClaw target")
+    return result
+
+
+def _scan(text, start, end, program, depth, source=None):
+    """Read only words, redirections and nested command boundaries.
+
+    Retain substitutions as independent groups. Never expand variables,
+    evaluate array indices, predict exit status or schedule trap handlers.
+    """
+    if depth > 32:
         raise ValueError("Shell nesting too deep")
     argv = []
-    redirect = setup_can_fail = split = False
-    quote = word = ""
-    array_assignment = ""
-    first = start
-    command_start = list_start = 0
-    piped = False
-    conditional = 0
-    case_depth = 0
-    continued = False
-
-    def expands_filenames():
-        # Assignment values undergo parameter expansion only. In argument
-        # position, unquoted parameters can themselves supply patterns.
-        if quote:
-            return False
-        if array_assignment:
-            return not _ELEMENT_ASSIGNMENT.match(word)
-        return not (_ASSIGNMENT.match(word) and all(w and _ASSIGNMENT.match(w) for w in argv))
+    word = quote = ""
+    kind = str
+    redirect = redirected = compound = pipeline = False
+    first = i = start
 
     def finish_word():
-        nonlocal word, redirect, setup_can_fail, split
-        if word:
-            setup_can_fail |= redirect
+        nonlocal word, kind, redirect
+        if not word:
+            return
+        if not redirect:
             value, = shlex.split(word)
-            if split:
-                value = _SplitWord(value)
-                split = False
-            if redirect:
-                redirect = False
-            elif argv or word not in _PREFIX:
-                # Only quoted "$@" forwards complete argument boundaries.
-                argv.append(None if word in {'"$@"', '"${@}"'} else value)
-            word = ""
+            argv.append(None if word in {'"$@"', '"${@}"'} else kind(value))
+        redirect = False
+        word, kind = "", str
 
-    def finish_command(op=""):
-        nonlocal command_start, list_start, piped, continued, setup_can_fail
+    def finish(op):
+        nonlocal redirected, compound
         finish_word()
         if redirect:
-            raise ValueError("Missing redirect operand")
-        if argv or setup_can_fail:
-            whole = (not (depth or conditional or case_depth or continued)
-                     and (not first or text[first - 1] == "\n") and text[i:i+1] in ("", "\n"))
-            program.append(Invocation(argv.copy(), text[first:i].strip() if whole else None,
-                                      bool(conditional or case_depth or continued), indirect, setup_can_fail))
-            setup_can_fail = False
+            raise ValueError("Missing redirection operand")
+        if argv:
+            if source is not None and not source.cli_context:
+                source.cli_context = _cli_hint(argv)
+            direct = not (depth or compound or redirected) and op in ("", "\n")
+            program.append(Invocation(argv.copy(), text[first:i].strip() if direct else None))
             argv.clear()
-        if op == "\n" and continued and command_start == len(program):
-            return
-        # The final pipeline member has distinct scope rules. & backgrounds
-        # the complete AND/OR list, even if its last command is a builtin.
-        pipe = op in ("|", "|&")
-        if (pipe or piped) and command_start < len(program):
-            program[command_start:] = [_Block(program[command_start:], pipeline_tail=not pipe)]
-        if op == "&" and list_start < len(program):
-            program[list_start:] = [_Block(program[list_start:], background=True)]
-        command_start = len(program)
-        piped = pipe
-        continued = piped or op in ("&&", "||")
-        if not continued:
-            list_start = command_start
+        compound = op not in ("", "\n")
+        redirected = False
 
-    def group(pos, marker, name=None, isolated=True, background=False):
-        child = _Block([], name, isolated, background, bool(conditional or case_depth or continued))
+    def group(pos, marker, name=None):
+        child = _Group([], name)
         program.append(child)
-        return _scan(text, pos, marker, child.body, depth + 1, indirect=indirect)
+        return _scan(text, pos, marker, child.body, depth + 1, source)
 
-    i = start
     while i < len(text):
-        char = text[i]
-        if not quote and not array_assignment and char == end and (end != "}" or (not word and not argv)):
-            finish_command()
+        c = text[i]
+        if not quote and c == end and (c != "}" or not (word or argv)):
+            finish(c)
             return i + 1
-        if char == "\\" and quote != "'":
-            word += text[i:i + 2]
+        if c == "\\" and quote != "'":
+            if quote and text[i+1:i+2] in {"$", "`"}:
+                kind = _SplitWord  # not a substitution, but shlex preserves the backslash
+            if text[i:i+2] != "\\\n":
+                word += text[i:i+2]
             i += 2
             continue
-        if char in {"'", '"'} and quote in {"", char}:
-            quote = "" if quote else char
-        elif quote != "'" and (text.startswith("$(", i) or char == "`"
+        if c in {"'", '"'} and quote in {"", c}:
+            quote = "" if quote else c
+        elif quote != "'" and (text.startswith("$(", i) or c == "`"
                                or (not quote and text.startswith(("<(", ">("), i))):
-            if array_assignment:
-                raise ValueError("Dynamic array initializer")
-            split |= not quote and char in "$`"
-            marker = "`" if char == "`" else ")"
-            i = group(i + (1 if char == "`" else 2), marker, background=char in "<>")
+            i = group(i + (1 if c == "`" else 2), "`" if c == "`" else ")")
             word += "$SUBSTITUTION"
+            kind = _SplitWord
             continue
-        elif quote != "'" and char == "$" and text[i + 1:i + 2]:
-            split |= not (quote or array_assignment)
-            # Parameter expansion precedes the command, including a trap
-            # reset. With nounset even an unbraced variable can abort it.
-            if text[i + 1] in "?*@":
-                setup_can_fail |= text[i + 1] != "?" and expands_filenames()
-                word += text[i:i + 2]
-                i += 2
-                continue
-            setup_can_fail |= text[i + 1].isalnum() or text[i + 1] in "_{!"
+        elif quote != "'" and c == "$":
+            if text[i+1:i+2] in {"'", '"'}:
+                raise ValueError("Translated or ANSI-C word")
+            # Quoting alone does not establish width. Require every
+            # expansion in the word to be a quoted scalar reference.
+            if kind is not _SplitWord:
+                kind = Expansion if quote and _SCALAR.match(text, i) else _SplitWord
         elif not quote:
-            if char == "#" and not word:
+            if c == "#" and not word:
                 i = text.find("\n", i)
                 if i < 0:
                     i = len(text)
                 continue
-            # Filename expansion applies to argument words, not assignment
-            # values. A lone opening bracket is a literal.
-            if char in "*?" or (char == "]" and "[" in word):
-                setup_can_fail |= expands_filenames()
-            # Array elements share quoting and expansion, never command
-            # syntax. Consume the complete assignment prefix before testing
-            # for patterns so a numeric subscript cannot become a glob.
-            if array_assignment:
-                if char == ")":
-                    word, array_assignment = array_assignment, ""
-                elif char.isspace():
-                    word = ""
-                elif char == "(":
-                    raise ValueError("Dynamic array initializer")
-                elif not word and (prefix := _ELEMENT_ASSIGNMENT.match(text, i)):
-                    setup_can_fail |= not _valid_index(prefix[1])
-                    word = prefix[0]
-                    i = prefix.end()
-                    continue
-                else:
-                    word += char
-                i += 1
-                continue
-            if char.isspace() and char != "\n":
+            if c in " \t":
                 finish_word()
                 i += 1
                 continue
             if not (argv or word or redirect):
-                # Retain all possible invocations in control flow. Definitions
-                # inside a branch cannot establish a unique function binding.
-                if keyword := _CONTROL.match(text, i):
-                    op = keyword[0]
-                    if op == "esac":
-                        case_depth -= 1
-                    elif op == "case":
-                        case_depth += 1
-                    else:
-                        conditional += -1 if op in {"fi", "done"} else 1
                 if match := _TIME.match(text, i):
                     i = match.end()
+                    compound = True
                     continue
                 fn = _FUNCTION.match(text, i)
-                if fn and indirect:
-                    raise ValueError("An indirect definition can change the caller's function bindings")
                 coproc = _COPROC.match(text, i)
+                if fn and pipeline:
+                    raise ValueError("Pipeline binding")
                 if fn or coproc:
                     i = (fn or coproc).end()
                 if match := _GROUP.match(text, i):
                     name = (fn["long"] or fn["short"]) if fn else None
-                    subshell = text[i] == "("
-                    i = group(match.end(), ")" if subshell else "}", name, subshell or bool(coproc), background=bool(coproc))
+                    i = group(match.end(), ")" if text[i] == "(" else "}", name)
+                    compound = True
                     continue
                 if fn:
-                    raise ValueError("Expected a grouped function body")
+                    raise ValueError("Expected a grouped function")
                 if coproc:
+                    compound = True
                     continue
-            if char == "(" and _ASSIGNMENT.fullmatch(word):
-                array_assignment, word = word, ""
-                i += 1
+            if c == "(" and _ASSIGNMENT.fullmatch(word):
+                # Only a flat literal setup array is data. Never interpret its contents.
+                data = re.match(r"\([^()$`\\]*\)", text[i:])
+                if not data:
+                    raise ValueError("Nonliteral array")
+                i += data.end()
                 continue
             if match := _REDIRECT.match(text, i):
                 if match[0] in {"<<", "<<-"}:
-                    raise ValueError("Cannot distinguish here-document data from shell input")
-                if word.isdecimal() and char in "<>":
+                    raise ValueError("Here-document")
+                if word.isdecimal() and c in "<>":
                     word = ""
                 finish_word()
-                redirect = True
+                redirect = redirected = True
                 i = match.end()
                 continue
-            if char == ")" and case_depth:
-                # The case selector and the arm pattern preceding ')' are data.
-                word = ""
-                argv.clear()
-                i += 1
+            if c in ";&|\n":
+                if text.startswith(("&&", "||"), i):
+                    finish(c)
+                    program.append(_CONDITIONAL)
+                    i += 2
+                    first = i
+                    continue
+                if c in "&|" and not (word or argv) and program and isinstance(program[-1], _Group) and program[-1].name:
+                    raise ValueError("Concurrent binding")
+                if c != "\n" or word or argv:
+                    pipeline = c == "|"
+                finish(c)
+                i += 2 if text.startswith("|&", i) else 1
                 first = i
                 continue
-            if char in ";&|\n":
-                op = text[i:i+2] if text.startswith(("||", "&&", "|&"), i) else char
-                finish_command(op)
-                i += len(op)
-                first = i
-                continue
-            if char in "()":
-                raise ValueError("Unmatched parenthesis")
-        word += char
+            if c in "()":
+                raise ValueError("Unexpected group")
+            # A lone opening bracket is a literal word (the test builtin).
+            if c in "*?{" or (c == "[" and (word or text[i+1:i+2].strip())) or (not word and c == "~"):
+                kind = _SplitWord
+        word += c
         i += 1
-    if quote or end or array_assignment:
-        raise ValueError("Unclosed shell expression")
-    finish_command()
+    if quote or end:
+        raise ValueError("Unclosed expression")
+    finish("")
     return i

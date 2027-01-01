@@ -41,6 +41,7 @@ def _executed_args(task):
     # Only test literals are run here. A shared trace file, independent of stdout,
     # also captures substitutions and coprocess calls. Check for exactly one call.
     trace = Path(task["job_dir"]) / (task["node_id"] + ".argv")
+    trace.write_bytes(b"")
     stub = r'''mdclaw() { printf '%s\0' "$@" >> "$TRACE"; }'''
     subprocess.run(
         [shutil.which("bash"), "--noprofile", "--norc", "-c", stub + "\n" + task["command"]],
@@ -71,13 +72,14 @@ def _submit(kind, tasks, gpus=0):
     return submit_array_job(tasks=tasks, output_dir=job, gpus=gpus)
 
 
-def _check_resources(kind, tasks, scripts, gpus=0):
+def _check_resources(kind, tasks, scripts, gpus=0, *, expected_status="checked"):
     calls = [_executed_args(task) for task in tasks]
     before = [_node.read_node(t["job_dir"], t["node_id"]) for t in tasks]
     result = _submit(kind, tasks, gpus)
     if any("," in (args["device_index"] or "") for args in calls):
         assert scripts == [] and not result["success"], result
         assert result["code"] == "multi_gpu_device_index"
+        assert result["next_action"]
         assert [_node.read_node(t["job_dir"], t["node_id"]) for t in tasks] == before
     else:
         assert result["success"], result
@@ -85,6 +87,10 @@ def _check_resources(kind, tasks, scripts, gpus=0):
         directives = [line for line in script.splitlines() if line.startswith(("#SBATCH --gpus", "#SBATCH --gres"))]
         gpu = gpus or any(args["platform"] == "CUDA" for args in calls)
         assert directives == (["#SBATCH --gpus=1"] if gpu else []), calls
+        reports = result["condition_preflight"]
+        if kind == "job":
+            reports = [reports]
+        assert [r["status"] for r in reports] == [expected_status] * len(tasks)
 
 
 @pytest.mark.parametrize("kind", ["job", "array"])
@@ -157,7 +163,13 @@ def test_dynamic_platform_requires_allocation(tmp_path, sbatch, kind, snippet):
     before = _node.read_node(task["job_dir"], task["node_id"])
     result = _submit(kind, [task])
     assert sbatch == [] and result["code"] == "script_arguments_invalid", result
+    assert not result["success"] and result["next_action"]
     assert _node.read_node(task["job_dir"], task["node_id"]) == before
+    assert _executed_args(task)["platform"] == "CUDA"
+    retry = _submit(kind, [task], gpus=1)
+    assert retry["code"] == "script_arguments_invalid" and retry["next_action"]
+    assert not sbatch and _node.read_node(task["job_dir"], task["node_id"]) == before
+    task["command"] = task["command"].replace('"$PLATFORM"', "CUDA")
     _check_resources(kind, [task], sbatch, gpus=1)
 
 
@@ -170,8 +182,24 @@ def test_dynamic_platform_requires_allocation(tmp_path, sbatch, kind, snippet):
     "trap live EXIT",
     "builtin eval live",
     "export -f live mdclaw\n/bin/bash -c live",
+    "if true; then live; fi",
+    "while true; do live; break; done",
+    "case x in x) live ;; esac",
+    "true && live",
+    "false || live",
 ])
 @pytest.mark.parametrize("flags", ["--platform CUDA", "--platform CUDA --device-index 0,1"])
 def test_independent_and_deferred_function_calls(tmp_path, sbatch, kind, call, flags):
     snippet = "live() { CMD " + flags + "; }\n" + call
-    _check_resources(kind, [_task(str(tmp_path), snippet)], sbatch)
+    task = _task(str(tmp_path), snippet)
+    # Bash really reaches this command, including the literal multi-device
+    # value. Static preflight must refuse an uncertain call before any grant.
+    devices = "0,1" if "--device-index" in flags else None
+    assert _executed_args(task) == {"platform": "CUDA", "device_index": devices}
+    before = _node.read_node(task["job_dir"], task["node_id"])
+    for gpus in (0, 1):
+        result = _submit(kind, [task], gpus=gpus)
+        assert sbatch == [] and not result["success"], result
+        assert result["code"] == "script_arguments_invalid" and result["next_action"], result
+        assert not list(tmp_path.glob("*.sbatch"))
+        assert _node.read_node(task["job_dir"], task["node_id"]) == before

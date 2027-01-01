@@ -3,10 +3,11 @@
 import pytest
 
 from mdclaw.slurm.mps import submit_mps_job
+from mdclaw.slurm.preflight import submission_preflight
 from mdclaw.slurm.script_check import check_script
 from mdclaw.slurm.submit import submit_array_job, submit_job
 from tests.test_execution_reservations import _local  # noqa: F401
-from tests.test_submission_contract import allocation as allocation
+from tests.test_submission_contract import _assert_invalid_script, allocation as allocation
 
 
 @pytest.mark.parametrize("kind", ["job", "array", "mps"])
@@ -25,12 +26,18 @@ def test_submit_nested_command(allocation, kind, template):
     job, ids, slurm = allocation
     cmd = f"mdclaw --job-dir {job} --node-id {ids[0]} run_production"
     command = template.replace("CMD", cmd)
-    task = dict(command=command, job_dir=job, node_id=ids[0])
-    if kind == "job":
-        result = submit_job(command, job_dir=job, node_id=ids[0], output_dir=job)
-    else:
-        submit = submit_array_job if kind == "array" else submit_mps_job
-        result = submit(tasks=[task], output_dir=job)
+
+    def submit(script):
+        if kind == "job":
+            return submit_job(script, job_dir=job, node_id=ids[0], output_dir=job)
+        task = dict(command=script, job_dir=job, node_id=ids[0])
+        dispatch = submit_array_job if kind == "array" else submit_mps_job
+        return dispatch(tasks=[task], output_dir=job)
+
+    if "--random-seed" in template:
+        _assert_invalid_script(allocation, submit, command)
+        command = command.replace("$(printf 1)", "1")
+    result = submit(command)
     if "device-index" in command:
         assert not slurm.scripts and result["code"] == "multi_gpu_device_index"
     elif "CPU" in command and kind == "mps":
@@ -38,6 +45,8 @@ def test_submit_nested_command(allocation, kind, template):
     else:
         assert result["success"], result
         assert len(slurm.scripts) == 1 and ("#SBATCH --gpus=1" in slurm.scripts[0]) == ("CPU" not in command)
+        report = result["condition_preflight"]
+        assert (report if kind == "job" else report[0])["status"] == "checked"
 
 
 @pytest.mark.parametrize("line,platforms", [
@@ -51,6 +60,11 @@ def test_submit_nested_command(allocation, kind, template):
     ("mdclaw run_production --platform CUDA 2>&1", {"cuda"}),
 ])
 def test_shell_projection(line, platforms):
+    if "--random-seed" in line:
+        assert check_script(line).unresolved_shell
+        error = submission_preflight(line, gpu_allocated=True)["error"]
+        assert error["code"] == "script_arguments_invalid" and error["next_action"]
+        line = line.replace("$(printf ' --platform CPU')", "1").replace("$((2+3))", "5")
     assert check_script(line).platforms == platforms
 
 
@@ -60,11 +74,12 @@ def test_shell_projection(line, platforms):
     "CMD --platform CUDA >$(printf out",
 ])
 def test_unresolved_nested_resource_requires_explicit_allocation(allocation, template):
-    job, ids, slurm = allocation
+    job, ids, _ = allocation
     cmd = f"mdclaw --job-dir {job} --node-id {ids[0]} run_production"
     command = template.replace("CMD", cmd)
-    result = submit_job(command, job_dir=job, node_id=ids[0], output_dir=job)
-    assert not slurm.scripts and result["code"] == "script_arguments_invalid"
+    for gpus in (0, 1):
+        _assert_invalid_script(allocation, submit_job, command, job_dir=job, node_id=ids[0],
+                               output_dir=job, gpus=gpus)
 
 
 @pytest.mark.parametrize("template", [

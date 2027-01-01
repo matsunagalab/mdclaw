@@ -14,6 +14,151 @@ add the correction and say what it overturns.
 ---
 
 
+## 2027-01-01 — Separate Slurm path declarations from application data
+
+Git returned the same 518 tracked files for two pathspec orders. In mock
+submissions the external adapter misread one order as a directory bind.
+New applications declare [shared paths](developer/slurm-execution.md#declare-application-paths)
+separately, including an empty list for no extra inputs. Only omission
+retains legacy option inference. Configured same-location binds keep their
+permissions. Array composition is checked before any path lookup so recovery
+can keep original DAG and external slots separate. The mock checks include
+22 orderings of mixed arrays and the same 22 with MPS.
+
+## 2027-01-01 — Literal external argv for Slurm
+
+Manual classification accepted five of six orderings of an application's
+three option pairs when a project directory was named `mdclaw`. Keep
+hand-written commands as a compatibility input. New independent applications
+can use [external argv](developer/slurm-execution.md) in the existing single
+and array submitters. The application owns its operands. Scheduler settings
+supply resources and the submission carries no DAG grant.
+
+A private argument recorder under Bash matched the expected vectors for
+739 single and 739 array task dispatches, including all 720 permutations of
+six option pairs, 13 name collisions and the original six orderings. These
+were mock submissions. Retain the bounded manual CLI selector and the
+constant-print check. Attempts to simplify those checks rejected previously
+accepted application data and logging statements.
+
+---
+
+## 2027-01-01 — Classify Slurm payloads before interpreting options
+
+The previous fallback treated application flags as evidence of an MDClaw
+invocation when it lost a command boundary. Seven external jobs failed
+preflight, while two equivalent controls passed. Keep the verified argv
+route for generated work. Classify manual calls once, preserve external
+path checks and require a known executable before interpreting options.
+An unknown dispatch cannot grant a worker access. The submission layer
+knows which task to edit and which node order the correction must preserve.
+Restored all seven external jobs in preflight. Comparing 239 previously
+rejected calls identified one escaped log message to admit. All 82
+mock submissions in that sample still required refusal. Review caught
+opaque launchers, descriptor aliases and lost wrapper paths. Their tests
+also cover explicit GPU allocation and the original task context.
+
+## 2027-01-01 — Check argument width at the consumer
+
+Treat unbound positional arguments like any unknown-width vector. This
+preserves ordinary data arguments and still rejects computed program
+selection. Refuse references to function definitions outside their static
+scope before considering setup commands. Explicit resource overrides
+and inspection now check the same recorded stage argument shape.
+
+## 2027-01-01 — Separate correction validity from literal rendering
+
+A condition edit can be verified even when the launcher cannot be
+rendered as literal argv. Keep the node and launcher intact in that case.
+Leading shell assignments also require their original syntax. Local
+resource selection now shares recorded stage argument validation with
+the rounds driver so a malformed object fails before reservation.
+
+## 2027-01-01 — Require known width for launcher operands
+
+Quoting a parameter operation did not prove that a launcher consumed a
+single argument. Use positive scalar recognition in the lexer and drop
+the independent array search in the Python and CLI adapters. Retain exact
+whole-word forwarding in simple functions. Generate a literal repair only
+when the launcher itself can be represented by a fixed argument vector.
+
+## 2027-01-01 — Preserve the submitter on retry and match requested time
+
+A corrected batch cannot be resubmitted as a standalone script. Return
+the corrected command at the original task boundary. Reject durations
+that would overflow conversion to femtoseconds. Use the same sbatch
+request units for policy comparison, preflight and monitoring. The
+legacy policy maximum retains its two-field hours and minutes notation.
+The estimate uses nominal wall time and cannot predict scheduler backfill.
+
+## 2027-01-01 — Validate launcher width and packed wall time
+
+The final launcher operand can expand into a command even when no
+lexical word remains. Check the entire consumed prefix before accepting
+an empty command. A Bash recorder demonstrated this for six launchers.
+Two serial members of a packed worker each needing 300 seconds of MD
+cannot fit together under a ten-minute limit once setup and the deadline
+margin are included. Add measured costs within a worker, retain separate
+member reports and carry the suggested limit back to the original
+run_rounds options. Missing rates remain unknown.
+
+## 2027-01-01 — Check prefixed dispatch, GRES defaults and recovery
+
+The previous check still depended on recognizing the launcher in an
+unsupported program. Environment assignments hid it in 12 new cases.
+Limit the fallback to ordinary data expansion for known consumers.
+Restore bare GPU GRES as one per node and use the same quantity for MPS
+distribution. A packed worker whose time budget is too small must also
+recover through the scheme. Share that guidance with condition checks
+so no response suggests abandoning or splitting a member.
+
+## 2027-01-01 — Preserve refusals across composition and ownership
+
+A failure handler on a dynamically selected program used to make the
+lexical scan stop before program selection. Opaque syntax retains launcher
+evidence even when no executable name is spelled out. Keep task identity
+and alternate scheduler resource forms under the submission guard. A
+scheme segment's condition mismatch now points back to inspect_rounds and
+run_rounds. It must never suggest abandoning an individual member. The
+22 failing cases and their controls passed in the focused 370-case rerun.
+
+## 2027-01-01 — Preserve unannotated Python stage values
+
+The first cross-suite run exposed a legacy round regression. Applying
+the text flag fallback to an unannotated stage changed 0.25 ns into a
+string. Aggregate time then lost the completed segment's numeric evidence.
+Only explicit annotations govern conversion of already typed stage data.
+Keep the legacy budget test unchanged and check numeric and Boolean
+parameters together on a direct Python stage.
+
+## 2027-01-01 — Keep launch options and identity in their own contexts
+
+Cross-checks found 26 failures among 28 additional launch probes. Interpret
+working-directory options at their own launcher boundary. For example,
+`-C` means a constraint for srun, a CPU list for numactl and a directory
+for env. Require literal destinations for exports and preserve the worker
+identity. A computed program is unresolved even without a literal MDClaw
+name. The manual contract now distinguishes a CLI query from the same
+global option placed incorrectly after a stage tool.
+
+## 2027-01-01 — Bound shell inspection and keep automatic tasks as argv
+
+This supersedes the binding and exit prediction strategy in the earlier
+January 1 entries. A positional call and a protected function both reached
+the Bash recorder while preflight saw no GPU request, including when the
+device list spanned GPUs. Both now require a direct command. Fixed calls
+retain full CLI checks. Explicit allocation no longer permits a dynamic
+platform to skip the node's conditions.
+
+The automatic path carries argv through preflight to the script writer.
+Submission and the worker share batch arguments and the CLI decoder.
+The original 794-case shell and submission selection passed before and
+after the automatic migration. The manual adapter deliberately changes
+acceptance of complex dispatch. The focused follow-up passed 410 cases,
+including the recorder, environment and local round controls. The new
+container and header tests passed all 35 cases after 29 initial failures.
+See the handwritten job contract in [the tool reference](developer/tool-reference.md).
+
 ## 2027-01-01 — Preserve shell argument boundaries
 
 Quoting information is needed before Python consumes an option value.

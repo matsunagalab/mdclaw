@@ -82,12 +82,13 @@ def test_local_round_cannot_steal_a_pending_batch_claim(tmp_path, periodic_tripl
 
 def _tasks(tmp_path, kind):
     jobs = [str(tmp_path / f"job{i}") for i in range(2)]
+    role = {"scheme": {"role": "segment", "scheme_id": "rep"}} if kind == "mps" else {}
     for job in jobs:
-        assert create_node(job, "prod")["node_id"] == "prod_001"
+        assert create_node(job, "prod", _metadata=role)["node_id"] == "prod_001"
     tasks = _mps_tasks(jobs)
     nodes = [(job, "prod_001") for job in jobs]
     if kind == "mps":
-        follower = create_node(jobs[0], "prod")["node_id"]
+        follower = create_node(jobs[0], "prod", _metadata=role)["node_id"]
         tasks[0]["batch_node_ids"] = ["prod_001", follower]
         tasks[0]["command"] = (
             f"mdclaw run_segment_batch --job-dir {jobs[0]} --node-ids prod_001 {follower} --platform CUDA"

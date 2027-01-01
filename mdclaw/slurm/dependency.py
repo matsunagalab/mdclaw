@@ -311,14 +311,18 @@ def dependency_preflight(job_dir: Optional[str], node_id: Optional[str], depende
                     f"its tool), then submit {child} again"})
             else:
                 chain = _unsubmitted_chain(job_dir, index, pid)
-                order = ", then ".join([*chain, child])
+                order = ", then ".join(chain)
+                if task_indices:
+                    fix = f"Submit the parents in order ({order}), then retry the original allocation for {child}."
+                else:
+                    fix = (f"Submit in order {order}, then {child}, each with submit_job (the afterok on the previous "
+                           f"job is added automatically); first: mdclaw submit_job --job-dir {jd} --node-id {chain[0]} "
+                           f"--script {shlex.quote(_example_script(job_dir, chain[0], index))} --gpus 1")
                 problems.append({
                     "code": "parent_not_submitted",
                     "message": f"Parent {pid!r} ({ptype}, {status or 'pending'}) has not been submitted: this job would "
                     "start before it ran, and its tool would refuse it (parent_not_completed)",
-                    "fix": f"Submit in order {order}, each with submit_job (the afterok on the previous job is "
-                    f"added automatically); first: mdclaw submit_job --job-dir {jd} --node-id {chain[0]} "
-                    f"--script {shlex.quote(_example_script(job_dir, chain[0], index))} --gpus 1"})
+                    "fix": fix})
 
             problems[-1]["child"] = child
 

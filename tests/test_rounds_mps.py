@@ -20,9 +20,10 @@ import pytest
 from mdclaw._node import read_node
 from mdclaw.rounds import driver as driver_module
 from mdclaw.rounds import scheme as scheme_module
-from mdclaw.rounds.driver import _stage_args_to_flags, run_rounds
+from mdclaw.rounds.driver import run_rounds
 from mdclaw.rounds.plan import first_round_plan
 from mdclaw.rounds.scheme import read_scheme, segment_node_id, setup_rounds
+from mdclaw.slurm.execution import render_command
 from mdclaw.slurm.node_sync import _stamp_slurm_on_node, _sync_slurm_state_to_node
 from tests.test_rounds import STAGE_ARGS, _job_with_eq, _scheme, _split_policy, periodic_triple  # noqa: F401
 
@@ -53,6 +54,7 @@ class FakeSlurm:
     def submit(self, *, tasks, job_name, gpus, time_limit, output_dir, extra_sbatch=None):
         if self.refuse is not None:
             return self.refuse
+        tasks = [dict(t, command=render_command(t["command"])) for t in tasks]
         assert extra_sbatch == "--no-requeue", extra_sbatch
         job_id = str(self.next_id)
         self.next_id += 1
@@ -95,7 +97,16 @@ class FakeSlurm:
                 continue
             argv = shlex.split(task["command"])
             assert argv[0] == "mdclaw"
-            argv = ["Reference" if a == "CUDA" else a for a in argv[1:]]
+            argv = argv[1:]
+            if "--json-input" in argv:
+                index = argv.index("--json-input") + 1
+                payload = json.loads(argv[index])
+                assert payload["platform"] == "CUDA"
+                argv[index] = json.dumps({**payload, "platform": "Reference"})
+            else:
+                index = argv.index("--platform") + 1
+                assert argv[index] == "CUDA"
+                argv[index] = "Reference"
             if self.truncate_batches_once and "--node-ids" in argv:
                 # the job's time limit hits after the first segment of every task
                 start = argv.index("--node-ids") + 1
@@ -130,25 +141,76 @@ def _clear_tool_overrides():
     scheme_module._TOOL_OVERRIDES.clear()
 
 
-def test_stage_args_become_cli_flags():
-    flags = _stage_args_to_flags({"simulation_time_ns": 0.1, "hmr": False, "npt": True,
-                                  "distance_restraints": [{"k": 1}], "device_index": None,
-                                  "trajectory_format": "dcd"})
-    assert flags == ["--simulation-time-ns", "0.1", "--hmr", "false", "--npt", "true",
-                     "--distance-restraints", '[{"k": 1}]', "--trajectory-format", "dcd"]
+def _command_driver(tmp_path, monkeypatch, args, stage="run_production"):
+    monkeypatch.setattr(driver_module, "segment_scheme_metadata", lambda job, node: {"random_seed": 71})
+    return driver_module._Driver(
+        str(tmp_path / "a job's path"), _scheme("eq_001", stage_tool=stage, stage_args=args),
+        executor="mps", platform=None, device_index=None, mps_tasks_per_gpu=8, mps_gpus=1,
+        mps_time_limit="01:00:00", mps_poll_seconds=30, slurm_output_dir=None)
 
 
-def test_list_of_str_stage_args_are_separate_cli_values():
-    # A list[str] option is nargs='+': JSON text after the flag would arrive as
-    # a one-element list holding the JSON (found 2026-10-29).
-    def stage(job_dir: str, node_id: str, selections: list[str] = None,
-              distance_restraints: list[dict] = None):
-        return {}
+def test_stage_args_become_cli_flags(tmp_path, monkeypatch):
+    args = {"simulation_time_ns": 0.1, "hmr": False, "npt": True,
+            "distance_restraints": [{"k": 1}], "trajectory_format": "dcd"}
+    driver = _command_driver(tmp_path, monkeypatch, {**args, "platform": "Reference", "device_index": None})
+    argv = driver._segment_command("prod_001").argv
+    assert argv[:-1] == ("mdclaw", "--job-dir", driver.job_dir, "--node-id", "prod_001",
+                         "run_production", "--json-input")
+    assert json.loads(argv[-1]) == {**args, "platform": "CUDA", "random_seed": 71, "temperature_kelvin": 300.0}
 
-    flags = _stage_args_to_flags({"selections": ["A:1-10", "B:5"],
-                                  "distance_restraints": [{"k": 1}]}, stage)
-    assert flags == ["--selections", "A:1-10", "B:5", "--distance-restraints", '[{"k": 1}]']
-    assert _stage_args_to_flags({"selections": ["A", "B"]}) == ["--selections", "A", "B"]
+
+def test_list_of_str_stage_args_are_separate_cli_values(tmp_path, monkeypatch):
+    # List elements must stay separate, including values that look like CLI flags.
+    args = {"selections": ["A:1-10", "B:5", "--platform", "", "a'b\n$HOME"],
+            "distance_restraints": [{"k": 1}]}
+    driver = _command_driver(tmp_path, monkeypatch, args)
+    payload = json.loads(driver._segment_command("prod_001").argv[-1])
+    assert payload["selections"] == args["selections"]
+    assert payload["distance_restraints"] == args["distance_restraints"]
+    driver.scheme["stage_args"] = {"selections": ["A", "B"]}
+    assert json.loads(driver._segment_command("prod_002").argv[-1])["selections"] == ["A", "B"]
+
+
+def test_mps_snapshots_stage_args_and_batch_order(tmp_path, monkeypatch):
+    args = {"temperatures_kelvin": ["300", "315"], "solute_selection": "--json-input",
+            "platform": "Reference", "device_index": "0,1"}
+    driver = _command_driver(tmp_path, monkeypatch, args, stage="run_sst2")
+    members = ["prod_002", "prod_001"]
+    segment = driver._segment_command(members[0])
+    batch = driver._batch_command(members)
+    args["temperatures_kelvin"].clear()
+    members.reverse()
+    expected = {"temperatures_kelvin": ["300", "315"], "solute_selection": "--json-input"}
+    assert segment.argv[:-1] == ("mdclaw", "--job-dir", driver.job_dir, "--node-id", "prod_002",
+                                 "run_sst2", "--json-input")
+    assert json.loads(segment.argv[-1]) == {**expected, "random_seed": 71, "platform": "CUDA"}
+    assert batch.argv[:-3] == ("mdclaw", "run_segment_batch", "--job-dir", driver.job_dir,
+                               "--node-ids", "prod_002", "prod_001", "--stage-tool", "run_sst2", "--stage-args")
+    assert json.loads(batch.argv[-3]) == expected
+    assert batch.argv[-2:] == ("--platform", "CUDA")
+
+
+def test_mps_option_like_values_reach_the_stage_intact(tmp_path, monkeypatch):
+    from mdclaw import _cli
+
+    received = []
+
+    def probe(job_dir: str, node_id: str, random_seed: int, platform: str, temperature_kelvin: float,
+              selections: list[str] | None = None, label: str = ""):
+        received.append((job_dir, node_id, random_seed, platform, temperature_kelvin, selections, label))
+        return {"success": True}
+
+    tools = {"probe": dict(fn=probe, description="", is_async=False, server="fixture")}
+    monkeypatch.setattr(_cli, "_TOOLS", tools)
+    monkeypatch.setattr(_cli, "_discover_tools", lambda: tools)
+    selections = ["one two", "", "--platform", "CPU", "x'y\n$HOME"]
+    args = {"selections": selections, "label": "--json-input", "temperature_kelvin": 310.0}
+    driver = _command_driver(tmp_path, monkeypatch, args, stage="probe")
+    argv = shlex.split(render_command(driver._segment_command("prod_001")))
+    with pytest.raises(SystemExit) as result:
+        _cli.main(argv[1:])
+    assert result.value.code == 0
+    assert received == [(driver.job_dir, "prod_001", 71, "CUDA", 310.0, selections, "--json-input")]
 
 
 class TestMpsExecutor:
@@ -172,19 +234,19 @@ class TestMpsExecutor:
         assert result["slurm_jobs"][0]["segments"] == [segment_node_id("rep", 1, 1), segment_node_id("rep", 1, 2)]
         assert Path(fake_slurm.submissions[0]["output_dir"]) == jd / "slurm"
 
-        # every command targets its node, carries the stage args as flags,
+        # every command targets its node, carries the stage args in one JSON object,
         # the node's seed, and CUDA in place of the scheme's platform
         for submission in fake_slurm.submissions:
             for command in submission["commands"]:
                 argv = shlex.split(command)
                 node_id = argv[argv.index("--node-id") + 1]
                 node = read_node(str(jd), node_id)
-                assert argv[argv.index("--job-dir") + 1] == str(jd)
-                assert argv[argv.index("run_production") - 1] == node_id
-                assert argv[argv.index("--random-seed") + 1] == str(node["conditions"]["random_seed"])
-                assert argv[argv.index("--hmr") + 1] == "false"
-                assert argv[argv.index("--simulation-time-ns") + 1] == "0.002"
-                assert argv.count("--platform") == 1 and argv[argv.index("--platform") + 1] == "CUDA"
+                assert argv[:-1] == ["mdclaw", "--job-dir", str(jd), "--node-id", node_id,
+                                    "run_production", "--json-input"]
+                payload = json.loads(argv[-1])
+                assert payload == {**STAGE_ARGS, "platform": "CUDA", "temperature_kelvin": 300.0,
+                                   "random_seed": node["conditions"]["random_seed"]}
+                assert payload["hmr"] is False and payload["simulation_time_ns"] == 0.002
                 assert node["status"] == "completed"
                 assert node["metadata"]["slurm_job_id"] == submission["job_id"]
         # round 3 is created and pending; round 2 continued from round 1
@@ -518,3 +580,34 @@ def test_end_of_a_superseded_job_does_not_fail_the_resubmitted_node(tmp_path):
     assert read_node(str(jd), nid)["status"] != "failed"
     assert _sync_slurm_state_to_node(str(jd), nid, "FAILED", slurm_job_id="200") is None
     assert read_node(str(jd), nid)["status"] == "failed"
+
+
+@pytest.mark.parametrize("packed", [True, False])
+def test_stage_defaults_and_types_survive_encoding(tmp_path, monkeypatch, packed):
+    from mdclaw.rounds.batch import stage_parameters
+    from mdclaw.slurm.script_check import check_script, tool_registry
+
+    args = dict(output_frequency_ps=None, allow_seed_reuse="false", hmr="false")
+    driver = _command_driver(tmp_path, monkeypatch, args)
+    cmd = driver._batch_command(["prod_001"]) if packed else driver._segment_command("prod_001")
+    script = check_script(cmd)
+    assert not script.error
+    values = script.commands[0].values
+    if packed:
+        values = stage_parameters(tool_registry()["run_production"]["fn"], values["stage_args"])
+    assert values["allow_seed_reuse"] is False and values["hmr"] is False
+    if packed:
+        assert "output_frequency_ps" not in values
+    else:
+        assert values["output_frequency_ps"] == 10.0
+
+
+def test_only_explicit_stage_annotations_coerce_python_values():
+    from mdclaw.rounds.batch import stage_parameters
+
+    def stage(simulation_time_ns=1.0, *, hmr: bool = False, **kwargs):
+        pass
+
+    supplied = dict(simulation_time_ns=0.25, hmr="false", extra=[1, 2])
+    assert stage_parameters(stage, supplied) == dict(simulation_time_ns=0.25, hmr=False, extra=[1, 2])
+    assert supplied["hmr"] == "false"

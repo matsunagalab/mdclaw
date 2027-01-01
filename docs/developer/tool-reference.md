@@ -1543,7 +1543,18 @@ optional DCD after connection. See [deployment](../agents/deployment.md#molstar-
   summed usage (`node_gres_grouped: true`), and `gpu_inventory` adds
   `nodes_with_free_gpus` / `free_node_list` so "where is something free" stays
   answerable without a per-node table. A 3000-node site returns < 6 kB.
-- `submit_job(...)`: submit one SLURM job and link it to an optional DAG node.
+- `submit_job(...)` accepts exactly one of `external` or `script`.
+  For a new independent application, use
+  `mdclaw submit_job --external '{"executable":"python","argv":["-m","train"],"paths":[]}' --gpus 1`.
+  Declare all required shared files and directories in `external.paths`.
+  An empty list declares none. Omitting the key uses legacy path-option
+  inference before the first standalone `--`.
+  Omit DAG fields, request Slurm resources explicitly and provide literal
+  strings. A dollar sign or wildcard stays literal. Use a direct workflow
+  command in `script` for an MDClaw stage with its original job and node.
+  See [Slurm execution inputs](slurm-execution.md) for trust boundaries,
+  file visibility, arrays, tracking and recovery.
+
   A linked node first receives the structural half of the run-time
   execution-context check (`node_structure_preflight`): every declared parent
   must be of a type the node's stage accepts and must not have failed, and a
@@ -1555,8 +1566,13 @@ optional DCD after connection. See [deployment](../agents/deployment.md#molstar-
   `next_action` the run-time guard gives (until 2026-09-28 a prod under a
   topo passed submission and failed only inside the job, after the agent had
   left). `submit_array_job` and `submit_mps_job` apply it per task.
-  The `multi_gpu_device_index` refusal suggests a one-GPU stage command
-  with the device selection removed from flags or `--json-input`.
+  The `multi_gpu_device_index` refusal supplies a single-device
+  `corrected_command`. For an array or MPS worker replace only that
+  task's command. Preserve its ordered members and the original submitter.
+  With a variable in the launcher or a leading shell assignment, follow
+  the edit instructions in `next_action`. Re-quoting that prefix could
+  change its meaning. A correctable condition mismatch can be fixed on
+  the same pending node even when a complete rewrite is unavailable.
   A literal `run_production` command is also sized against the job's
   `--time-limit` (`production_time_budget`): the parent eq/prod's measured
   `ns_per_day` on the same platform family, plus its setup overhead (at least
@@ -1564,6 +1580,17 @@ optional DCD after connection. See [deployment](../agents/deployment.md#molstar-
   refused as `production_exceeds_time_limit` with `time_budget` (segments and
   `segment_ns` for a `--continue-from` chain, or a `--time-limit` that fits);
   a pending parent or another platform family gives no estimate.
+  A packed MPS worker runs its members in order. Its estimate adds the
+  measured MD and setup costs of those members, with one deadline margin
+  per worker. Concurrent workers each get the job's wall time. A missing
+  rate contributes no estimate (`null` in the multi-member cost table).
+  Treat a partial estimate as a lower bound on accounted work. A suggested
+  retry preserves the packing options and raises the MPS time limit.
+  Requests follow sbatch units. For example, `10:00` requests ten minutes
+  and `10:00:00` requests ten hours. Use three fields for clarity.
+  The cluster policy's legacy two-field maximum is still hours and minutes.
+  Estimates use the requested limit. Avoid `--time-min` for fixed-length
+  segments since it lets the scheduler shorten the allocation.
   A node-linked submission writes `#SBATCH --comment=mdclaw:<intent>`. When
   sbatch's answer is lost (`Socket timed out on send/recv operation`, an
   unreachable controller, a client timeout) the queue is searched for that
@@ -1577,11 +1604,14 @@ optional DCD after connection. See [deployment](../agents/deployment.md#molstar-
   An interrupt during submission or queue lookup also keeps the reservations.
   An unknown positive client exit requires the same check unless the
   diagnostic confirms rejection, for example an invalid partition.
-  Arrays and MPS jobs also retain reservations when the reply is missing
+  DAG arrays and MPS jobs also retain reservations when the reply is missing
   or lacks a job ID. The comment identifies the submission and each
   reservation identifies its array task or packed slot. Follow the
   returned `check_job` commands before retrying. A delayed worker cannot
   run on the strength of an unresolved or withdrawn submission.
+  External jobs and external arrays have no reservation. If the reply is
+  lost, look up the comment in `squeue --me -o '%i %k'` and check accounting
+  before retrying. Use the Slurm ID for follow-up.
   Within a submission, all tasks of each DAG use the same index and
   member records for structure and dependencies. A parent can finish
   while the checks run. Its current node record supplies the status and
@@ -1589,10 +1619,9 @@ optional DCD after connection. See [deployment](../agents/deployment.md#molstar-
   member cannot be read, inspect storage and retry (`progress_unreadable`).
   A repair directory without an index or sampling records retains the
   existing checks on the node alone.
-  Every literal `mdclaw ...` (or `python -m mdclaw._cli ...`) line of the
-  script, inline or in a script file, is parsed by the CLI's own parser
-  before sbatch (`mdclaw/slurm/script_check.py`; lines the shell evaluates --
-  `$VAR`, pipes, redirections -- are left to the job). What the CLI would
+  Automatic rounds supply immutable argv. Handwritten jobs supply a command
+  or script file. Both feed fixed invocations to the CLI parser before
+  sbatch (`mdclaw/slurm/script_check.py`). What the CLI would
   refuse is refused as `script_arguments_invalid` with argparse's own message
   (until 2026-10 it was swallowed: "Cannot validate production CLI before
   submission: 2"), `suggestions` per unknown argument and, when every fix is
@@ -1650,30 +1679,108 @@ optional DCD after connection. See [deployment](../agents/deployment.md#molstar-
   agent sandbox's tmpfs root), or a `--job-dir` that does not exist, is
   `submission_path_not_shared`. `MDCLAW_ALLOW_LOCAL_SUBMIT_PATHS=1` lifts the
   host-local check for a single-machine Slurm.
-  When the run command requests a GPU OpenMM platform (`--platform CUDA`/
-  `OpenCL`) but no `--gpus`/`--gres` is given, it auto-sets `--gpus 1` (warning
-  emitted). Static inspection follows simple calls to grouped shell
-  functions, unmodified quoted `"$@"` forwarding, `coproc`, substitutions,
-  pipelines and nested launchers, including the argument-vector forms of
-  `srun`, `conda run`, `pixi run`, `uv run`, `taskset` and `numactl`.
-  Pass the executable and its arguments separately. A launcher that
-  interprets a single quoted command string is outside this check.
-  An exit handler
-  can fire before a later reset when a command or a child shell fails.
-  This is a conservative resource estimate. Use literal arguments in place
-  of positional rewrites, dynamic dispatch or custom wrappers.
-  It inspects possible branches without executing the script. Each call
-  contributes its own resource selectors. Setup lines, logs, unused function
-  bodies and redirection operands do not supply resource flags. A JSON
-  payload replaces the tool arguments and uses defaults for omitted keys.
-  Dynamic platform settings need an explicit allocation. Use simple
-  commands when the invocation itself cannot be verified (for example,
-  here-documents, dynamic dispatch or unknown launcher options). Allocating
-  GPUs cannot establish the executable or the device list. Only a literal
-  command can establish node conditions or authorize an ordered MPS batch.
-  Container runtime commands in the payload are refused unless
-  `allow_container_command` is explicitly set. `configure_container` normally
-  owns that wrapper.
+  CUDA and OpenCL request a GPU. Single jobs and arrays receive one
+  automatically when no allocation was specified. A supplied GRES takes
+  precedence and must include a positive GPU count for a GPU job. Bare
+  `gpu` means one per node. The allocation also sets MPS distribution. MPS
+  requires one CUDA stage per task or one direct ordered segment batch.
+  Local `run_rounds` inherits the scheme's device and platform unless
+  explicitly overridden. MPS assigns devices to its workers.
+  Use the submission fields for allocation, dependency, working directory
+  and task selection. Do not override them in `extra_sbatch`. Alternate
+  per-GPU, per-CPU, per-task and TRES resource requests belong outside
+  this field. For a scheme-owned segment with conflicting conditions,
+  inspect the scheme and use `run_rounds`. A different set of conditions
+  requires a new scheme. If the time budget is too short, raise
+  `run_rounds --executor mps --mps-time-limit` for the whole batch. Leave
+  the member nodes intact. The generated header ends before environment
+  setup and the payload.
+
+  **Handwritten job compatibility** (single, array and MPS)
+
+  - Use a direct command with fixed words, for example
+    `mdclaw --job-dir jobs/main --node-id prod_001 run_production --json-input '{"platform":"CUDA","simulation_time_ns":1}'`.
+    The final JSON object supplies the entire tool payload. Include all
+    intended tool parameters in it. Keep global context before the tool.
+    Programmatic rounds use argv internally. The public `script` and
+    `tasks[i].command` formats remain strings.
+  - Literal `python -m mdclaw._cli`, known launcher forms such as
+    `srun -n 1`, static functions called by name (including a complete
+    `"$@"` word forwarding fixed arguments), pipelines, redirections and
+    substitutions with fixed calls share CLI, device, target and condition
+    checks. The checker inspects potential calls without running the
+    script. A definition alone, a comment or a log is not a GPU request.
+    Keep calls within the static scope of the definition. A function
+    defined inside another function cannot be used after the outer call.
+    Unknown argument counts are fine as data in `python worker.py "$@"`
+    or `printf "%s" "$@"`. They cannot select an executable or supply
+    MDClaw arguments. Keep directory changes out of MDClaw payloads.
+    For local `run_rounds`, the recorded stage arguments must be a JSON
+    object even when both resource selectors are supplied explicitly.
+    Older records without the field still use defaults.
+  - The previous checker tried to predict mutable function bindings,
+    EXIT handlers, array evaluation and conditional flow. Submissions
+    involving these constructs and MDClaw now require a rewrite. This also
+    covers indirect dispatch such as `set -- f` followed by `"$@"`, protected
+    functions followed by `unset`, dynamic arguments (including a quoted
+    platform variable), nested interpreters, and wrappers with ambiguous
+    options or directory changes. `script_arguments_invalid` includes a
+    `next_action`. Replace dispatch with the direct command above and
+    give each task a distinct node. Explicit GPUs do not override this rule.
+  - Use one module, activation, assignment or export statement per line
+    in `environment`. Use literal export names such as `export OMP_NUM_THREADS=1`.
+    Put the workload in the payload. Keep Slurm job and array identifiers
+    and the MPS slot intact. A linked job must inherit the scheduler
+    environment. With a configured image, compound payloads run
+    inside the image using Bash. A custom container invocation requires
+    `allow_container_command`, which still leaves the other checks in force.
+  - For manual external workloads the checker locates the executable first.
+    Application arguments such as `--platform`, `--device-index`,
+    `--node-id` and `--json-input` do not identify an MDClaw stage.
+    Request Slurm resources explicitly. Shared paths (including literal
+    `--job-dir` and `--*-file` values), environment and container rules
+    still apply. External tasks can use single jobs and arrays. MPS
+    requires a verifiable CUDA stage for each task or ordered batch.
+  - Examples include `mkdir -p results && ./train --platform cuda`,
+    `srun -w node python worker.py "$X"` and a simple forwarding function
+    such as `f() { worker --dest "$@"; }; f test`. External programs can
+    use `&&` and `||` when all sides are fixed and independent of shell
+    functions. Simple external calls in an `if` or `for name in ...`
+    body follow the same rule whether they follow a keyword or a newline.
+    Conditional MDClaw execution or binding is ambiguous.
+    For mixed workloads use separate lines with unconditional, literal
+    MDClaw calls. Only those calls supply stage parameters.
+  - Keep launcher subcommands literal. Quote scalar operands such as
+    `srun -n "$SLURM_NTASKS" python train.py`. A slice or an unquoted
+    expansion can supply an unexpected executable. If option widths
+    are unknown, move placement to submission options. Keep functions
+    self-contained. A separate opaque command may change their bindings.
+    Put complex external processing in a file and invoke it by path.
+    The contents of installed programs, module definitions, activation
+    files and external scripts are trusted. Keep MDClaw invocations
+    visible to the checker. An unrecognized wrapper carrying another
+    command or an embedded CLI reference can still be refused. Give a
+    shell interpreter a fixed script file, never an inline command or
+    file descriptor as its program. For Python, use a regular application
+    file or a literal module name. A second module selector naming the
+    CLI, CLI source files, dynamic inline code and programs read from
+    standard input cannot establish a verified stage. Supply a literal
+    filename when passing arguments or redirecting input. A standalone
+    Python filename with a fixed prefix and a variable suffix can still
+    be used without arguments or redirection. An ordinary data
+    argument or a constant print does not select a module. A project
+    directory named `mdclaw` alone is data. Combining a possible entry
+    point with a registered tool name or forwarding a variable command
+    can be ambiguous. Prefer literal external argv for independent work.
+  - For external arrays, correct the indicated `tasks[i].external` object.
+    For a rejected DAG array or MPS entry, edit the indicated
+    `tasks[i].command` in the same submission. Preserve the ordered node
+    mapping and any surrounding setup. Use `corrected_command` for the
+    affected invocation only. An external workload with no verifiable
+    CUDA stage can use an array with explicit resources.
+    Preflight reads scheme defaults at submission time. Keep those settings
+    and the scheduler environment unchanged until the job starts.
+
   Before sbatch, the container runtime is resolved to an absolute path on the
   worker search path (`MDCLAW_SLURM_PATH`, else the launcher's host PATH when
   readable, else PATH) and written into the script
@@ -1693,7 +1800,8 @@ optional DCD after connection. See [deployment](../agents/deployment.md#molstar-
   quotes were kept and the container died at start). A bind source that does
   not exist here is `container_bind_missing` (`next_action` keeps the
   configured binds that do exist); a missing `--*-dir` of the script whose
-  parent exists is created first. A GPU job (`gpus > 0` or a gpu `gres`)
+  parent exists is created first for eligible script options. External
+  argv never triggers directory creation for a bind. A GPU job (`gpus > 0` or a gpu `gres`)
   under Singularity/Apptainer whose flags lack `--nv` gets `--nv` for that
   submission with a `container_gpu_flag_added:` warning. A partition copied
   from sinfo with its default mark (`gpu*`) is submitted as `gpu` (warning).
@@ -1701,14 +1809,16 @@ optional DCD after connection. See [deployment](../agents/deployment.md#molstar-
   to inspect that attempt. The script is written exclusively per attempt,
   even if an output directory and job name are reused. Existing script
   paths remain readable.
-- `submit_array_job(...)`: submit one SLURM array where each task maps to a DAG
-  node command. The array parent id is returned as both `parent_job_id` and
+- `submit_array_job(...)` accepts either all external tasks or all DAG tasks.
+  Use `--tasks '[{"external":{"executable":"./solver","argv":["a b"],"paths":[]}}]'`
+  with explicit resources for independent work. External tasks have no DAG
+  fields. Each DAG task maps a command to a node. The array parent id is returned as both `parent_job_id` and
   `slurm_job_id` (the latter is what `submit_job` returns, so
   `--dependency afterok:<slurm_job_id>` reads the same field for either).
-  Shares the same `--platform`-driven GPU autodetection as
+  For MDClaw stages it shares the same `--platform`-driven GPU autodetection as
   `submit_job`; a single GPU-platform task command flips the whole array to
   `--gpus 1`, and it applies the same container-command guard.
-  Each task also receives the same script, condition, dependency and path
+  Each DAG task also receives the same script, condition, dependency and path
   checks before any task is submitted (refusals prefixed `tasks[i]: `);
   `condition_preflight` is indexed by `task_index`, and parents' jobs missing
   from the one `--dependency` of the array are added to it.
@@ -1716,8 +1826,8 @@ optional DCD after connection. See [deployment](../agents/deployment.md#molstar-
   allocation under NVIDIA MPS (Multi-Process Service). If the process
   cannot hold all registration locks at once, `mps_file_descriptor_limit`
   asks for a smaller submission or a larger file limit before sbatch.
-  Takes the same
-  `tasks` list as `submit_array_job`; one sbatch job holds `gpus` whole GPUs
+  Takes only the DAG form of the
+  `tasks` list from `submit_array_job`; one sbatch job holds `gpus` whole GPUs
   (default 1), starts a per-job MPS control daemon (private
   `CUDA_MPS_PIPE_DIRECTORY` under `$TMPDIR`, logs next to the job's), exports
   `CUDA_MPS_ACTIVE_THREAD_PERCENTAGE = 200 / tasks_per_gpu` (NVIDIA's rule
@@ -2026,11 +2136,13 @@ unchanged. Design notes: `docs/research/weighted-ensemble-plan.md`.
   advance the scheme. Per round: run the pending segments (`executor=local`:
   one after another in this process; `executor=mps`: submitted as
   `submit_mps_job` tasks, `mps_tasks_per_gpu x mps_gpus` segments per job,
-  each task `mdclaw --job-dir .. --node-id .. <stage_tool> <stage_args as
-  flags> --temperature-kelvin <segment temperature> --random-seed ..
-  --platform CUDA` (the temperature flag only for a stage tool that takes
-  one; it lets the Slurm condition preflight check it), waited for with
-  `check_job`;
+  each single segment uses `mdclaw --job-dir .. --node-id .. <stage_tool>
+  --json-input '<object>'`. The object carries the scheme arguments, CUDA,
+  the segment seed and its temperature when supported. Unset optional
+  parameters use stage defaults. Packed tasks pass `--stage-args`
+  to `run_segment_batch`. The submitter checks the ordered segment roles
+  and conditions with the worker's argument builder. The driver waits
+  for completion with `check_job`;
   a failed replica is retried as a `_t000N` sibling with a
   new seed, `rounds_replica_unstable` after three), plan the next round
   (`replicas`, or the policy tool on `analyze_<scheme>_r<round>` whose parents

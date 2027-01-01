@@ -178,10 +178,10 @@ def _time_budget_warnings(result: dict, recs: list[dict]) -> None:
             continue
         try:
             from mdclaw.fep.run import fep_time_budget
-            from mdclaw.slurm.config import _parse_time_limit_seconds
+            from mdclaw.slurm.config import _slurm_time_seconds
 
             budget = fep_time_budget(rec["job_dir"], rec["node_id"], elapsed,
-                                     _parse_time_limit_seconds(str(rec["time_limit"])))
+                                     _slurm_time_seconds(str(rec["time_limit"])))
         except Exception as exc:  # noqa: BLE001 - a progress estimate never fails the status check
             logger.debug("time budget estimate skipped for %s: %s", rec.get("node_id"), exc)
             continue
@@ -494,6 +494,10 @@ def _job_records(result: dict, job_id: str, *, job_dir, output_dir, settled) -> 
     # Only a node-directed query can recover the link without the tracker.
     with _tracker_io(warnings if settled and job_dir else None):
         recs = _find_records_by_job_id(job_id, job_dir=job_dir, output_dir=output_dir)
+    if any("external" in r for r in recs) and (settled or any(r.get("node_id") for r in recs)):
+        warnings.append(f"Job {job_id} has both external and DAG records. Verify the cluster and job ID "
+                        "before synchronizing. Skipped tracker and node updates.")
+        return None
     if settled and job_dir:
         # A node-directed check must also work after a partial JSONL append
         # or a change of working directory. Verify the leader again after

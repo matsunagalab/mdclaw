@@ -48,6 +48,10 @@ def _submit(kind, job, node, args, **options):
 ])
 def test_shell_resource_selection(allocation, kind, arguments, gpu):
     job, ids, slurm = allocation
+    if "$" in arguments:
+        submission._assert_invalid_script(allocation, _submit, kind, job, ids[0], arguments)
+        # Keep the same resource and JSON precedence checks with literal numbers.
+        arguments = arguments.replace("$SEED", "42").replace("$NS", "1")
     result = _submit(kind, job, ids[0], arguments)
     if kind == "mps" and not gpu:
         assert not slurm.scripts and result["code"] == "mps_task_requires_cuda_platform"
@@ -55,22 +59,29 @@ def test_shell_resource_selection(allocation, kind, arguments, gpu):
         assert result["success"], result
         assert len(slurm.scripts) == 1
         assert ("#SBATCH --gpus=1" in slurm.scripts[0]) == gpu
+        report = result["condition_preflight"]
+        assert (report if kind == "job" else report[0])["status"] == "checked"
 
 
 @pytest.mark.parametrize("kind", ["job", "array"])
 @pytest.mark.parametrize("arguments", ['--platform "$PLATFORM"', '--platform CUDA --json-input "$PAYLOAD"'])
 def test_dynamic_platform_requires_resource_decision(allocation, kind, arguments):
     job, ids, slurm = allocation
-    result = _submit(kind, job, ids[0], arguments)
-    assert not slurm.scripts and result["code"] == "script_arguments_invalid"
+    submission._assert_invalid_script(allocation, _submit, kind, job, ids[0], arguments)
     assert _node.read_node(job, ids[0])["status"] == "pending"
+    submission._assert_invalid_script(allocation, _submit, kind, job, ids[0], arguments, gpus=1)
+    arguments = arguments.replace('"$PLATFORM"', "CUDA")
+    if "$PAYLOAD" in arguments:
+        arguments = """--platform CUDA --json-input '{"platform":"CUDA"}'"""
     assert _submit(kind, job, ids[0], arguments, gpus=1)["success"]
     assert "#SBATCH --gpus=1" in slurm.scripts[0]
 
 
 def test_device_index_guard_does_not_require_numeric_expansion(allocation):
     job, ids, slurm = allocation
-    result = _submit("job", job, ids[0], '--platform CUDA --simulation-time-ns "$NS" --device-index 0,1')
+    args = '--platform CUDA --simulation-time-ns "$NS" --device-index 0,1'
+    submission._assert_invalid_script(allocation, _submit, "job", job, ids[0], args)
+    result = _submit("job", job, ids[0], args.replace("$NS", "1"))
     assert not slurm.scripts and result["code"] == "multi_gpu_device_index"
 
 
@@ -185,9 +196,14 @@ def test_shell_projection_keeps_full_command_and_json_precedence(allocation, lau
     command = _task(job, ids[0], suffix)["command"].replace("mdclaw ", launcher + " ", 1)
     if launcher.startswith("if "):
         command += "; fi"
+    if launcher.startswith("if ") or "$(" in suffix:
+        submission._assert_invalid_script(allocation, submit_job, script=command, job_dir=job,
+                                          node_id=ids[0], output_dir=job)
+        command = command.removeprefix("if true; then ").removesuffix("; fi").replace("$(printf 42)", "42")
     result = submit_job(script=command, job_dir=job, node_id=ids[0], output_dir=job)
     assert result["success"], result
     assert ("#SBATCH --gpus=1" in slurm.scripts[0]) == gpu
+    assert result["condition_preflight"]["status"] == "checked"
 
 
 @pytest.mark.parametrize("mask", ["3", ""])

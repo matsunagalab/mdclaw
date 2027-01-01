@@ -9,8 +9,10 @@ declared conditions (``condition_check``) and the Slurm dependency on the
 parents' jobs (``dependency``).
 """
 
+import inspect
 import json
 import math
+import sys
 from pathlib import Path
 
 
@@ -55,13 +57,13 @@ def node_structure_preflight(script, job_dir, node_id, node, index):
         if code not in blocking_codes:
             blocking_codes.append(code)
 
-    stage = next((c for c in script.commands if (c.info or {}).get("node_type")), None)
-    tool = stage.tool if stage else None
-    tool_type = stage.info["node_type"] if stage else None
-    expected_node_type = tool_type or node_type
-    if tool_type and tool_type != node_type:
-        add_error("node_type_mismatch",
-                  f"{tool} runs on {tool_type} nodes; '{node_id}' is a {node_type} node")
+    expected_node_type = node_type
+    for stage in script.resource_commands:
+        tool_type = (stage.info or {}).get("node_type")
+        if tool_type and tool_type != node_type:
+            expected_node_type = tool_type
+            add_error("node_type_mismatch",
+                      f"{stage.tool} runs on {tool_type} nodes; '{node_id}' is a {node_type} node")
     allowed = _ALLOWED_PARENT_TYPES[node_type]
     for parent_id in node.get("parent_node_ids") or node.get("parents") or []:
         entry = index.get(parent_id)
@@ -135,9 +137,12 @@ def production_time_budget(job_dir, node_id, simulation_time_ns, platform, time_
     parents ran) or the platform families differ: nothing is guessed from
     the system size.
     """
+    return _worker_budget({node_id: _production_cost(job_dir, node_id, simulation_time_ns, platform)}, time_limit)
+
+
+def _production_cost(job_dir, node_id, simulation_time_ns, platform):
+    """Measured cost of one production call, independent of the allocation."""
     from mdclaw.node.io import _read_node_json
-    from mdclaw.simulation.deadline import MARGIN_SECONDS
-    from mdclaw.slurm.config import _parse_time_limit_seconds
 
     node = _read_node_json(job_dir, node_id) or {}
     for parent_id in node.get("parent_node_ids") or node.get("parents") or []:
@@ -147,68 +152,86 @@ def production_time_budget(job_dir, node_id, simulation_time_ns, platform, time_
                 or parent.get("status") != "completed"):
             continue
         rate = meta.get("ns_per_day")
-        if not isinstance(rate, (int, float)) or rate <= 0:
+        if not isinstance(rate, (int, float)) or not math.isfinite(rate) or rate <= 0:
             continue
         family, parent_family = _platform_family(platform), _platform_family(meta.get("platform"))
         if family and parent_family and family != parent_family:
-            return None
-        try:
-            limit = float(_parse_time_limit_seconds(str(time_limit)))
-        except ValueError:
             return None
         overhead = 120.0
         if (isinstance(meta.get("wall_seconds"), (int, float))
                 and isinstance(meta.get("md_seconds"), (int, float))):
             overhead = max(overhead, float(meta["wall_seconds"]) - float(meta["md_seconds"]))
         md_seconds = float(simulation_time_ns) / float(rate) * 86400.0
-        usable = limit - MARGIN_SECONDS - overhead
-        segments = math.ceil(md_seconds / usable) if usable > 0 else None
-        return {
-            "ancestor_node_id": parent_id,
-            "ns_per_day": float(rate),
-            "platform": meta.get("platform"),
-            "simulation_time_ns": float(simulation_time_ns),
-            "estimated_md_seconds": round(md_seconds, 1),
-            "setup_seconds": round(overhead, 1),
-            "estimated_seconds": round(md_seconds + overhead, 1),
-            "time_limit_seconds": limit,
-            "usable_seconds": round(usable, 1),
-            "exceeds_time_limit": md_seconds + overhead > limit - MARGIN_SECONDS,
-            "segments": segments,
-            "segment_ns": round(float(simulation_time_ns) / segments, 3) if segments else None,
-        }
+        return dict(ancestor_node_id=parent_id, ns_per_day=float(rate), platform=meta.get("platform"),
+                    simulation_time_ns=float(simulation_time_ns), estimated_md_seconds=md_seconds,
+                    setup_seconds=overhead)
     return None
 
 
-def _time_budget_refusal(budget, declared, time_limit):
+def _worker_budget(costs, time_limit):
+    """Segments within a worker are serial. Other workers run concurrently."""
+    from mdclaw.simulation.deadline import MARGIN_SECONDS
+    from mdclaw.slurm.config import _slurm_time_seconds
+
+    known = [cost for cost in costs.values() if cost is not None]
+    if not known:
+        return None
+    try:
+        limit = float(_slurm_time_seconds(str(time_limit)))
+    except ValueError:
+        return None
+    seconds = sum(c["estimated_md_seconds"] for c in known)
+    setup = sum(c["setup_seconds"] for c in known)
+    usable = limit - MARGIN_SECONDS - setup
+    # Never extrapolate one member's measured rate to an unmeasured sibling.
+    budget = known[0].copy() if len(costs) == 1 else {"member_costs": costs}
+    if len(costs) == 1:
+        n = math.ceil(seconds / usable) if usable > 0 else None
+        budget.update(segments=n, segment_ns=round(budget["simulation_time_ns"] / n, 3) if n else None)
+    budget.update(estimated_md_seconds=round(seconds, 1), setup_seconds=round(setup, 1),
+                  estimated_seconds=round(seconds + setup, 1), time_limit_seconds=limit,
+                  usable_seconds=round(usable, 1), exceeds_time_limit=seconds > usable)
+    return budget
+
+
+def _time_budget_refusal(budget, node, job_dir, node_id, time_limit):
     """The ``production_exceeds_time_limit`` result: how long the run needs,
     what the limit leaves, and the two ways out (015_antibody_1ahw r2 of
     campaign v4 put 3 ns into a 20-minute job and lost it at the limit)."""
-    t = budget["simulation_time_ns"]
-    message = (
-        f"run_production --simulation-time-ns {t:g} needs about {_hms(budget['estimated_seconds'])} "
-        f"({t:g} ns at {budget['ns_per_day']:g} ns/day measured by {budget['ancestor_node_id']} on "
-        f"{budget['platform']}, plus {budget['setup_seconds']:.0f} s of setup) and --time-limit "
-        f"{time_limit} leaves {_hms(budget['usable_seconds'] + budget['setup_seconds'])}. "
-    )
-    if budget["segments"]:
+    from mdclaw.simulation.deadline import MARGIN_SECONDS
+    from mdclaw.slurm.condition_check import scheme_recovery
+
+    longer = budget["recommended_time_limit"] = _hms(math.ceil(budget["estimated_seconds"] * 1.25 + MARGIN_SECONDS))
+    recovery = scheme_recovery(node, job_dir, node_id, time_limit=longer)
+    if "member_costs" in budget:
+        work = "Serial production in this worker (members with measured rates)"
+    else:
+        t = budget["simulation_time_ns"]
+        work = (f"run_production --simulation-time-ns {t:g} at {budget['ns_per_day']:g} ns/day "
+                f"measured by {budget['ancestor_node_id']} on {budget['platform']}")
+    message = (f"{work} needs about {_hms(budget['estimated_seconds'])} including "
+               f"{budget['setup_seconds']:.0f} s of setup. The limit {time_limit} leaves "
+               f"{_hms(budget['time_limit_seconds'] - MARGIN_SECONDS)}. ")
+    if recovery:
+        message += recovery
+        next_action = recovery
+    elif budget.get("segments"):
         message += (
             f"Split it into {budget['segments']} prod nodes of {budget['segment_ns']:g} ns: this node "
             f"with --simulation-time-ns {budget['segment_ns']:g}, the rest created with "
-            f"--continue-from; or submit with --time-limit {_hms(budget['estimated_seconds'] * 1.25)}."
+            f"--continue-from; or submit with --time-limit {longer}."
         )
         next_action = (
-            f"Resubmit this node with --simulation-time-ns {budget['segment_ns']:g} in --script, "
-            f"or the same --script with --time-limit {_hms(budget['estimated_seconds'] * 1.25)}"
+            f"Resubmit this node with --simulation-time-ns {budget['segment_ns']:g} in the stage arguments, "
+            f"or the same submission with --time-limit {longer}"
         )
     else:
-        message += f"Submit with --time-limit {_hms(budget['estimated_seconds'] * 1.25)}."
-        next_action = (
-            f"Resubmit the same --script with --time-limit {_hms(budget['estimated_seconds'] * 1.25)}"
-        )
-    hints = ["run_production also stops before the job's deadline on its own and reports the "
-             "remaining length, but a job sized for the run wastes nothing."]
-    if declared is not None:
+        message += f"Submit with --time-limit {longer}."
+        next_action = f"Resubmit the same submission with --time-limit {longer}"
+    hints = [] if recovery else ["run_production also stops before the job's deadline on its own and reports the "
+                                 "remaining length, but a job sized for the run wastes nothing."]
+    declared = (node.get("conditions") or {}).get("simulation_time_ns")
+    if not recovery and declared is not None:
         hints.append(
             f"The node declares simulation_time_ns={declared!r}; a shorter run needs a prod node "
             "declaring the shorter length (create it under the same parent and abandon this one "
@@ -224,17 +247,31 @@ def _production_report(check, job_dir, node_id, time_limit):
     time budget when ``time_limit`` is known."""
     from mdclaw.slurm.condition_check import condition_report
 
+    duration = check.values.get("simulation_time_ns")
+    # Integration converts ns to fs. A finite input can overflow that conversion.
+    if not isinstance(duration, (int, float)) or not 0 < duration <= sys.float_info.max / 1_000_000:
+        from mdclaw._common import create_validation_error
+
+        error = create_validation_error("simulation_time_ns", "Expected a positive finite duration.",
+                                        code="script_arguments_invalid")
+        error["next_action"] = "Set simulation_time_ns to a positive duration that stays finite in femtoseconds."
+        return {**error, "status": "failed"}
     report = condition_report(check, job_dir, node_id)
     if report.get("status") != "checked" or not time_limit:
         return report
-    declared = (json.loads((Path(job_dir) / "nodes" / node_id / "node.json").read_text())
-                .get("conditions") or {})
-    budget = production_time_budget(job_dir, node_id, check.values.get("simulation_time_ns"),
-                                    check.values.get("platform"), time_limit)
+    return _with_budget(report, {node_id: check}, job_dir, time_limit)
+
+
+def _with_budget(report, calls, job_dir, time_limit):
+    costs = {nid: _production_cost(job_dir, nid, c.values["simulation_time_ns"], c.values.get("platform"))
+             for nid, c in calls.items()}
+    budget = _worker_budget(costs, time_limit)
     if budget:
         report["time_budget"] = budget
         if budget["exceeds_time_limit"]:
-            return {**report, **_time_budget_refusal(budget, declared.get("simulation_time_ns"), time_limit)}
+            node_id = next(iter(calls))
+            node = json.loads((Path(job_dir) / "nodes" / node_id / "node.json").read_text())
+            return {**report, **_time_budget_refusal(budget, node, job_dir, node_id, time_limit)}
     return report
 
 
@@ -252,34 +289,26 @@ def production_preflight(command, job_dir, node_id, time_limit=None):
     check) or ``not_applicable`` (the node is not a ``prod`` node, or the
     literal command runs another tool).
     """
-    from mdclaw._cli import _detect_subcommand
-    from mdclaw.slurm.script_check import _INFORMATIONAL, _arguments_error, check_command, \
-        literal_mdclaw_tokens, script_lines
+    from mdclaw.slurm.script_check import check_script, script_lines
 
     node_type = _node_type(job_dir, node_id)
     if node_type and node_type != "prod":
         return {"status": "not_applicable",
                 "reason": f"{node_type} node: production conditions do not apply"}
     report = {"status": "skipped", "reason": "not a literal production CLI command"}
-    lines = script_lines(command)
-    parsed = literal_mdclaw_tokens(lines[0]) if len(lines) == 1 else None
-    if parsed is None:
+    script = check_script(command, job_dir=job_dir, node_id=node_id)
+    if len(script_lines(command)) != 1 or len(script.commands) != 1 or script.shell_commands:
         return report
-    prefix, argv = parsed
-    subcommand = _detect_subcommand(argv)
-    if subcommand != "run_production":
-        return {"status": "not_applicable",
-                "reason": f"literal mdclaw command runs {subcommand or 'no tool'}, not run_production"}
-    if any(a.split("=", 1)[0] in _INFORMATIONAL for a in argv):
-        return {"status": "not_applicable", "reason": "informational mdclaw invocation"}
-    check = check_command(lines[0], prefix, argv, job_dir=job_dir, node_id=node_id)
-    if not check.ok:
-        return {**_arguments_error(check, "script", None, 1), "status": "failed"}
+    check = script.commands[0]
+    if check.informational or check.tool != "run_production":
+        return {"status": "not_applicable", "reason": "not an executable production command"}
+    if script.error:
+        return {**script.error, "status": "failed"}
     return _production_report(check, job_dir, node_id, time_limit)
 
 
 def _same_node(check, job_dir, node_id) -> bool:
-    if not (check.target_job_dir and check.target_node_id):
+    if not (job_dir and node_id and check.target_job_dir and check.target_node_id):
         return False
     try:
         return (Path(check.target_job_dir).resolve() == Path(job_dir).resolve()
@@ -294,8 +323,7 @@ def stage_condition_preflight(script, job_dir, node_id, time_limit=None) -> dict
     from mdclaw.slurm.condition_check import condition_report
 
     node_type = _node_type(job_dir, node_id)
-    targeted = [c for c in script.commands
-                if c.tool and c.info and c.info.get("requires_node") and not c.informational
+    targeted = [c for c in script.resource_commands if c.tool and c.info and c.info.get("requires_node") and not c.informational
                 and _same_node(c, job_dir, node_id)]
     if not targeted:
         if node_type == "prod":
@@ -337,16 +365,21 @@ def multi_gpu_preflight(script):
         devices = device_indices(value)
         if len(devices) < 2:
             continue
-        fixed = check.rewrite_parameters({}, remove={"device_index"})
-        fixed_command = shlex.join([*check.prefix, *fixed])
+        fixed = (check.rewrite_parameters({"device_index": "0"}, remove=set())
+                 if check.tool == "run_rounds" else check.rewrite_parameters({}, remove={"device_index"}))
+        fixed_command = check.literal_rewrite(fixed)
+        if not fixed_command:
+            action = ("Keep the original launcher and target. Set --device-index 0 or set "
+                      "device_index to 0 in the effective --json-input object and resubmit the same task.")
+        else:
+            action = f"Resubmit with --gpus 1 and a single-device stage command: --script {shlex.quote(fixed_command)}"
         message = (f"{check.tool} --device-index {value} splits one run across {len(devices)} GPUs; "
                    f"{MULTI_GPU_REASON}.")
         return {"status": "failed", "success": False, "code": "multi_gpu_device_index",
                 "message": message, "errors": [message], "warnings": [],
                 "hints": ["Ask for one GPU per run (--gpus 1); run independent replicas as separate "
                           "nodes to use more GPUs.", f"{ALLOW_MULTI_GPU_ENV}=1 overrides this check."],
-                "next_action": (f"Resubmit with --gpus 1 and the stage command without --device-index: "
-                                f"--script {shlex.quote(fixed_command)}"),
+                "next_action": action, **({"corrected_command": fixed_command} if fixed_command else {}),
                 "device_index": value}
     return None
 
@@ -354,6 +387,7 @@ def multi_gpu_preflight(script):
 def _mps_preflight(script, job_dir, members, field_name):
     """Validate the exact allocation before reserving any of its nodes."""
     from mdclaw._common import create_validation_error
+    from mdclaw.slurm.execution import PayloadKind
 
     commands = script.resource_commands
     batches = [c for c in commands if c.tool == "run_segment_batch"]
@@ -367,16 +401,55 @@ def _mps_preflight(script, job_dir, members, field_name):
                 expected=f"run_segment_batch for {job_dir} with --node-ids {' '.join(members)}",
                 hints=["Use the same ordered list for --node-ids and batch_node_ids."],
                 code="rounds_batch_invalid")
-    if (script.unresolved_shell or script.platforms != {"cuda"}
-            or any(c.platform_unresolved or (c.info.get("requires_node") and not _same_node(c, job_dir, members[0]))
+    if script.kind is PayloadKind.EXTERNAL:
+        error = create_validation_error(
+            field_name, "An external command cannot establish a CUDA stage for MPS.",
+            code="mps_task_requires_cuda_platform")
+        error["next_action"] = (
+            "Use submit_array_job for external tasks with the same node mapping and explicit resources. "
+            "An application's own platform flag cannot establish an MPS stage.")
+        return error
+    if (len(commands) != 1 or script.platforms != {"cuda"}
+            or (not batches and not commands[0].info.get("requires_node"))
+            or any(c.info.get("requires_node") and not _same_node(c, job_dir, members[0])
                    for c in script.shell_commands)):
-        return create_validation_error(
+        error = create_validation_error(
             field_name, "NVIDIA MPS requires an explicit CUDA platform for every simulation.",
             expected="CUDA in the effective tool arguments",
             hints=["Set platform to CUDA in --json-input or pass --platform CUDA without JSON.",
                    "Use submit_job or submit_array_job for CPU, OpenCL or auto."],
             code="mps_task_requires_cuda_platform")
+        error["next_action"] = ("Specify one simulation stage for this node with effective platform CUDA. "
+                                "Use --platform CUDA or set platform in the complete --json-input object.")
+        return error
     return None
+
+
+def _batch_stages(batch, job_dir, members, nodes):
+    """Project the worker's direct Python calls, not another CLI."""
+    from mdclaw.rounds.batch import _batch_temperatures, segment_kwargs, segment_metadata, stage_parameters
+    from mdclaw.slurm.script_check import CommandCheck, tool_registry
+
+    values = batch.values
+    stage = values["stage_tool"]
+    args = values["stage_args"] if values["stage_args"] is not None else {}
+    info = tool_registry().get(stage) if isinstance(stage, str) else None
+    if not info or info.get("node_type") != "prod" or not isinstance(args, dict):
+        raise ValueError("Expected a production stage and a stage_args object")
+    fn = info["fn"]
+    if len(nodes) != len(members):
+        raise ValueError("Batch membership requires a complete job index")
+    metadata = {nid: segment_metadata(nid, node) for nid, node in zip(members, nodes)}
+    args = stage_parameters(fn, args)
+    temps = _batch_temperatures(job_dir, metadata, stage, fn, args.get("temperature_kelvin"))
+    calls = []
+    for nid, meta in metadata.items():
+        kwargs = segment_kwargs(job_dir, nid, meta, args, temps, values["platform"], values["device_index"])
+        bound = inspect.signature(fn).bind(**kwargs)
+        bound.apply_defaults()
+        calls.append(CommandCheck("", batch.prefix, [], tool=stage, info=info, values=bound.arguments,
+                                  explicit=set(kwargs), target_job_dir=job_dir, target_node_id=nid))
+    return calls
 
 
 def submission_preflight(command, job_dir=None, node_id=None, *, time_limit=None, dependency=None,
@@ -393,7 +466,7 @@ def submission_preflight(command, job_dir=None, node_id=None, *, time_limit=None
 
     views = {}
     out = task_preflight(command, job_dir, node_id, views=views, time_limit=time_limit, mps_members=mps_members,
-                         gpu_allocated=gpu_allocated, script_file=script_file, field_name=field_name)
+                         script_file=script_file, field_name=field_name)
     out.update(dependency=dependency, dependency_added=[])
     if out["error"] or not (job_dir and node_id):
         return out
@@ -407,10 +480,55 @@ def submission_preflight(command, job_dir=None, node_id=None, *, time_limit=None
     return out
 
 
+def task_advice(error, field, members, *, mps):
+    """Attach the actual retry destination to a task-local refusal."""
+    submitter = "submit_mps_job" if mps else "submit_array_job"
+    action = error.get("next_action") or error.get("message", "")
+    error["next_action"] = f"{submitter} {field} (original nodes in order: {', '.join(members)}). {action}"
+    return error
+
+
 def task_preflight(command, job_dir, node_id, *, views=None, time_limit=None, mps_members=None,
                    gpu_allocated=False, script_file=None, field_name="script") -> dict:
     """Check one command and its members before validating the shared dependency."""
+    from mdclaw.slurm.execution import Execution
+    from mdclaw.slurm.script_check import ManualScript
+
+    if isinstance(command, Execution) and command.external_argv:
+        if job_dir is not None or node_id is not None or mps_members is not None:
+            raise ValueError("External execution cannot be attached to a DAG")
+        return dict(error=None, condition_preflight=None, warnings=[], requests_gpu=False, execution=command)
+    if isinstance(command, str):
+        command = ManualScript(command)
+    out = _check_task(command, job_dir, node_id, views, time_limit, mps_members, script_file, field_name)
+    error = out["error"]
+    if error:
+        # The condition report and the top-level refusal share this object.
+        # Render the retry at the boundary that knows the actual submitter.
+        task = mps_members is not None or field_name.startswith("tasks[")
+        action = error.get("next_action") or error.get("message", "")
+        if error.get("corrected_command"):
+            whole = (not isinstance(command, ManualScript) or
+                     (len(command.calls) == 1 and command.calls[0][0] == command.text.strip()))
+            if not whole or script_file:
+                where = f"the file {script_file}" if script_file else "the original payload"
+                action = (f"In {where}, use corrected_command to edit only the affected invocation "
+                          f"({error['corrected_command']}). "
+                          "Keep the surrounding script, launcher, assignments and redirections.")
+            elif task:
+                action = "Replace only this command with corrected_command."
+        error["next_action"] = action
+        if task:
+            field = field_name if field_name.startswith("tasks[") else "tasks[i].command"
+            task_advice(error, field, mps_members or [node_id or "the original node"], mps=mps_members is not None)
+    return out
+
+
+def _check_task(command, job_dir, node_id, views, time_limit, mps_members, script_file, field_name):
     from mdclaw.slurm.dependency import submission_view
+    from mdclaw._common import create_validation_error
+    from mdclaw.rounds.scheme import RoundsError
+    from mdclaw.slurm.paths import execution_source
     from mdclaw.slurm.script_check import check_script
 
     out = {"error": None, "condition_preflight": None, "warnings": []}
@@ -418,6 +536,31 @@ def task_preflight(command, job_dir, node_id, *, views=None, time_limit=None, mp
     members = mps_members or [node_id]
     script = check_script(command, job_dir=job_dir if linked else None, node_id=node_id if linked else None,
                           field_name=field_name, script_file=script_file)
+    if script.unresolved_shell and not script.error:
+        out["requests_gpu"] = None
+        out["error"] = create_validation_error(
+            field_name, "Cannot verify the submitted command. " + script.reason,
+            code="script_arguments_invalid")
+        action = ("Specify a fixed executable and literal launcher options. Quote single argument values. "
+                  "Move complex external processing into a separate script and invoke it by path.")
+        if command.cli_context:
+            action += (" For an intended mdclaw stage, call it directly with --job-dir and --node-id "
+                       "before the tool and literal arguments or one complete --json-input object. "
+                       "Keep conditional or inactive stages out of this submission.")
+        else:
+            example = '{"executable":"./solver","argv":["input file"],"paths":["input file"]}'
+            if field_name.startswith("tasks[") or mps_members:
+                slot = field_name.partition(".")[0] if field_name.startswith("tasks[") else "tasks[i]"
+                alternative = (f"a separate submit_array_job with external entries only, e.g. "
+                               f"{slot}.external={example} if keeping the original order. "
+                               "Renumber tasks from zero when extracting a subset")
+            else:
+                alternative = f"submit_job --external '{example}'"
+            action += (f" For an independent external workload, use {alternative}. "
+                       "Supply literal values (no variable or glob expansion) and Slurm resources. "
+                       "Omit DAG fields and shell text. Submit workflow stages directly with their job and node.")
+        out["error"]["next_action"] = action
+        return out
     if linked:
         index, nodes, out["error"] = submission_view(job_dir, members, views)
         if out["error"]:
@@ -429,37 +572,73 @@ def task_preflight(command, job_dir, node_id, *, views=None, time_limit=None, mp
     if script.error:
         out["error"] = script.error
         return out
-    out["requests_gpu"] = bool(script.platforms & {"cuda", "opencl"})
-    if mps_members is not None:
+    for call in script.resource_commands:
+        if call.tool == "run_rounds" and call.values.get("executor") == "local":
+            from mdclaw.rounds.driver import local_resources
+            from mdclaw.rounds.scheme import read_scheme
+
+            values = call.values
+            try:
+                scheme = read_scheme(values["job_dir"], values["scheme_id"])
+                values.update(local_resources(scheme, values["platform"], values["device_index"]))
+            except (RoundsError, TypeError, ValueError) as exc:
+                out["error"] = create_validation_error(
+                    field_name, f"Cannot resolve local round resources: {exc}", code="script_arguments_invalid")
+                out["error"]["next_action"] = (
+                    "Check the job and scheme with inspect_rounds. Use a valid scheme with stage_args "
+                    "recorded as a JSON object before resubmitting run_rounds.")
+                break
+    out["requests_gpu"] = None if out["error"] else bool(script.platforms & {"cuda", "opencl"})
+    batches = [c for c in script.resource_commands if c.tool == "run_segment_batch"]
+    if batches and (not linked or mps_members is None):
+        out["error"] = create_validation_error(
+            field_name, "An ordered segment grant requires submit_mps_job and batch_node_ids.",
+            code="rounds_batch_invalid")
+        return out
+    if mps_members is not None and not out["error"]:
         out["error"] = _mps_preflight(script, job_dir, mps_members, field_name)
         if out["error"]:
             return out
-    elif script.unresolved_shell or (not gpu_allocated and not out["requests_gpu"]
-                                     and any(c.platform_unresolved for c in script.shell_commands)):
-        from mdclaw._common import create_validation_error
-
-        out["error"] = create_validation_error(
-            field_name, "Cannot verify the effective MDClaw command or platform.",
-            expected="a supported invocation with an explicit platform or allocation",
-            hints=["Use a literal MDClaw command with simple shell setup."] if script.unresolved_shell else
-                  ["Use a literal platform in the command or its JSON input, or request --gpus or --gres."],
-            code="script_arguments_invalid")
+    # Explicitly split devices remain invalid even if the scheme is missing.
+    out["error"] = multi_gpu_preflight(script) or out["error"]
+    if out["error"]:
         return out
-    multi_gpu = multi_gpu_preflight(script)
-    if multi_gpu:
-        out["error"] = multi_gpu
-        return out
+    stages = None
+    if batches and linked:
+        try:
+            stages = _batch_stages(batches[0], job_dir, members, nodes)
+        except (RoundsError, TypeError, ValueError) as exc:
+            out["error"] = create_validation_error(
+                field_name, f"Cannot resolve the batch stage: {exc}", code="rounds_batch_invalid")
+            return out
+    out["execution"] = execution_source(command, script.all_commands + (stages or []))
     if not linked:
         return out
-    for member in members:
-        report = stage_condition_preflight(script, job_dir, member, time_limit)
-        out["condition_preflight"] = report
-        if report.get("status") == "failed":
-            out["error"] = report
-            return out
-        if report.get("status") == "skipped":
-            warning = ("Production condition preflight skipped: " + report["reason"]
-                       + "; runtime validation remains required.")
-            if warning not in out["warnings"]:
-                out["warnings"].append(warning)
+    report = _task_conditions(script, stages, job_dir, members, time_limit)
+    out["condition_preflight"] = report
+    if report.get("status") == "failed":
+        out["error"] = report
+    elif report.get("status") == "skipped":
+        out["warnings"].append("Production condition preflight skipped: " + report["reason"]
+                               + "; runtime validation remains required.")
     return out
+
+
+def _task_conditions(script, stages, job_dir, members, time_limit):
+    """One condition check per member, one wall-time budget per worker."""
+    from mdclaw.slurm.script_check import ScriptCheck
+
+    if not stages:
+        return stage_condition_preflight(script, job_dir, members[0], time_limit)
+    calls = dict(zip(members, stages))
+    reports = {}
+    for member, stage in calls.items():
+        report = stage_condition_preflight(ScriptCheck([stage]), job_dir, member)
+        if report.get("status") == "failed":
+            return report
+        reports[member] = report
+    status = next((r["status"] for r in reports.values() if r["status"] != "checked"), "checked")
+    summary = {"status": status, "tool": stages[0].tool, "member_conditions": reports}
+    if time_limit and stages[0].tool == "run_production":
+        return _with_budget(summary, calls, job_dir, time_limit)
+    return summary

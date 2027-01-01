@@ -15,6 +15,11 @@ from tests.test_execution_reservations import _local  # noqa: F401
 allocation = submission.allocation
 
 
+def _segment(job, **kwargs):
+    return _node.create_node(job, "prod", _metadata={"scheme": {"role": "segment", "scheme_id": "rep"}},
+                             **kwargs)["node_id"]
+
+
 def _submit(job, members, **kwargs):
     task = dict(command=submission._batch(job, members), job_dir=job, node_id=members[0], batch_node_ids=members)
     return mps.submit_mps_job(tasks=[task], output_dir=job, **kwargs)
@@ -45,7 +50,7 @@ def test_distinct_and_shared_prerequisites_are_joined_once(allocation, reverse, 
     for sid in ("41", "41", "42"):
         parent = _node.create_node(job, "eq")["node_id"]
         assert not node_sync._stamp_slurm_on_node(job, parent, sid, script_file="s", stdout_log="o", stderr_log="e")
-        members.append(_node.create_node(job, "prod", parent_node_ids=[parent])["node_id"])
+        members.append(_segment(job, parent_node_ids=[parent]))
     slurm.queue = "41|RUNNING|41\n42|PENDING|42\n"
     if reverse:
         members.reverse()
@@ -147,7 +152,7 @@ def test_follower_job_is_a_prerequisite_of_the_whole_allocation(allocation, reve
     job, ids, slurm = allocation
     parent = _node.create_node(job, "eq")["node_id"]
     assert not node_sync._stamp_slurm_on_node(job, parent, "41", script_file="s", stdout_log="o", stderr_log="e")
-    follower = _node.create_node(job, "prod", dependency_node_ids=[parent])["node_id"]
+    follower = _segment(job, dependency_node_ids=[parent])
     slurm.queue = "41|RUNNING|41\n"
     batches = [[ids[0], follower], ids[1:]]
     if reverse:
@@ -168,7 +173,7 @@ def test_allocation_waits_for_every_parent(allocation, layout, reverse, dependen
     for sid in ("41", "42"):
         parent = _node.create_node(job, "eq")["node_id"]
         assert not node_sync._stamp_slurm_on_node(job, parent, sid, script_file="s", stdout_log="o", stderr_log="e")
-        members.append(_node.create_node(job, "prod", parent_node_ids=[parent])["node_id"])
+        members.append(_segment(job, parent_node_ids=[parent]))
     slurm.queue = "41|RUNNING|41\n42|RUNNING|42\n"
     if reverse:
         members.reverse()
@@ -197,7 +202,7 @@ def test_or_with_every_alternative_waiting_for_the_parent(allocation):
     job, _, slurm = allocation
     parent = _node.create_node(job, "eq")["node_id"]
     assert not node_sync._stamp_slurm_on_node(job, parent, "41", script_file="s", stdout_log="o", stderr_log="e")
-    members = [_node.create_node(job, "prod", parent_node_ids=[parent])["node_id"] for _ in range(2)]
+    members = [_segment(job, parent_node_ids=[parent]) for _ in range(2)]
     slurm.queue = "41|RUNNING|41\n"
     spec = "afterok:41?afterany:41"
     result = _submit(job, members, dependency=spec)

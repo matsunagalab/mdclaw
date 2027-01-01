@@ -1,5 +1,7 @@
 """MPS checks each execution independently of lines mentioning the executable."""
 
+from pathlib import Path
+
 import pytest
 
 from mdclaw import _node
@@ -27,6 +29,8 @@ def _submit(allocation, command, *, refusal=None, members=None):
     if refusal:
         assert not result["success"] and not slurm.scripts, result
         assert result["code"] == refusal, result
+        if refusal == "script_arguments_invalid":
+            assert result["next_action"] and not list(Path(job).glob("*.sbatch"))
         assert [_node.read_node(job, nid) for nid in ids] == before
     else:
         assert result["success"], result
@@ -56,8 +60,7 @@ def test_mps_ignores_non_executable_mentions(allocation, template):
     job, ids, _ = allocation
     cmd = _command(job, ids[0])
     result = _submit(allocation, template.replace("CMD", cmd).replace("ARGS", cmd.split(" ", 1)[1]))
-    if "CMD" in template.splitlines():
-        assert result["condition_preflight"][0]["status"] == "checked"
+    assert result["condition_preflight"][0]["status"] == "checked"
 
 
 @pytest.mark.parametrize("before", [True, False])
@@ -79,9 +82,14 @@ def test_mps_checks_each_command_on_one_line(allocation, before, variant, refusa
         "multi-device": good + " --device-index 0,1",
     }[variant]
     first, second = (other, good) if before else (good, other)
-    result = _submit(allocation, f'if test -n "$FLAG"; then {first}; else {second}; fi', refusal=refusal)
+    _submit(allocation, f'if test -n "$FLAG"; then {first}; else {second}; fi',
+            refusal="script_arguments_invalid")
+    # Check the same CLI in isolation, without relying on which branch runs.
+    if variant in ("unknown", "wrong-node"):
+        refusal = "script_arguments_invalid"
+    result = _submit(allocation, other, refusal=refusal)
     if refusal is None:
-        assert result["condition_preflight"][0]["status"] == "skipped"
+        assert result["condition_preflight"][0]["status"] == "checked"
 
 
 @pytest.mark.parametrize("template,refusal", [

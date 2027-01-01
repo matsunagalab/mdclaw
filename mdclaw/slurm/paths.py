@@ -18,6 +18,7 @@ from __future__ import annotations
 import os
 import re
 import shlex
+import stat
 from pathlib import Path
 from typing import Iterable, Optional
 
@@ -89,10 +90,39 @@ def unshared_reason(path, *, table: Optional[list[tuple[str, str]]] = None) -> O
     return None
 
 
-def command_path_arguments(command: str) -> list[tuple[str, str]]:
+def execution_source(source, commands):
+    """Keep effective CLI paths paired with the original validated payload."""
+    from mdclaw.slurm.execution import Execution, PayloadKind
+    from mdclaw.slurm.script_check import ManualScript
+
+    paths = {}
+    kind = PayloadKind.STRUCTURED
+    if isinstance(source, ManualScript):
+        kind = source.kind
+        # Check wrapper files separately from the CLI's effective options.
+        for tokens in [*source.external, *(prefix for _, prefix, _ in source.calls)]:
+            for flag, value in path_options(tokens):
+                if value and not _UNEXPANDED.search(value):
+                    paths[flag, os.path.expanduser(value)] = None
+        source = source.text
+    for check in commands:
+        if check.log_file:
+            paths["--log-file", check.log_file] = None
+        for key, value in check.values.items():
+            flag = "--" + key.replace("_", "-")
+            if _PATH_FLAG.fullmatch(flag) and flag not in _NOT_PATH_FLAGS and isinstance(value, (str, Path)) and value:
+                paths[flag, str(value)] = None
+    return Execution(source, tuple(paths), kind)
+
+
+def command_path_arguments(command) -> list[tuple[str, str | Path]]:
     """``(flag, value)`` of every ``--*-dir`` / ``--*-file`` argument in a
     command or script, quotes removed (``--job-dir '/data1/x'`` is the path
     ``/data1/x``, not ``'/data1/x'``)."""
+    from mdclaw.slurm.execution import Execution
+
+    if isinstance(command, Execution):
+        return [(flag, Path(value)) for flag, value in command.paths]
     found: list[tuple[str, str]] = []
     for raw in (command or "").replace("\\\n", " ").splitlines():
         line = raw.strip()
@@ -102,18 +132,54 @@ def command_path_arguments(command: str) -> list[tuple[str, str]]:
             tokens = shlex.split(line, comments=True)
         except ValueError:
             tokens = [t.strip("'\"") for t in line.split()]
-        for i, token in enumerate(tokens):
-            head, eq, value = token.partition("=")
-            if eq and _PATH_FLAG.match(head) and head not in _NOT_PATH_FLAGS:
-                found.append((head, value))
-            elif (_PATH_FLAG.match(token) and token not in _NOT_PATH_FLAGS and i + 1 < len(tokens)
-                  and not tokens[i + 1].startswith("-")):
-                found.append((token, tokens[i + 1]))
+        found.extend(path_options(tokens))
     return found
+
+
+def path_options(tokens):
+    for i, token in enumerate(tokens):
+        head, eq, value = token.partition("=")
+        if eq and _PATH_FLAG.match(head) and head not in _NOT_PATH_FLAGS:
+            yield head, value
+        elif (_PATH_FLAG.match(token) and token not in _NOT_PATH_FLAGS and i + 1 < len(tokens)
+              and not tokens[i + 1].startswith("-")):
+            yield token, tokens[i + 1]
+
+
+def legacy_external_paths(argv: tuple[str, ...]) -> tuple[tuple[str, str], ...]:
+    """Compatibility only. A standalone -- ends the old path option prefix."""
+    prefix = argv[:argv.index("--")] if "--" in argv else argv
+    return tuple((flag, path) for flag, path in path_options(prefix) if path)
+
+
+def declared_external_paths(paths) -> tuple[str, ...]:
+    """Freeze existing shared inputs at their literal location for same-path binds."""
+    if not isinstance(paths, list):
+        raise ValueError("Supply paths as a list of existing files and directories.")
+    result = {}
+    for i, name in enumerate(paths):
+        field = f"paths[{i}]"
+        if not isinstance(name, str) or not name or "\0" in name:
+            raise ValueError(f"Use a nonempty path string without NUL bytes for {field}.")
+        try:
+            name.encode("utf-8")
+            mode = os.stat(name).st_mode
+            path = os.path.abspath(name)
+            resolved = os.path.realpath(name, strict=True)
+        except (OSError, UnicodeError) as exc:
+            raise ValueError(f"Check {field} on the submission host ({exc}).") from exc
+        if path != resolved or not (stat.S_ISREG(mode) or stat.S_ISDIR(mode)):
+            raise ValueError(f"Use the real path of a regular file or directory for {field} and in argv.")
+        if path in result:
+            raise ValueError(f"Remove the duplicate declaration at {field}.")
+        result[path] = None
+    return tuple(result)
 
 
 def literal_path(value: str) -> Optional[Path]:
     """The absolute path a value names, or None when the shell decides it."""
+    if isinstance(value, Path):
+        return value.absolute()
     if not value or _UNEXPANDED.search(value):
         return None
     return Path(os.path.abspath(os.path.expanduser(value)))
@@ -134,21 +200,27 @@ def bind_source(entry: str) -> str:
     return str(entry).split(":", 1)[0]
 
 
-def check_paths(items: Iterable[tuple[str, str, bool]]) -> Optional[dict]:
+def check_paths(items: Iterable[tuple[str, str, bool]], *, on_error=None) -> Optional[dict]:
     """The ``submission_path_not_shared`` refusal for the first path a compute
     node cannot see. ``items``: ``(role, path, must_exist)``."""
     from mdclaw._common import create_validation_error
 
     table = None if local_paths_allowed() else mount_table()
-    for role, raw, must_exist in items:
+    for item in items:
+        role, raw, must_exist = item
         if raw is None:
             continue
+        if "\0" in str(raw):
+            error = create_validation_error(role, "Remove the NUL byte from this path.", code="script_arguments_invalid")
+            return on_error(item, error) if on_error else error
         path = Path(os.path.abspath(os.path.expanduser(str(raw))))
-        reason = None
-        if must_exist and not path.exists():
-            reason = f"{path} does not exist on this host"
-        else:
-            reason = unshared_reason(path, table=table)
+        try:
+            if must_exist and not path.exists():
+                reason = f"{path} does not exist on this host"
+            else:
+                reason = unshared_reason(path, table=table)
+        except OSError as exc:
+            reason = f"Cannot inspect the path on this host ({exc})"
         if reason is None:
             continue
         fix = _path_fix(role, path)
@@ -162,7 +234,7 @@ def check_paths(items: Iterable[tuple[str, str, bool]]) -> Optional[dict]:
             context_extra={"path": str(path), "role": role, "reason": reason},
         )
         error["next_action"] = fix
-        return error
+        return on_error(item, error) if on_error else error
     return None
 
 
@@ -170,11 +242,10 @@ def _path_fix(role: str, path: Path) -> str:
     if role == "output_dir":
         return "Resubmit with --output-dir set to a directory on shared storage (the job directory works)"
     if role == "working directory":
-        return ("cd to the study directory (on shared storage) and run submit_job from there; "
+        return ("cd to the study directory (on shared storage) and retry the submission from there; "
                 ".mdclaw_cluster.json is read from the working directory")
     if role == "job_dir":
         return ("The job directory itself must live on shared storage: check the path for a typo; if the "
                 "DAG really lives on this host's local or memory filesystem, rebuild it under the shared "
                 "study directory")
-    return (f"Change {role} in --script to a path on shared storage (or drop it: in node mode the "
-            "tool writes into the node's own directory)")
+    return f"Change {role} in the submitted command to a path on shared storage."

@@ -10,7 +10,6 @@ Reference platform.
 """
 
 import json
-import shlex
 import shutil
 
 import pytest
@@ -74,9 +73,10 @@ def _mps_driver(jd, scheme_id):
                    slurm_output_dir=None)
 
 
-def _batch_stage_args(command):
-    parts = shlex.split(command)
-    return json.loads(parts[parts.index("--stage-args") + 1])
+def _stage_args(command):
+    parts = command.argv
+    flag = "--stage-args" if parts[1] == "run_segment_batch" else "--json-input"
+    return json.loads(parts[parts.index(flag) + 1])
 
 
 def _assert_segment_ran_at(jd, node_id, temperature):
@@ -129,8 +129,8 @@ def test_310_start_pins_the_scheme_and_every_segment_runs_there(tmp_path, period
     # MPS tasks carry the same explicit value (and the Slurm preflight can check it)
     driver = _mps_driver(jd, "rep")
     pending = segment_node_id("rep", 3, 1)
-    assert "--temperature-kelvin 310.0" in driver._segment_command(pending)
-    assert _batch_stage_args(driver._batch_command([pending]))["temperature_kelvin"] == pytest.approx(310.0)
+    assert _stage_args(driver._segment_command(pending))["temperature_kelvin"] == 310.0
+    assert _stage_args(driver._batch_command([pending]))["temperature_kelvin"] == pytest.approx(310.0)
 
 
 def test_start_nodes_at_different_temperatures_are_refused(tmp_path, periodic_triple):  # noqa: F811
@@ -215,7 +215,7 @@ def test_scheme_recorded_before_the_pin_keeps_running_at_300(tmp_path, periodic_
     for w in (1, 2):
         _assert_segment_ran_at(jd, segment_node_id("rep", 1, w), 300.0)
     driver = _mps_driver(jd, "rep")
-    assert "--temperature-kelvin 300.0" in driver._segment_command(segment_node_id("rep", 2, 1))
+    assert _stage_args(driver._segment_command(segment_node_id("rep", 2, 1)))["temperature_kelvin"] == 300.0
 
     # run_segment_batch by hand with the scheme's bare stage_args runs at the scheme's temperature too
     batch = run_segment_batch(str(jd), [segment_node_id("rep", 2, 1)], stage_args=dict(STAGE_ARGS))
@@ -237,8 +237,8 @@ def test_a_stage_tool_without_a_temperature_gets_no_flag(tmp_path, periodic_trip
     assert setup["success"] is True, setup
     assert setup["segment_temperature_source"] == "not_applicable" and setup["segments_run_at_kelvin"] is None
     driver = _mps_driver(jd, "sst")
-    assert "--temperature-kelvin" not in driver._segment_command(segment_node_id("sst", 1, 1))
-    assert "temperature_kelvin" not in _batch_stage_args(driver._batch_command([segment_node_id("sst", 1, 1)]))
+    assert "temperature_kelvin" not in _stage_args(driver._segment_command(segment_node_id("sst", 1, 1)))
+    assert "temperature_kelvin" not in _stage_args(driver._batch_command([segment_node_id("sst", 1, 1)]))
 
 
 def test_we_resample_refuses_a_basis_at_another_temperature(tmp_path, periodic_triple):  # noqa: F811

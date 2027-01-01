@@ -23,7 +23,6 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import importlib.util
-import inspect
 import json
 import math
 import shlex
@@ -53,6 +52,7 @@ from mdclaw.rounds.scheme import (
     completed_segments,
     policy_node_id,
     read_scheme,
+    recorded_stage_args,
     resolve_tool,
     scheme_next,
     scheme_segment_temperature,
@@ -63,6 +63,7 @@ from mdclaw.rounds.scheme import (
     segment_scheme_metadata,
     segment_seed,
 )
+from mdclaw.slurm.execution import MdclawCommand
 from mdclaw.slurm.states import TERMINAL_STATES as _SLURM_TERMINAL, normalize_state
 
 logger = setup_logger(__name__)
@@ -133,41 +134,6 @@ def _fail_ended_segment(job_dir: str, node_id: str, job_id: str, code: str, mess
         raise RoundsError(code="rounds_job_invalid", message=f"Cannot seal {node_id}: {exc}") from exc
 
 
-def _stage_args_to_flags(stage_args: dict, stage_fn=None) -> list[str]:
-    """CLI flags for a stage tool's keyword arguments (JSON for structures).
-
-    A ``list[str]`` parameter is an argparse ``nargs='+'`` option, so its
-    elements follow the flag one by one; a JSON string there would arrive as a
-    one-element list holding the JSON text. The stage tool's annotations say
-    which lists those are; without them a list of plain strings is taken as one.
-    """
-    from mdclaw._cli import _is_list_of_str
-
-    hints: dict[str, Any] = {}
-    if stage_fn is not None:
-        try:
-            hints = {name: param.annotation
-                     for name, param in inspect.signature(stage_fn).parameters.items()}
-        except (TypeError, ValueError):
-            hints = {}
-    flags: list[str] = []
-    for key, value in (stage_args or {}).items():
-        if value is None:
-            continue
-        flag = "--" + str(key).replace("_", "-")
-        if isinstance(value, bool):
-            flags.extend([flag, "true" if value else "false"])
-        elif isinstance(value, list) and value and (
-                _is_list_of_str(hints[key]) if key in hints
-                else all(isinstance(item, str) for item in value)):
-            flags.extend([flag, *(str(item) for item in value)])
-        elif isinstance(value, (dict, list)):
-            flags.extend([flag, json.dumps(value)])
-        else:
-            flags.extend([flag, str(value)])
-    return flags
-
-
 def _launcher_path() -> Optional[Path]:
     """``bin/mdclaw`` of this checkout / plugin, when it exists."""
     import mdclaw
@@ -175,6 +141,13 @@ def _launcher_path() -> Optional[Path]:
     root = Path(mdclaw.__file__).resolve().parents[1]
     launcher = root / "bin" / "mdclaw"
     return launcher if launcher.is_file() else None
+
+
+def local_resources(scheme, platform, device_index):
+    """Driver options override the local scheme's stage selection."""
+    stage = recorded_stage_args(scheme)
+    return {"platform": platform or stage.get("platform"),
+            "device_index": device_index or stage.get("device_index")}
 
 
 class _Driver:
@@ -526,12 +499,12 @@ class _Driver:
 
     def _run_segment(self, node_id: str) -> dict:
         meta = segment_scheme_metadata(self.job_dir, node_id)
-        kwargs: dict[str, Any] = self._stage_args()
+        from mdclaw.rounds.batch import stage_parameters
+
+        kwargs = stage_parameters(self.stage_fn, self._stage_args())
         kwargs.update(job_dir=self.job_dir, node_id=node_id, random_seed=meta.get("random_seed"))
-        if self.platform:
-            kwargs["platform"] = self.platform
-        if self.device_index:
-            kwargs["device_index"] = self.device_index
+        resources = local_resources(self.scheme, self.platform, self.device_index)
+        kwargs.update({k: v for k, v in resources.items() if v is not None})
         logger.info("rounds: %s <- %s(%s)", node_id, self.scheme["stage_tool"],
                     ", ".join(f"{k}={v!r}" for k, v in kwargs.items() if k not in ("job_dir",)))
         result = self._run_owned(node_id, "segment", self.stage_fn, kwargs)
@@ -555,31 +528,37 @@ class _Driver:
     def _stage_args(self) -> dict[str, Any]:
         """The scheme's stage_args plus the segment temperature (every path
         that runs a segment: in process, per-segment and batch MPS tasks)."""
-        args: dict[str, Any] = dict(self.scheme.get("stage_args") or {})
+        # Unset scheme parameters use the stage default in every executor.
+        args = {k: v for k, v in recorded_stage_args(self.scheme).items() if v is not None}
         if self.segment_temperature is not None:
             args["temperature_kelvin"] = self.segment_temperature
         return args
 
-    def _segment_command(self, node_id: str) -> str:
-        meta = segment_scheme_metadata(self.job_dir, node_id)
+    def _mps_stage_args(self) -> dict[str, Any]:
+        """MPS selects CUDA and assigns the visible device to each slot."""
         args = self._stage_args()
         args.pop("platform", None)
         args.pop("device_index", None)
-        args["random_seed"] = meta.get("random_seed")
-        parts = ["mdclaw", "--job-dir", self.job_dir, "--node-id", node_id, self.scheme["stage_tool"],
-                 *_stage_args_to_flags(args, self.stage_fn), "--platform", "CUDA"]
-        return " ".join(shlex.quote(str(p)) for p in parts)
+        return args
 
-    def _batch_command(self, node_ids: list[str]) -> str:
+    def _segment_command(self, node_id: str) -> MdclawCommand:
+        """Keep lists and option-like string values intact in one JSON argument."""
+        meta = segment_scheme_metadata(self.job_dir, node_id)
+        args = self._mps_stage_args()
+        args.update(random_seed=meta.get("random_seed"), platform="CUDA")
+        return MdclawCommand((
+            "mdclaw", "--job-dir", self.job_dir, "--node-id", node_id, self.scheme["stage_tool"],
+            "--json-input", json.dumps(args),
+        ))
+
+    def _batch_command(self, node_ids: list[str]) -> MdclawCommand:
         """One MPS task running several segments in one process
         (``run_segment_batch``): the start-up is paid once per task."""
-        args = self._stage_args()
-        args.pop("platform", None)
-        args.pop("device_index", None)
-        parts = ["mdclaw", "run_segment_batch", "--job-dir", self.job_dir, "--node-ids", *node_ids,
-                 "--stage-tool", self.scheme["stage_tool"], "--stage-args", json.dumps(args),
-                 "--platform", "CUDA"]
-        return " ".join(shlex.quote(str(p)) for p in parts)
+        return MdclawCommand((
+            "mdclaw", "run_segment_batch", "--job-dir", self.job_dir, "--node-ids", *node_ids,
+            "--stage-tool", self.scheme["stage_tool"], "--stage-args", json.dumps(self._mps_stage_args()),
+            "--platform", "CUDA",
+        ))
 
     def _fail_stranded(self, job_id: str, result: dict) -> None:
         # Left the queue with no record: the packed nodes are
@@ -700,10 +679,13 @@ class _Driver:
                             gpus=self.mps_gpus, time_limit=self.mps_time_limit,
                             output_dir=self.slurm_output_dir, extra_sbatch="--no-requeue")
             if not isinstance(result, dict) or not result.get("success"):
+                result = result if isinstance(result, dict) else {}
+                limit = (result.get("time_budget") or {}).get("recommended_time_limit")
                 raise RoundsError(
                     code="rounds_submit_failed",
                     message=(f"submit_mps_job refused round {round_index} ({len(batch)} segments): "
-                             f"{(result or {}).get('code')}: {(result or {}).get('message') or (result or {}).get('error')}"),
+                             f"{result.get('code')}: {result.get('message') or result.get('error')}"),
+                    retry_args={"mps_time_limit": limit} if limit else None,
                 )
             job_id = str(result["slurm_job_id"])
             leader = batch[0]
@@ -1119,7 +1101,12 @@ def run_rounds(
 
     # Capture the requested limits before applying scheme defaults.
     jd = Path(job_dir).resolve()
-    resume = shlex.join(["mdclaw", "run_rounds", "--job-dir", str(jd), *cli_flags(run_rounds, locals())])
+    requested = locals().copy()
+
+    def resume_command(**overrides):
+        flags = cli_flags(run_rounds, {**requested, **overrides})
+        return shlex.join(["mdclaw", "run_rounds", "--job-dir", str(jd), *flags])
+
     started = time.monotonic()
     driver: Optional[_Driver] = None
     rounds_done = 0
@@ -1223,6 +1210,7 @@ def run_rounds(
         if stopped != "max_aggregate_ns":
             aggregate = aggregate_time(job_dir, scheme, state)
     except RoundsError as exc:
+        resume = resume_command(**exc.retry_args)
         extra: dict[str, Any] = {}
         if isinstance(exc, _ResumeError):
             extra["next_action"] = f"{exc.action} Then resume with {resume}"
@@ -1257,6 +1245,7 @@ def run_rounds(
             **extra,
         )
 
+    resume = resume_command()
     done = None
     if stopped == "policy":
         done = stop_reason or "policy stop"

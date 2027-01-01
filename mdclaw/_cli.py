@@ -771,8 +771,14 @@ def _coerce_value(value, hint):
     inner, _ = _unwrap_optional(hint)
 
     if inner is bool:
-        # Parsed by the boolean CLI arguments, so the value is already bool.
-        return value
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, str):
+            try:
+                return _parse_cli_bool(value)
+            except argparse.ArgumentTypeError as exc:
+                raise ValueError(str(exc)) from exc
+        raise ValueError("expected a boolean")
     if inner is int:
         return int(value)
     if inner is float:
@@ -863,14 +869,21 @@ class _ToolArgumentParser(_CliArgumentParser):
         super().__init__(*args, **kwargs)
 
     def parse_known_args(self, args=None, namespace=None):  # noqa: D102 - argparse hook
+        supplied = set()
         if args is not None:
             completed = []
             for token in args:
                 if token == "--":
                     break
-                completed.append(_complete_flag(token, self._option_string_actions))
+                token = _complete_flag(token, self._option_string_actions)
+                completed.append(token)
+                action = self._option_string_actions.get(token.partition("=")[0])
+                if action is not None:
+                    supplied.add(action.dest)
             args = completed + list(args)[len(completed):]
-        return super().parse_known_args(args, namespace)
+        parsed, extras = super().parse_known_args(args, namespace)
+        parsed._supplied_flags = supplied
+        return parsed, extras
 
 
 def _build_parser(tools: dict[str, dict]) -> argparse.ArgumentParser:
@@ -996,6 +1009,11 @@ def _build_parser(tools: dict[str, dict]) -> argparse.ArgumentParser:
                     if _is_dict_type(spec.inner)
                     else '\'[{"key":"val"}, ...]\''
                 )
+                examples = tool_parameter_example_map(fn).get(spec.name)
+                if examples:
+                    # Use the same machine-readable example as --list-json.
+                    literal = json.dumps(examples[0], ensure_ascii=False, separators=(",", ":"))
+                    example = shlex.quote(literal).replace("%", "%%")
                 sub.add_argument(
                     spec.cli_flag,
                     type=str,
@@ -1418,18 +1436,6 @@ def _node_context_not_applicable_error(tool_name, *, job_dir=None, node_id=None)
     }
 
 
-def _explicit_parameter_names(raw_argv: list[str], specs, json_keys=()) -> set[str]:
-    """Parameters the caller actually passed (flags on the command line or JSON keys)."""
-    names = set(json_keys or ())
-    tokens = list(raw_argv)
-    for spec in specs:
-        negative = f"--no-{spec.name.replace('_', '-')}"
-        if any(token == spec.cli_flag or token.startswith(spec.cli_flag + "=") or token == negative
-               for token in tokens):
-            names.add(spec.name)
-    return names
-
-
 def _attach_receipt(result, *, tool_name: str, node_type, explicit: dict, node_mode: bool):
     """Add the ``applied`` receipt and use its summary as the success message."""
     if not isinstance(result, dict) or result.get("success") is False:
@@ -1451,19 +1457,95 @@ def _attach_receipt(result, *, tool_name: str, node_type, explicit: dict, node_m
     return result
 
 
+class _CliValueError(ValueError):
+    """Carry a structured refusal without printing, exiting, or touching a job."""
+
+    def __init__(self, error: dict):
+        super().__init__(error["message"])
+        self.error = error
+
+
 def _load_json_cli(value: str, field: str):
     try:
         return json.loads(value)
-    except json.JSONDecodeError as e:
-        _json_error_and_exit(
-            create_validation_error(
-                field,
-                f"Invalid JSON: {e.msg}",
-                code="invalid_json_input",
-                actual=value,
-                expected="Valid JSON object or array as required by the argument",
-            )
-        )
+    except (ValueError, RecursionError) as exc:
+        detail = exc.msg if isinstance(exc, json.JSONDecodeError) else str(exc)
+        raise _CliValueError(create_validation_error(
+            field, f"Invalid JSON: {detail}", code="invalid_json_input", actual=value,
+            expected="Valid JSON object or array as required by the argument",
+        )) from exc
+
+
+class _DecodedArguments(NamedTuple):
+    kwargs: dict
+    explicit: set[str]
+    missing: list[str]
+    job_dir: str | None
+    node_id: str | None
+    json_payload: dict | None
+
+
+def _decode_tool_arguments(args: argparse.Namespace, spec_by_name: dict[str, _ParamSpec],
+                           *, requires_node: bool, job_dir_is_data: bool) -> _DecodedArguments:
+    """Resolve an already parsed CLI invocation without running any tool.
+
+    A nonempty final --json-input replaces all tool flags. Keep its original
+    representation for suggested repairs, and leave omitted Python defaults
+    out of kwargs. Global context is separate from the tool flags.
+    """
+    specs = spec_by_name.values()
+    global_job, global_node = args._global_job_dir, args._global_node_id
+    payload = None
+    kwargs = {}
+    if args.json_input:
+        payload = _load_json_cli(args.json_input, "--json-input")
+        if not isinstance(payload, dict):
+            raise _CliValueError(create_validation_error(
+                "--json-input", "must be a JSON object of parameter names to values",
+                code="invalid_json_input", actual=type(payload).__name__, expected="JSON object",
+            ))
+        unknown = sorted(payload.keys() - spec_by_name.keys())
+        if unknown:
+            raise _CliValueError(_unknown_parameter_error(
+                args.tool_name, unknown, spec_by_name, requires_node=requires_node,
+                job_dir=global_job or payload.get("job_dir"), node_id=global_node or payload.get("node_id"),
+            ))
+        explicit = set(payload)
+        for name, value in payload.items():
+            spec = spec_by_name[name]
+            try:
+                kwargs[name] = None if value is None else _coerce_value(value, spec.hint)
+            except (ValueError, TypeError, OverflowError, RecursionError) as exc:
+                raise _CliValueError(create_validation_error(
+                    spec.cli_flag, f"Invalid --json-input value for {name}: {exc}",
+                    code="invalid_json_input", expected=_type_label(spec.hint), actual=str(value),
+                )) from exc
+    else:
+        explicit = args._supplied_flags & spec_by_name.keys()
+        for spec in specs:
+            value = vars(args).get(spec.name)
+            if value is None:
+                continue
+            if _takes_json(spec.hint) and isinstance(value, str):
+                value = _load_json_cli(value, spec.cli_flag)
+            kwargs[spec.name] = value
+
+    # Job data keeps its spelling, even with a separate global --job-dir.
+    for name, value in (("job_dir", global_job), ("node_id", global_node)):
+        if value is not None and name in spec_by_name:
+            explicit.add(name)
+            if kwargs.get(name) is None:
+                kwargs[name] = value
+    job_dir = None if job_dir_is_data else global_job or kwargs.get("job_dir")
+    node_id = global_node or kwargs.get("node_id")
+    if job_dir and "job_dir" in spec_by_name:
+        kwargs["job_dir"] = job_dir
+    if node_id and "node_id" in spec_by_name:
+        kwargs["node_id"] = node_id
+    missing = [spec.cli_flag for spec in specs
+               if kwargs.get(spec.name) is None and spec.default is inspect.Parameter.empty
+               and not spec.optional]
+    return _DecodedArguments(kwargs, explicit, missing, job_dir, node_id, payload)
 
 
 # ---------------------------------------------------------------------------
@@ -2194,79 +2276,18 @@ def main(argv: list[str] | None = None) -> None:
     _global_job_dir = getattr(args, "_global_job_dir", None)
     _global_node_id = getattr(args, "_global_node_id", None)
 
-    # Build kwargs — both paths consume the same _ParamSpec view.
     specs = _tool_param_specs(fn, requires_node=requires_node)
     spec_by_name = {spec.name: spec for spec in specs}
-    missing: list[str] = []
-    if args.json_input:
-        kwargs = _load_json_cli(args.json_input, "--json-input")
-        if not isinstance(kwargs, dict):
-            _json_error_and_exit(create_validation_error(
-                "--json-input", "must be a JSON object of parameter names to values",
-                code="invalid_json_input", actual=type(kwargs).__name__,
-                expected="JSON object",
-            ))
-        json_keys = list(kwargs)
-        unknown = sorted(str(k) for k in kwargs if k not in spec_by_name)
-        if unknown:
-            _json_error_and_exit(_unknown_parameter_error(
-                tool_name, unknown, spec_by_name, requires_node=requires_node,
-                job_dir=_global_job_dir or kwargs.get("job_dir"),
-                node_id=_global_node_id or kwargs.get("node_id"),
-            ))
-        for pname, value in list(kwargs.items()):
-            spec = spec_by_name.get(pname)
-            if spec is None or value is None:
-                continue
-            kwargs[pname] = _coerce_value(value, spec.hint)
-        if _global_job_dir is not None and kwargs.get("job_dir") is None and "job_dir" in spec_by_name:
-            kwargs["job_dir"] = _global_job_dir
-        if _global_node_id is not None and kwargs.get("node_id") is None and "node_id" in spec_by_name:
-            kwargs["node_id"] = _global_node_id
-        missing = [
-            spec.cli_flag
-            for spec in specs
-            if kwargs.get(spec.name) is None
-            and spec.default is inspect.Parameter.empty
-            and not spec.optional
-        ]
-    else:
-        json_keys = []
-        kwargs = {}
-        args_dict = vars(args)
-        # Propagate global --job-dir/--node-id into the per-tool namespace so
-        # that downstream missing-arg checks see them. The subparser declares
-        # its own --job-dir/--node-id when the tool signature has those
-        # parameters, but argparse does not mirror the global flags into the
-        # subparser's namespace automatically.
-        if _global_job_dir is not None and args_dict.get("job_dir") is None:
-            args_dict["job_dir"] = _global_job_dir
-        if _global_node_id is not None and args_dict.get("node_id") is None:
-            args_dict["node_id"] = _global_node_id
-        for spec in specs:
-            value = args_dict.get(spec.name)
-            if value is None:
-                if spec.default is inspect.Parameter.empty and not spec.optional:
-                    missing.append(spec.cli_flag)
-                continue
-            if _takes_json(spec.hint) and isinstance(value, str):
-                value = _load_json_cli(value, spec.cli_flag)
-            kwargs[spec.name] = value
-
-    explicit_kwargs = {
-        name: kwargs.get(name)
-        for name in _explicit_parameter_names(raw_argv, specs, json_keys)
-        if name in spec_by_name
-    }
-
-    # Resolve effective job_dir/node_id: global flags take precedence over
-    # per-tool kwargs (which come from the subparser's --job-dir/--node-id).
-    effective_job_dir = (
-        None
-        if info.get("job_dir_is_data", tool_job_dir_is_data(fn))
-        else _global_job_dir or kwargs.get("job_dir")
-    )
-    effective_node_id = _global_node_id or kwargs.get("node_id")
+    try:
+        decoded = _decode_tool_arguments(
+            args, spec_by_name, requires_node=requires_node,
+            job_dir_is_data=info.get("job_dir_is_data", tool_job_dir_is_data(fn)),
+        )
+    except _CliValueError as exc:
+        _json_error_and_exit(exc.error)
+    kwargs, missing = decoded.kwargs, decoded.missing
+    explicit_kwargs = {name: kwargs.get(name) for name in decoded.explicit}
+    effective_job_dir, effective_node_id = decoded.job_dir, decoded.node_id
     # Use one canonical path for preflight, failure recording, and execution.
     if effective_job_dir:
         effective_job_dir = str(Path(effective_job_dir).resolve())
@@ -2393,11 +2414,9 @@ def main(argv: list[str] | None = None) -> None:
             "recoverable": True,
         })
 
-    # Inject global schema-v3 context when the tool accepts it.
+    # Pass the same canonical path used during node preflight.
     if effective_job_dir and "job_dir" in spec_by_name:
         kwargs["job_dir"] = effective_job_dir
-    if effective_node_id and "node_id" in spec_by_name:
-        kwargs["node_id"] = effective_node_id
 
     # Execute
     started_at = time.monotonic()

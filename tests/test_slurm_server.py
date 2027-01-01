@@ -2791,7 +2791,8 @@ class TestSubmitMpsJob:
             assert str(jds[idx].resolve()) in line
             # The client inside the container reaches the host daemon through
             # the pipe directory, whose name is only known once the job runs.
-            assert ",$CUDA_MPS_PIPE_DIRECTORY " in line
+            # Quote the expansion so a TMPDIR with spaces stays in one bind.
+            assert ',"$CUDA_MPS_PIPE_DIRECTORY" ' in line
         subprocess.run(["bash", "-n", result["script_file"]], check=True)
 
     @patch("mdclaw.slurm._base.check_external_tool", return_value=True)

@@ -226,6 +226,20 @@ def _with_flags(check, changes: dict[str, Any]) -> Optional[list[str]]:
     return check.rewrite_parameters(updates, remove=remove)
 
 
+def scheme_recovery(node, job_dir, node_id, *, time_limit=None):
+    """A segment must be retried through its owner, never replaced by hand."""
+    scheme = (node.get("metadata") or {}).get("scheme") or {}
+    if scheme.get("role") != "segment" or not scheme.get("scheme_id"):
+        return None
+    from mdclaw.rounds.scheme import scheme_next
+
+    inspect = scheme_next(job_dir, scheme["scheme_id"])["inspect_command"]
+    resume = (f"For MPS, resume with run_rounds --executor mps --mps-time-limit {time_limit}."
+              if time_limit else "Use matching stage arguments for all members and resume with run_rounds.")
+    return (f"Check {node_id} with {inspect}. {resume} "
+            "For changed conditions, use setup_rounds with a new scheme ID.")
+
+
 def condition_report(check, job_dir: str, node_id: str) -> dict:
     """``status``: ``checked`` / ``failed`` / ``not_applicable``, with the
     keys compared (``checked_conditions``), left to the runtime check
@@ -319,6 +333,10 @@ def condition_report(check, job_dir: str, node_id: str) -> dict:
     report["blocking_codes"] = blocking
     report["errors"] = errors
     report["message"] = errors[0] if errors else "declared conditions do not match the command"
+    if recovery := scheme_recovery(node, job_dir, node_id):
+        report["next_action"] = recovery
+        report["hints"] = hints
+        return report
     if unreported:
         report["next_action"] = _branch_command(node, job_dir, node_id, declared, replacements, tool)
         hints.append("A node's conditions are fixed when it is created: retire this one and create "
@@ -341,7 +359,7 @@ def condition_report(check, job_dir: str, node_id: str) -> dict:
                 continue
             changes[canonical] = declared[key]
         fixed_argv = _with_flags(check, changes) if changes else None
-        corrected = None
+        verified = None
         if fixed_argv is not None:
             from mdclaw.slurm.script_check import check_command
 
@@ -350,12 +368,16 @@ def condition_report(check, job_dir: str, node_id: str) -> dict:
                 verify, verify_error = predictor(again.values, job_dir, node_id)
                 if not verify_error and validate_declared_conditions(
                         {canonical: declared[key] for key, canonical in checked.items()}, verify)["success"]:
-                    corrected = again.command
-        if corrected:
-            report["corrected_command"] = corrected
-            report["next_action"] = f"Resubmit with --script {shlex.quote(corrected)}"
-            hints.append("Or, if the command is what you meant, retire this node and create one "
-                         "declaring the values the command uses.")
+                    verified = again
+        if verified:
+            corrected = verified.literal_rewrite(verified.argv)
+            if corrected:
+                report["corrected_command"] = corrected
+                report["next_action"] = f"Resubmit with --script {shlex.quote(corrected)}"
+            else:
+                report["next_action"] = (
+                    f"Keep the original launcher and node. Set {json.dumps(changes)} in the effective "
+                    "tool arguments (inside --json-input if supplied) and resubmit the same task.")
         else:
             report["next_action"] = _branch_command(node, job_dir, node_id, declared, {}, tool,
                                                     reason="declared conditions the command cannot meet")

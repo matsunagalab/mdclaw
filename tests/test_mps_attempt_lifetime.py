@@ -118,7 +118,8 @@ def test_group_descriptor_budget_includes_followers(tmp_path, monkeypatch, limit
     tasks, nodes = [], []
     for slot in range(4):
         jd = str(tmp_path / str(slot))
-        ids = [_node.create_node(jd, "prod")["node_id"] for _ in range(8)]
+        ids = [_node.create_node(jd, "prod", _metadata={"scheme": {"role": "segment", "scheme_id": "rep"}})
+               ["node_id"] for _ in range(8)]
         nodes.extend((jd, nid) for nid in ids)
         command = f"mdclaw run_segment_batch --job-dir {jd} --node-ids {' '.join(ids)} --platform CUDA"
         tasks.append(dict(job_dir=jd, node_id=ids[0], batch_node_ids=ids, command=command))

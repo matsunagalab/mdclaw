@@ -13,6 +13,7 @@ nodes the driver retries — never phantoms. Segments a task did not reach stay
 
 from __future__ import annotations
 
+import inspect
 import json
 import os
 from pathlib import Path
@@ -111,6 +112,49 @@ def _batch_temperatures(job_dir: str, members: dict[str, dict], stage_tool: str,
     return temperatures
 
 
+def segment_metadata(node_id, node):
+    """The worker and submitter require the same kind of node for each slot."""
+    meta = (node.get("metadata") or {}).get("scheme")
+    if ((node.get("node_type") or node.get("type")) != "prod"
+            or not isinstance(meta, dict) or meta.get("role") != "segment"):
+        raise RoundsError("rounds_batch_invalid", f"{node_id} is not a production segment of a rounds scheme")
+    return meta
+
+
+def stage_parameters(fn, stage_args):
+    """Decode JSON values once for direct stage calls, as for a CLI invocation."""
+    from mdclaw._cli import _coerce_value, _tool_param_specs
+
+    # The CLI falls back to str for a flag with no type hint. A Python
+    # stage already receives typed data and has no such implicit conversion.
+    annotated = inspect.get_annotations(fn)
+    args = dict(stage_args)
+    try:
+        for spec in _tool_param_specs(fn):
+            if spec.name in annotated and args.get(spec.name) is not None:
+                args[spec.name] = _coerce_value(args[spec.name], spec.hint)
+    except (ValueError, TypeError, OverflowError) as exc:
+        raise RoundsError("rounds_batch_invalid", f"Invalid stage_args: {exc}") from exc
+    return args
+
+
+def segment_kwargs(jd, node_id, meta, stage_args, temperatures, platform, device_index):
+    """Exact kwargs called by a batch worker and inspected before submission."""
+    kwargs: dict[str, Any] = dict(stage_args)
+    kwargs.pop("platform", None)
+    kwargs.pop("device_index", None)
+    kwargs.update(job_dir=jd, node_id=node_id, random_seed=meta.get("random_seed"))
+    if meta.get("scheme_id") in temperatures:
+        kwargs["temperature_kelvin"] = temperatures[meta["scheme_id"]]
+    elif kwargs.get("temperature_kelvin") is None:
+        kwargs.pop("temperature_kelvin", None)
+    if platform:
+        kwargs["platform"] = platform
+    if device_index:
+        kwargs["device_index"] = device_index
+    return kwargs
+
+
 def run_segment_batch(
     job_dir: str,
     node_ids: list[str],
@@ -170,10 +214,7 @@ def run_segment_batch(
             node = _read_node_json(job_dir, node_id)
             if node is None:
                 raise RoundsError(code="rounds_batch_invalid", message=f"{node_id}: no such node in {job_dir}")
-            meta = (node.get("metadata") or {}).get("scheme")
-            if not isinstance(meta, dict) or meta.get("role") != "segment":
-                raise RoundsError(code="rounds_batch_invalid",
-                                  message=f"{node_id} is not a segment of a rounds scheme (metadata.scheme.role)")
+            meta = segment_metadata(node_id, node)
             if node.get("status") in ("pending", "queued", "running"):
                 members[node_id] = meta
         try:
@@ -192,6 +233,7 @@ def run_segment_batch(
     results: list[dict] = []
     counts = {"completed": 0, "failed": 0, "refused": 0, "skipped": 0}
     try:
+        stage_args = stage_parameters(fn, stage_args)
         temperatures = _batch_temperatures(jd, members, stage_tool, fn, stage_args.get("temperature_kelvin"))
     except RoundsError as exc:
         return _error(exc, job_dir=jd, node_ids=node_ids, results=results, **counts,
@@ -207,18 +249,7 @@ def run_segment_batch(
             counts["skipped"] += 1
             continue
         meta = members[node_id]
-        kwargs: dict[str, Any] = dict(stage_args)
-        kwargs.pop("platform", None)
-        kwargs.pop("device_index", None)
-        kwargs.update(job_dir=jd, node_id=node_id, random_seed=meta.get("random_seed"))
-        if meta["scheme_id"] in temperatures:
-            kwargs["temperature_kelvin"] = temperatures[meta["scheme_id"]]
-        elif kwargs.get("temperature_kelvin") is None:
-            kwargs.pop("temperature_kelvin", None)
-        if platform:
-            kwargs["platform"] = platform
-        if device_index:
-            kwargs["device_index"] = device_index
+        kwargs = segment_kwargs(jd, node_id, meta, stage_args, temperatures, platform, device_index)
         logger.info("rounds batch: %s <- %s", node_id, stage_tool)
         try:
             with _node_reservation(jd, node_id, mps_batch=batch):

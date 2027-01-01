@@ -61,7 +61,13 @@ such jobs die with `mdclaw: command not found`. Cancel, run
 
 ## Lost sbatch answer (`slurm_submit_uncertain`)
 
-`submit_job` answered `slurm_submit_uncertain`: sbatch's reply was lost and
+For an external job or array, look for the exact marker from `next_action`
+in `squeue --me -o '%i %k'` and check accounting. Use the Slurm ID if found.
+After client interruption, recover the marker from the saved submission
+script's `#SBATCH --comment` line. There is no DAG reservation. Establish
+that the submission failed before retrying.
+
+For a linked stage, `submit_job` answered `slurm_submit_uncertain`: sbatch's reply was lost and
 Slurm may hold the job. Do not submit the node again (it is refused while the
 reservation stands). Settle it:
 

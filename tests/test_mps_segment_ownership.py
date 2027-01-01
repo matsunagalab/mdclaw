@@ -1,7 +1,6 @@
 """An MPS slot's submission controls all segments dispatched in that task."""
 
 import os
-import shlex
 import subprocess
 import sys
 
@@ -65,7 +64,11 @@ def revoked_batch(tmp_path, periodic_triple, monkeypatch):  # noqa: F811
 def test_revoked_batch_cannot_start_a_later_segment(revoked_batch):
     job, nodes, command = revoked_batch
     before = [read_node(job, nid) for nid in nodes]
-    argv = ["Reference" if arg == "CUDA" else arg for arg in shlex.split(command)[1:]]
+    assert command.argv[:2] == ("mdclaw", "run_segment_batch")
+    argv = list(command.argv[1:])
+    index = argv.index("--platform") + 1
+    assert argv[index] == "CUDA"
+    argv[index] = "Reference"
     worker = subprocess.run([sys.executable, "-m", "mdclaw._cli", *argv], capture_output=True, text=True,
                             env=dict(os.environ, SLURM_JOB_ID="99999"), timeout=60)
     assert [read_node(job, nid) for nid in nodes] == before, worker.stdout

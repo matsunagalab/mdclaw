@@ -4,8 +4,7 @@ Provides tools for submitting, monitoring, and managing SLURM batch jobs.
 These tools are MD-agnostic: they handle job scripts, submission, and log
 retrieval for any workload (MD, structure prediction, analysis, etc.).
 
-The job script content is written by Claude/user following skill instructions;
-these tools only handle the SLURM layer.
+Automatic jobs supply argv. Handwritten payloads use a bounded shell adapter.
 """
 
 from __future__ import annotations
@@ -32,80 +31,46 @@ from mdclaw._common import (
     tail_for_agent,
 )
 
+from mdclaw._tool_meta import tool_parameter_examples
 from mdclaw.slurm import _base
 from mdclaw.slurm.config import validate_container_flags
 from mdclaw.slurm._base import _SUBMITTED_BATCH_JOB_RE
 from mdclaw.slurm.config import container_bind_error, ensure_gpu_passthrough, normalize_partition, resolve_container_runtime, resolve_container_source, uncontained_mdclaw_warning, _get_container_config, _get_policy, _is_partition_allowed, _load_cluster_config, _resolve_job_command, _validate_against_policy, _validate_sbatch_directive_values
 from mdclaw.slurm.node_sync import _clear_slurm_submission_intent, _mark_slurm_submission_uncertain, _reserve_slurm_submission_on_node, _rollback_slurm_stamp_on_node, _stamp_slurm_on_node, _try_scancel_submitted_job, _validate_node_ready_for_slurm_submit, find_marked_job, sbatch_outcome_uncertain, submission_marker
+from mdclaw.slurm.execution import Execution, MdclawCommand, external_execution
+from mdclaw.slurm.preflight import task_advice
 from mdclaw.slurm.sbatch import _generate_array_sbatch_script, _generate_sbatch_script, write_submission_script
 from mdclaw.slurm.tracker import _append_job_record
 
 
-_CONTAINER_RUNTIME_ACTIONS = {
-    "singularity": {"exec", "run", "shell"},
-    "apptainer": {"exec", "run", "shell"},
-    "docker": {"run"},
-}
-_CONTAINER_COMMAND_PREFIXES = {
-    "command", "do", "elif", "else", "env", "exec", "if", "nohup",
-    "srun", "sudo", "then", "time", "until", "while",
-}
+def _external_error(field, reason, *, issue="invalid_external"):
+    error = create_validation_error(field, reason, code="script_arguments_invalid", context_extra={"issue": issue})
+    error["next_action"] = f"Correct {field}. {reason}"
+    return error
 
 
-def _find_container_command(command: str) -> Optional[tuple[str, bool]]:
-    """Return an invoked container command and whether it uses bare ``-nv``."""
-    for line in command.replace("\\\n", " ").splitlines():
-        for segment in re.split(r"(?:&&|\|\||[;&|()])", line):
-            try:
-                tokens = shlex.split(segment, comments=True)
-            except ValueError:
-                continue
-
-            index = 0
-            while index < len(tokens):
-                token = tokens[index]
-                name, separator, _value = token.partition("=")
-                if (
-                    (separator and name.isidentifier())
-                    or token in _CONTAINER_COMMAND_PREFIXES
-                    or token.startswith("-")
-                ):
-                    index += 1
-                    continue
-                break
-            if index >= len(tokens):
-                continue
-
-            runtime = Path(tokens[index]).name
-            actions = _CONTAINER_RUNTIME_ACTIONS.get(runtime)
-            action_index = index + 1
-            while action_index < len(tokens) and tokens[action_index].startswith("-"):
-                action_index += 1
-            if actions and action_index < len(tokens) and tokens[action_index] in actions:
-                action = tokens[action_index]
-                uses_single_hyphen_nv = (
-                    runtime in {"singularity", "apptainer"}
-                    and "-nv" in tokens[index + 1:]
-                )
-                return f"{runtime} {action}", uses_single_hyphen_nv
-
-    return None
+def _authority_error(field):
+    return _external_error(
+        field, "External execution cannot own a DAG node. Keep the original job_dir, node_id, "
+        "stage command and dependencies on the DAG submission. Submit independent work separately.",
+        issue="external_dag_conflict")
 
 
-def _check_container_command(
-    field: str,
-    command: str,
-    *,
-    allow_container_command: bool,
-) -> tuple[Optional[dict], Optional[str]]:
-    """Reject a container runtime in a submitted payload unless explicitly allowed."""
-    detected = _find_container_command(command)
-    if not detected:
-        return None, None
+def _payload(field, command, allow_container_command):
+    """Snapshot handwritten input before checking wrapper policy and CLI."""
+    from mdclaw.slurm.script_check import ManualScript
 
-    offending, uses_single_hyphen_nv = detected
+    if isinstance(command, MdclawCommand):
+        return command, None, None
+    if not isinstance(command, str) or "\0" in command:
+        return None, create_validation_error(field, "Pass a shell script without NUL bytes.",
+                                             code="script_arguments_invalid"), None
+    source = ManualScript(command)
+    if not source.containers:
+        return source, None, None
+    offending, uses_single_hyphen_nv = source.containers[0]
     if not allow_container_command:
-        return create_validation_error(
+        return None, create_validation_error(
             field,
             f"container runtime command '{offending}' is not allowed in the submitted payload",
             expected="a payload command without its own container runtime wrapper",
@@ -119,11 +84,11 @@ def _check_container_command(
         ), None
 
     if uses_single_hyphen_nv:
-        return None, (
+        return source, None, (
             f"Allowed custom container command '{offending}', but it contains '-nv' "
             "(single hyphen); Singularity/Apptainer GPU passthrough uses '--nv'."
         )
-    return None, None
+    return source, None, None
 
 
 def _script_file(script: str) -> Optional[str]:
@@ -135,22 +100,84 @@ def _script_file(script: str) -> Optional[str]:
         return None
 
 
-def submission_paths(command: str, out_dir: Path, job_dirs: list[str]) -> list[tuple[str, object, bool]]:
+def submission_paths(command: str | Execution, out_dir: Path, job_dirs: list[str], *, host=True) -> list[tuple[str, object, bool]]:
     """``(role, path, must_exist)`` of every path the job reads or writes."""
     from mdclaw.slurm.paths import command_path_arguments, literal_path
 
     items: list[tuple[str, object, bool]] = [("output_dir", out_dir, False),
                                              ("working directory", Path.cwd(), True)]
-    items += [("job_dir", jd, True) for jd in job_dirs]
+    items += [("job_dir", jd, True) for jd in job_dirs if jd]
+    external = isinstance(command, Execution) and command.external_argv
+    if external and host and "/" in command.source[0]:
+        items.append(("external.executable", Path(command.source[0]).absolute(), False))
+    if external and command.declared_paths is not None:
+        items.extend((f"external.paths[{i}]", path, True) for i, path in enumerate(command.declared_paths))
+        return items
     for flag, value in command_path_arguments(command):
         path = literal_path(value)
         if path is not None:
-            items.append((flag, path, flag in {"--job-dir", "--study-dir"}))
+            required = flag in {"--job-dir", "--study-dir"} and not external
+            items.append((flag, path, required))
     return items
 
 
+def allocation_gpus(gpus, gres, extra_sbatch, nodes=1, *, environment=None):
+    """Resolve the directive Slurm will actually use, including GRES precedence."""
+    from mdclaw.slurm.shell import validate_environment
+
+    if environment:
+        try:
+            if not isinstance(environment, str) or "\0" in environment:
+                raise ValueError("Invalid setup text")
+            validate_environment(environment)
+        except ValueError as exc:
+            error = create_validation_error("environment", f"Invalid setup: {exc}", code="script_arguments_invalid")
+            error["next_action"] = ("Use one module load, export, or activation command per line in environment. "
+                                    "Put the workload in external, script or the corresponding task field.")
+            return 0, error
+    # Extra options must not replace the target, parent's dependency or allocation.
+    reserved = ("gres", "gpus", "dependency", "array", "wrap", "chdir", "comment", "nodes",
+                "time", "ntasks", "cpus-per-task", "mem", "partition", "account", "qos", "nodelist")
+    options = re.findall(r"""(?:^|[\s'"])(--?[a-zA-Z][\w-]*)""", extra_sbatch or "")
+    families = ("--gpus-", "--tres-", "--cpus-", "--mem-per-", "--ntasks-")
+    if any((opt.startswith(families) or any(key.startswith(opt[2:]) for key in reserved))
+           if opt.startswith("--") else opt[1] in "GdaDNtncpAwq" for opt in options):
+        return 0, create_validation_error(
+            "extra_sbatch", "Use the submission parameters for resources and dependencies. "
+            "Keep the dispatch, working directory and submission marker unchanged.",
+            code="invalid_parameter_value")
+    if gres:
+        # GRES is per node. --gpus, policy and MPS sizing use job totals.
+        gpus = 0
+        for item in gres.split(","):
+            if item.split(":", 1)[0] != "gpu":
+                continue
+            match = re.fullmatch(r"gpu(?::(?:[\w.-]+:)?(\d{1,9}))?", item)
+            if not match:
+                return 0, create_validation_error("gres", "Use gpu, gpu:COUNT or gpu:MODEL:COUNT.",
+                                                  code="invalid_parameter_value")
+            gpus += int(match[1] or 1) * nodes
+    if gpus < 0:
+        return 0, create_validation_error("gpus", "Use a nonnegative GPU count.", code="invalid_parameter_value")
+    return gpus, None
+
+
+def require_gpu(gpus, gres, result):
+    """An explicit GRES wins over --gpus, even when it supplies no GPU."""
+    if gpus:
+        return gpus, None
+    if gres:
+        error = create_validation_error("gres", "This execution requires a positive GPU allocation.",
+                                        code="invalid_parameter_value")
+        error["next_action"] = "Include gpu:1 in --gres or omit --gres and use --gpus 1."
+        return 0, error
+    result["warnings"].append("Auto-set --gpus 1 because the run command requests a GPU platform (CUDA/OpenCL).")
+    return 1, None
+
+
+@tool_parameter_examples(external=[{"executable": "python", "argv": ["-m", "train"], "paths": []}])
 def submit_job(
-    script: str,
+    script: Optional[str] = None,
     job_name: Optional[str] = None,
     partition: Optional[str] = None,
     nodes: int = 1,
@@ -170,13 +197,21 @@ def submit_job(
     job_dir: Optional[str] = None,
     node_id: Optional[str] = None,
     allow_container_command: bool = False,
+    external: Optional[dict] = None,
 ) -> dict:
-    """Submit a job to SLURM via sbatch.
+    """Submit one SLURM job with exactly one of external or script.
 
-    Accepts either a path to an existing script file or a command string.
-    Generates #SBATCH headers and submits the job.
+    Prefer external for a standalone application.
+    For example, mdclaw submit_job --external '{"executable":"python","argv":["-m","train"],"paths":[]}' --gpus 1
+    Use script for a direct MDClaw stage or a fixed shell program.
 
     Args:
+        external: External application as {"executable":"./solver","argv":["a b"],"paths":[]}.
+            Declare all required shared files and directories in paths, or [] for none.
+            Omitting paths selects legacy path inference from options before --.
+            Supply a literal string list with no shell expansion, even for $HOME or *.
+            Set Slurm resources explicitly. Omit script, job_dir and node_id.
+            Use the application itself without a launcher or inline interpreter.
         script: Path to a script file, or a command string to execute.
             Every literal ``mdclaw`` line is parsed by the CLI's own parser
             before sbatch: an argument it would refuse is answered with
@@ -191,7 +226,8 @@ def submit_job(
             of a run_minimization / run_equilibration / run_production node
             do not match what the command will use (same code, with the
             corrected command); see condition_preflight in the result.
-            Lines the shell evaluates are left to the runtime checks.
+            Use direct invocations or simple fixed function calls. Dynamic
+            MDClaw dispatch is refused even with an explicit allocation.
             If the path exists as a file, it is wrapped with SBATCH headers.
             Otherwise, a complete script is generated from the command string.
         job_name: Job name (default: mdclaw_<random>).
@@ -201,7 +237,7 @@ def submit_job(
         ntasks: Number of tasks (default: 1).
         cpus_per_task: CPUs per task (default: 1).
         gpus: Total GPUs for the job via --gpus (default: 0 = no GPU).
-            If left at 0 (and gres is unset) but the run command requests a GPU
+            If left at 0 (and gres is unset) but an MDClaw stage requests a GPU
             OpenMM platform (--platform CUDA/OpenCL), this is auto-set to 1 and
             a warning is emitted, so a CUDA run never lands on a CPU-only node.
         gres: GRES specification (e.g., "gpu:a100:1", "gpu:2"). Overrides
@@ -232,14 +268,14 @@ def submit_job(
         account: SLURM account/project.
         qos: Quality of service.
         extra_sbatch: Additional #SBATCH lines (newline-separated).
-        environment: Shell commands for environment setup (e.g., module loads).
+        environment: One module load, export or activation per line.
             Inserted before the main command. If None, auto-inserts from
             MDCLAW_MODULE_LOADS if set.
         job_dir: Optional path to a schema-v3 job directory. When provided
             together with ``node_id``, the SLURM job ID is stamped on that
             node's ``node.json`` metadata and the node's status is advanced
-            to ``queued``. Stamping failure becomes a warning; sbatch
-            submission is not rolled back.
+            to ``queued``. On stamping failure the submitter attempts to cancel
+            the allocation. Check the warnings and Slurm state before retrying.
         node_id: Optional node ID within ``job_dir`` whose ``node.json``
             receives the SLURM metadata.
         allow_container_command: Permit a deliberate container runtime command
@@ -274,6 +310,11 @@ def submit_job(
         "warnings": [],
     }
 
+    if external is not None and (job_dir is not None or node_id is not None):
+        return {**result, **_authority_error("external")}
+    if (script is None) == (external is None):
+        return {**result, **_external_error("external", "Provide exactly one of script or external.")}
+
     if node_id and not job_dir:
         return {
             **result,
@@ -296,20 +337,25 @@ def submit_job(
 
     if dependency and find_placeholders(dependency):
         return {**result, **placeholder_error("dependency", find_placeholders(dependency))}
-    command = _resolve_job_command(script)
-    container_error, container_message = _check_container_command(
-        "script",
-        command,
-        allow_container_command=allow_container_command,
-    )
-    if container_error:
-        return {**result, **container_error}
-    if container_message:
-        result["message"] = container_message
-        result["warnings"].append(container_message)
-    script_file = _script_file(script)
+    gpus, error = allocation_gpus(gpus, gres, extra_sbatch, nodes, environment=environment)
+    if error:
+        return {**result, **error}
+    script_file = _script_file(script) if isinstance(script, str) else None
+    if external is not None:
+        try:
+            command = external_execution(external)
+        except ValueError as exc:
+            return {**result, **_external_error("external", str(exc))}
+    else:
+        command = _resolve_job_command(script_file) if script_file else script
+        command, error, warning = _payload("script", command, allow_container_command)
+        if error:
+            return {**result, **error}
+        if warning:
+            result["message"] = warning
+            result["warnings"].append(warning)
     preflight = submission_preflight(command, job_dir, node_id, time_limit=time_limit,
-                                     dependency=dependency, script_file=script_file, gpu_allocated=bool(gpus or gres))
+                                     dependency=dependency, script_file=script_file)
     if preflight["condition_preflight"] is not None:
         result["condition_preflight"] = preflight["condition_preflight"]
     if preflight["error"]:
@@ -317,6 +363,11 @@ def submit_job(
     result["warnings"].extend(preflight["warnings"])
     if preflight["dependency_added"]:
         result["dependency_added"] = preflight["dependency_added"]
+    if preflight["requests_gpu"]:
+        gpus, error = require_gpu(gpus, gres, result)
+        if error:
+            return {**result, **error}
+    command = preflight["execution"]
     dependency = preflight["dependency"]
     if dependency and not (job_dir and node_id):
         dependency_error = unsatisfiable_without_node(dependency)
@@ -334,10 +385,13 @@ def submit_job(
         job_name = f"mdclaw_{generate_job_id(6)}"
     result["job_name"] = job_name
 
+    config = _load_cluster_config()
+    container = _get_container_config(config)
     out_dir = Path(output_dir) if output_dir else Path.cwd()
     from mdclaw.slurm.paths import check_paths
 
-    path_error = check_paths(submission_paths(command, out_dir, [job_dir] if job_dir else []))
+    path_error = check_paths(submission_paths(command, out_dir, [job_dir],
+                                              host=not container or bool(environment)))
     if path_error:
         return {**result, **path_error}
     ensure_directory(out_dir)
@@ -345,7 +399,6 @@ def submit_job(
     result["output_dir"] = str(out_dir)
 
     # Load policy and apply defaults
-    config = _load_cluster_config()
     policy = _get_policy(config)
     defaults = policy.get("defaults", {})
     partition = normalize_partition(partition, result["warnings"])
@@ -360,16 +413,6 @@ def submit_job(
     if not qos and defaults.get("qos"):
         qos = defaults["qos"]
         result["warnings"].append(f"Using policy default qos: {qos}")
-
-    # Auto-request a GPU when the run command asks for a GPU OpenMM platform
-    # but no GPU resource was specified. Keeps --platform CUDA and --gpus in
-    # sync so a CUDA run never silently lands on a CPU-only node.
-    if gpus == 0 and not gres and preflight["requests_gpu"]:
-        gpus = 1
-        result["warnings"].append(
-            "Auto-set --gpus 1 because the run command requests a GPU platform "
-            "(--platform CUDA/OpenCL). Pass --gpus explicitly or --gres to override."
-        )
 
     # Auto-select partition from cluster config (if still not set)
     if not partition:
@@ -443,7 +486,6 @@ def submit_job(
 
     # Container config — used when environment is not explicitly provided
     # (``command`` was resolved above, before GPU-platform autodetection).
-    container = _get_container_config(config)
     # Same gate the sbatch generator uses: an explicit environment takes
     # precedence over container execution, so there is no container to resolve
     # a source root for.
@@ -472,7 +514,7 @@ def submit_job(
     # lost, the queue says whether the job exists.
     submission_intent_id: Optional[str] = None
     marker: Optional[str] = None
-    if job_dir and node_id:
+    if command.external_argv or (job_dir and node_id):
         submission_intent_id = uuid.uuid4().hex
         marker = submission_marker(submission_intent_id)
 
@@ -590,7 +632,7 @@ def submit_job(
             "partition": partition,
             "gpus": gpus,
             "time_limit": time_limit,
-            "script": script,
+            **command.record(script),
             "script_file": str(script_file),
             "output_dir": str(out_dir),
             "stdout_log": result["stdout_log"],
@@ -602,7 +644,7 @@ def submit_job(
             tracker_record["job_dir"] = str(Path(job_dir).resolve())
         if node_id:
             tracker_record["node_id"] = node_id
-        _append_job_record(tracker_record)
+        result["warnings"].extend(_append_job_record(tracker_record) or [])
 
         result["success"] = True
 
@@ -663,10 +705,12 @@ def _submit_sbatch(script_file: Path, result: dict, timeout: int, intent: Option
         # nothing about whether Slurm already accepted the script.
         if shared and reply.job_id:
             raise
-        if intent and reserved and result.get("code") != "slurm_submit_uncertain":
+        if intent and result.get("code") != "slurm_submit_uncertain":
             _retain_submission(result, reserved, intent, f"{type(exc).__name__}: {exc}")
             if isinstance(exc, OSError):
                 return None
+            # Preserve cancellation semantics and the marker even without a DAG.
+            exc.add_note(result["next_action"])
         raise
 
 
@@ -719,8 +763,12 @@ def _retain_submission(result, reserved, intent, detail):
     """Preserve every task until a worker or check_job confirms its marker."""
     checks = [f"mdclaw check_job --job-dir {shlex.quote(job)} --node-id {shlex.quote(node)}"
               for job, node in reserved]
-    message = (f"{detail}. Slurm may hold the job. All nodes keep their reservations. "
-               f"Check each task before resubmitting. Start with {checks[0]}.")
+    if not checks:
+        checks.append(f"Look up comment {submission_marker(intent)} with squeue --me -o '%i %k' "
+                      "and check accounting before retrying. Do not submit a duplicate.")
+    message = f"{detail}. Slurm may hold the job. {checks[0]}"
+    if reserved:
+        message += " All nodes keep their reservations. Check each task before resubmitting."
     result.update(code="slurm_submit_uncertain", message=message, next_action=checks[0],
                   submission_intent_id=intent, hints=checks)
     result["errors"].append(message)
@@ -736,6 +784,8 @@ def _retain_submission(result, reserved, intent, detail):
 # ---------------------------------------------------------------------------
 
 
+@tool_parameter_examples(tasks=[[{"external": {"executable": "./solver", "argv": ["a b"], "paths": []}},
+                                 {"external": {"executable": "./solver", "argv": ["c"], "paths": []}}]])
 def submit_array_job(
     tasks: list[dict],
     job_name: Optional[str] = None,
@@ -754,14 +804,19 @@ def submit_array_job(
     environment: Optional[str] = None,
     allow_container_command: bool = False,
 ) -> dict:
-    """Submit a SLURM job array where each task maps 1:1 to a DAG node.
+    """Submit a SLURM array of independent external applications or DAG tasks.
 
-    This is the preferred way to fan out N independent workflow nodes
+    Use one form throughout the array. For an external array, for example,
+    mdclaw submit_array_job --tasks '[{"external":{"executable":"./solver","argv":["a b"],"paths":[]}}]' --gpus 1
+    Each external entry has only the external field. Arguments are literal.
+    Specify resources explicitly and track the resulting jobs by Slurm ID.
+
+    For DAG tasks, fan out N independent workflow nodes
     (for example, N production replicates from the same equilibration, or
     N eq nodes from N different systems) as a single sbatch submission with
     ``#SBATCH --array=0-N-1``.
 
-    Each task dict MUST carry:
+    Each DAG task dict MUST carry:
       - ``job_dir`` (str): absolute path to the job directory (schema v3)
       - ``node_id`` (str): the node this array task is responsible for
       - ``command`` (str): the shell command to execute for this task.
@@ -775,30 +830,40 @@ def submit_array_job(
     when that argument is given so the scheduler caps simultaneously-running
     tasks.
 
-    On success, every task's ``node.json`` is stamped with:
+    On success, every DAG task's ``node.json`` is stamped with:
       - ``slurm_job_id`` = ``<parent_id>_<array_task_id>`` (matches
         ``squeue``/``sacct`` child-id form)
       - ``slurm_array_task_id`` (int)
       - standard script_file / stdout_log / stderr_log paths
 
     Args:
-        tasks: Non-empty list of task dicts as described above.
+        tasks: Non-empty list of external objects such as
+            [{"external":{"executable":"./solver","argv":["a b"],"paths":[]}}] or a list
+            of DAG tasks with job_dir, node_id and command. Keep the forms separate.
+            Each external task declares existing shared paths or [] for none.
+            Omitting paths selects legacy option inference for that task.
         job_name: Base job name. SLURM adds ``_<task>`` to child jobs'
             display names (the array "parent" keeps the base name).
         partition: SLURM partition.
-        cpus_per_task, gpus, gres, time_limit, memory: Per-task resources.
-            As in ``submit_job``, if gpus is 0 and gres is unset but any task
-            command requests a GPU OpenMM platform (--platform CUDA/OpenCL),
-            gpus is auto-set to 1 for the whole array with a warning.
+        cpus_per_task: CPUs per task.
+        gpus: GPUs per task. Set explicitly for external tasks. With zero GPUs
+            and no gres, an MDClaw stage requesting CUDA or OpenCL sets one
+            GPU per task for the whole array with a warning.
+        gres: Resource specification per task. Takes precedence over gpus.
+        time_limit: Time limit per task.
+        memory: Memory per node per task.
         max_concurrent: Upper bound on simultaneously-running array tasks
             (maps to ``--array=0-N%M``). Useful when you want to submit
             many tasks but only let K run at once.
         dependency: Job dependency spec (applied to the parent array).
         output_dir: Directory for logs and the generated sbatch script.
             Log files use ``%A_%a`` so each task lands in its own file.
-        account, qos, extra_sbatch, environment: Same as ``submit_job``.
+        account: Slurm account.
+        qos: Slurm quality of service.
+        extra_sbatch: Additional scheduler directives as in submit_job.
+        environment: Explicit environment setup as in submit_job. Overrides the image.
         allow_container_command: Permit deliberate container runtime commands
-            in task payloads. By default they are refused because
+            in command strings only. By default they are refused because
             ``configure_container`` owns the container wrapper and flags.
 
     Returns:
@@ -829,42 +894,12 @@ def submit_array_job(
         "warnings": [],
     }
 
-    if not isinstance(tasks, list) or not tasks:
-        return {
-            **result,
-            **create_validation_error(
-                "tasks",
-                "tasks must be a non-empty list",
-                actual=str(type(tasks).__name__) if not isinstance(tasks, list) else "[]",
-                expected="list[dict] with at least one entry",
-                hints=['Pass e.g. [{"job_dir": "/abs/jd", "node_id": "prod_001", "command": "mdclaw ..."}]'],
-            ),
-        }
-
-    for idx, task in enumerate(tasks):
-        for field in ("job_dir", "node_id", "command"):
-            if not task.get(field):
-                return {
-                    **result,
-                    **create_validation_error(
-                        f"tasks[{idx}].{field}",
-                        f"tasks[{idx}] is missing required field '{field}'",
-                        actual=json.dumps(task, default=str),
-                        expected="dict with keys job_dir, node_id, command",
-                        hints=["Provide all three fields for every task."],
-                    ),
-                }
-        container_error, container_message = _check_container_command(
-            f"tasks[{idx}].command",
-            str(task["command"]),
-            allow_container_command=allow_container_command,
-        )
-        if container_error:
-            return {**result, **container_error}
-        if container_message:
-            scoped_message = f"tasks[{idx}].command: {container_message}"
-            result["message"] = scoped_message
-            result["warnings"].append(scoped_message)
+    gpus, error = allocation_gpus(gpus, gres, extra_sbatch, environment=environment)
+    if error:
+        return {**result, **error}
+    normalized_tasks, invalid = normalize_tasks(tasks, result, allow_container_command)
+    if invalid:
+        return {**result, **invalid}
 
     if not _base.check_external_tool("sbatch"):
         return {**result, **create_tool_not_available_error(
@@ -872,25 +907,22 @@ def submit_array_job(
         )}
 
     # Resolve job_dirs to absolute and check node.json existence
-    normalized_tasks: list[dict] = []
-    task_errors, requests_gpu = preflight_tasks(tasks, result, time_limit=time_limit, dependency=dependency,
-                                               gpu_allocated=bool(gpus or gres))
+    task_errors, requests_gpu = preflight_tasks(normalized_tasks, result, time_limit=time_limit, dependency=dependency)
     if task_errors:
         return {**result, **task_errors}
+    if requests_gpu:
+        gpus, error = require_gpu(gpus, gres, result)
+        if error:
+            return {**result, **error}
     dependency = result.get("dependency", dependency)
-    for task in tasks:
-        normalized_tasks.append({
-            "job_dir": str(Path(task["job_dir"]).resolve()),
-            "node_id": task["node_id"],
-            "command": task["command"],
-        })
-
     if not job_name:
         job_name = f"mdclaw_array_{generate_job_id(6)}"
     result["output_dir"] = None
 
+    config = _load_cluster_config()
+    container = _get_container_config(config)
     out_dir = Path(output_dir) if output_dir else Path.cwd()
-    path_error = tasks_path_error(normalized_tasks, out_dir)
+    path_error = tasks_path_error(normalized_tasks, out_dir, host=not container or bool(environment))
     if path_error:
         return {**result, **path_error}
     ensure_directory(out_dir)
@@ -898,7 +930,6 @@ def submit_array_job(
     result["output_dir"] = str(out_dir)
 
     # Load policy + defaults (same path as submit_job).
-    config = _load_cluster_config()
     policy = _get_policy(config)
     defaults = policy.get("defaults", {})
     partition = normalize_partition(partition, result["warnings"])
@@ -910,17 +941,6 @@ def submit_array_job(
         account = defaults["account"]
     if not qos and defaults.get("qos"):
         qos = defaults["qos"]
-
-    # Auto-request a GPU when any task command asks for a GPU OpenMM platform
-    # but no GPU resource was specified. All array tasks share gpus/gres, so a
-    # single GPU-platform task is enough to flip the whole array to --gpus 1.
-    if gpus == 0 and not gres and requests_gpu:
-        gpus = 1
-        result["warnings"].append(
-            "Auto-set --gpus 1 because at least one task command requests a GPU "
-            "platform (--platform CUDA/OpenCL). Pass --gpus explicitly or --gres "
-            "to override."
-        )
 
     if not partition and config and config.get("partitions"):
         available = [
@@ -983,7 +1003,6 @@ def submit_array_job(
     if directive_error:
         return {**result, **directive_error}
 
-    container = _get_container_config(config)
     # Same gate the sbatch generator uses: an explicit environment takes
     # precedence over container execution, so there is no container to resolve
     # a source root for.
@@ -999,8 +1018,7 @@ def submit_array_job(
         if runtime_error:
             return {**result, **runtime_error}
         ensure_gpu_passthrough(container, gpus, gres, result["warnings"])
-        bind_error = container_bind_error([(t["command"], t["job_dir"]) for t in normalized_tasks],
-                                          container, result["warnings"])
+        bind_error = tasks_bind_error(normalized_tasks, container, result["warnings"], out_dir=out_dir)
         if bind_error:
             return {**result, **bind_error}
     if not result.get("notes"):
@@ -1044,6 +1062,8 @@ def submit_array_job(
 
     submission_intents: list[tuple[str, str, str, str]] = []
     for idx, task in enumerate(normalized_tasks):
+        if not task["batch_node_ids"]:
+            continue
         reserve_error, prior_status = _reserve_slurm_submission_on_node(
             task["job_dir"],
             task["node_id"],
@@ -1093,7 +1113,11 @@ def submit_array_job(
                 "partition": partition,
                 "gpus": gpus,
                 "time_limit": time_limit,
-                "script": task["command"],
+                **task["command"].record(),
+                **({"dependency": dependency} if dependency else {}),
+                "script_file": str(script_file),
+                "stdout_log": task_stdout,
+                "stderr_log": task_stderr,
                 "output_dir": str(out_dir),
                 "parent_job_id": parent_id,
                 "array_task_id": idx,
@@ -1101,44 +1125,45 @@ def submit_array_job(
                 "node_id": task["node_id"],
             })
 
-            _jd, _nid, intent_id, prior_status = submission_intents[idx]
-            stamp_err = _stamp_slurm_on_node(
-                task["job_dir"],
-                task["node_id"],
-                child_job_id,
-                script_file=str(script_file),
-                stdout_log=task_stdout,
-                stderr_log=task_stderr,
-                array_task_id=idx,
-                parent_job_id=parent_id,
-                submission_intent_id=intent_id,
-            )
-            if stamp_err:
-                result["errors"].append(stamp_err)
-                rollback_warning = _try_scancel_submitted_job(parent_id, timeout)
-                if rollback_warning:
-                    result["warnings"].append(rollback_warning)
-                for (
-                    stamped_jd,
-                    stamped_nid,
-                    stamped_job_id,
-                    stamped_prior_status,
-                ) in reversed(stamped_nodes):
-                    node_rollback_warning = _rollback_slurm_stamp_on_node(
+            if task["batch_node_ids"]:
+                _jd, _nid, intent_id, prior_status = submission_intents[idx]
+                stamp_err = _stamp_slurm_on_node(
+                    task["job_dir"],
+                    task["node_id"],
+                    child_job_id,
+                    script_file=str(script_file),
+                    stdout_log=task_stdout,
+                    stderr_log=task_stderr,
+                    array_task_id=idx,
+                    parent_job_id=parent_id,
+                    submission_intent_id=intent_id,
+                )
+                if stamp_err:
+                    result["errors"].append(stamp_err)
+                    rollback_warning = _try_scancel_submitted_job(parent_id, timeout)
+                    if rollback_warning:
+                        result["warnings"].append(rollback_warning)
+                    for (
                         stamped_jd,
                         stamped_nid,
                         stamped_job_id,
                         stamped_prior_status,
-                    )
-                    if node_rollback_warning:
-                        result["warnings"].append(node_rollback_warning)
-                return result
-            stamped_nodes.append((
-                task["job_dir"],
-                task["node_id"],
-                child_job_id,
-                prior_status,
-            ))
+                    ) in reversed(stamped_nodes):
+                        node_rollback_warning = _rollback_slurm_stamp_on_node(
+                            stamped_jd,
+                            stamped_nid,
+                            stamped_job_id,
+                            stamped_prior_status,
+                        )
+                        if node_rollback_warning:
+                            result["warnings"].append(node_rollback_warning)
+                    return result
+                stamped_nodes.append((
+                    task["job_dir"],
+                    task["node_id"],
+                    child_job_id,
+                    prior_status,
+                ))
 
             result["tasks"].append({
                 "array_task_id": idx,
@@ -1150,7 +1175,7 @@ def submit_array_job(
             })
 
         for tracker_record in tracker_records:
-            _append_job_record(tracker_record)
+            result["warnings"].extend(_append_job_record(tracker_record) or [])
 
         # Save parent metadata (useful for check_job_log fallbacks)
         meta_path = out_dir / "job_metadata.json"
@@ -1179,15 +1204,101 @@ def submit_array_job(
     return result
 
 
+def _array_composition_error(external, dag, mps):
+    """Report original slots, before splitting would change task IDs and dependencies."""
+    message = "MPS requires verified CUDA stages." if mps else "External and DAG tasks need separate arrays."
+    error = create_validation_error(
+        "tasks", message, code="mps_task_requires_cuda_platform" if mps else "script_arguments_invalid",
+        context_extra={"issue": "external_mps" if mps else "mixed_array",
+                       "external_indices": external, "dag_indices": dag})
+    action = f"Submit external slots {external} separately with submit_array_job and explicit resources."
+    if dag:
+        target = "submit_mps_job preserving batch_node_ids order" if mps else "a separate submit_array_job"
+        action += (f" Keep DAG slots {dag} in {target} with the original job_dir, node_id and command. "
+                   "Map each original index to its new zero-based slot and preserve dependencies "
+                   "by updating array IDs and task references. Do not resubmit if an index-based "
+                   "dependency cannot be preserved.")
+    error["next_action"] = action
+    return error
+
+
+def _task_forms(tasks, mps):
+    """Classify the whole array before inspecting any path, command or node."""
+    external, dag = [], []
+    for idx, task in enumerate(tasks):
+        field = f"tasks[{idx}]"
+        if "external" in task:
+            if task.keys() & {"job_dir", "node_id", "batch_node_ids", "command"}:
+                return False, _authority_error(field)
+            if len(task) != 1:
+                return False, _external_error(field, "The task must contain only its external object.")
+            external.append(idx)
+        elif all(task.get(key) for key in ("job_dir", "node_id", "command")):
+            dag.append(idx)
+        else:
+            error = create_validation_error(
+                field, "Incomplete task definition.", code="script_arguments_invalid",
+                context_extra={"issue": "invalid_task"})
+            error["next_action"] = (f"Restore {field} in its original form. A DAG task needs job_dir, "
+                                    "node_id and command. An independent task needs its external object.")
+            return False, error
+    if external and (dag or mps):
+        return False, _array_composition_error(external, dag, mps)
+    return bool(external), None
+
+
+def normalize_tasks(tasks, result, allow_container_command, *, mps=False):
+    """Own one snapshot of every task, from validation to registration."""
+    if not isinstance(tasks, list) or not tasks:
+        return [], create_validation_error("tasks", "tasks must be a non-empty list",
+                                           expected="list of task objects")
+    tasks = [dict(t) if isinstance(t, dict) else {} for t in tasks]
+    external, error = _task_forms(tasks, mps)
+    if error:
+        return [], error
+    normalized = []
+    if external:
+        for idx, task in enumerate(tasks):
+            try:
+                command = external_execution(task["external"])
+            except ValueError as exc:
+                return [], _external_error(f"tasks[{idx}].external", str(exc))
+            normalized.append(dict(command=command, job_dir=None, node_id=None, batch_node_ids=[]))
+        return normalized, None
+    for idx, task in enumerate(tasks):
+        node = task["node_id"]
+        members = task.get("batch_node_ids", [node]) if mps else [node]
+        if (not isinstance(members, list) or not members or members[0] != node
+                or not all(isinstance(n, str) and n and Path(n).name == n and n != ".." for n in members)
+                or len(set(members)) != len(members)):
+            return [], create_validation_error(
+                f"tasks[{idx}].batch_node_ids", "Pass unique segment IDs starting with this task's node_id.",
+                code="rounds_batch_invalid")
+        if not isinstance(task["job_dir"], (str, Path)) or "\0" in str(task["job_dir"]):
+            return [], create_validation_error(f"tasks[{idx}].job_dir", "Pass a job directory.",
+                                               code="script_arguments_invalid")
+        normalized.append(dict(job_dir=str(Path(task["job_dir"]).resolve()), node_id=node,
+                               command=task["command"], batch_node_ids=list(members)))
+    for idx, task in enumerate(normalized):
+        task["command"], error, warning = _payload(
+            f"tasks[{idx}].command", task["command"], allow_container_command=allow_container_command)
+        if error:
+            return [], task_advice(error, f"tasks[{idx}].command", task["batch_node_ids"], mps=mps)
+        if warning:
+            result["message"] = f"tasks[{idx}].command: {warning}"
+            result["warnings"].append(result["message"])
+    return normalized, None
+
+
 def preflight_tasks(tasks: list[dict], result: dict, *, time_limit: Optional[str],
-                    dependency: Optional[str], mps: bool = False, gpu_allocated: bool = False
+                    dependency: Optional[str], mps: bool = False
                     ) -> tuple[Optional[dict], bool]:
     """Per-task pre-sbatch checks of an array or MPS submission; the refusal
     of the first task that fails (its message prefixed ``tasks[i]: ``), or
     None, and whether any effective command requests a GPU. On success ``result`` carries each task's ``condition_preflight``
     and, when a queued parent's job was missing from ``dependency``, the
     widened ``dependency`` (one spec holds the whole job)."""
-    from mdclaw.slurm.dependency import dependency_preflight, with_parent_jobs
+    from mdclaw.slurm.dependency import dependency_preflight, unsatisfiable_without_node, with_parent_jobs
     from mdclaw.slurm.preflight import task_preflight
     from mdclaw.slurm.script_check import find_placeholders, placeholder_error
 
@@ -1197,17 +1308,21 @@ def preflight_tasks(tasks: list[dict], result: dict, *, time_limit: Optional[str
     by_dag: dict[str, dict[str, int]] = {}
     views = {}
     for idx, task in enumerate(tasks):
-        jd = Path(task["job_dir"]).resolve()
+        jd = task["job_dir"]
         nid = task["node_id"]
-        members = task.get("batch_node_ids", [nid]) if mps else [nid]
+        members = task["batch_node_ids"]
         for member in members:
             node_error = _validate_node_ready_for_slurm_submit(str(jd), member)
             if node_error:
                 node_error["message"] = f"tasks[{idx}]: {node_error.get('message', '')}"
                 return node_error, False
-            by_dag.setdefault(str(jd), {}).setdefault(member, idx)
-        preflight = task_preflight(str(task["command"]), str(jd), nid, time_limit=time_limit, views=views,
-                                   gpu_allocated=gpu_allocated, mps_members=members if mps else None,
+            if by_dag.setdefault(str(jd), {}).setdefault(member, idx) != idx:
+                return create_validation_error(
+                    f"tasks[{idx}]", "A node cannot occupy multiple task slots in the same submission.",
+                    hints=["Give each task a distinct node and keep each batch member in one slot."],
+                    code="script_arguments_invalid"), False
+        preflight = task_preflight(task["command"], jd, nid, time_limit=time_limit, views=views,
+                                   mps_members=members if mps else None,
                                    field_name=f"tasks[{idx}].command")
         if preflight["condition_preflight"] is not None:
             result.setdefault("condition_preflight", []).append(
@@ -1216,11 +1331,16 @@ def preflight_tasks(tasks: list[dict], result: dict, *, time_limit: Optional[str
             error = dict(preflight["error"])
             error["message"] = f"tasks[{idx}]: {error.get('message') or ''}"
             return error, False
+        task["command"] = preflight["execution"]
         requests_gpu |= preflight["requests_gpu"]
         result["warnings"].extend(f"tasks[{idx}]: {w}" for w in preflight["warnings"])
 
     # sbatch receives one condition. Resolve node identities within each
     # DAG, checking the original condition against all of its members.
+    if not by_dag and dependency:
+        error = unsatisfiable_without_node(dependency)
+        if error:
+            return error, False
     state_cache: dict = {}
     added: list[dict] = []
     for job_dir, indices in by_dag.items():
@@ -1229,7 +1349,11 @@ def preflight_tasks(tasks: list[dict], result: dict, *, time_limit: Optional[str
                                    members=list(indices), task_indices=indices, array=not mps, views=views)
         if dep["error"]:
             error = dep["error"]
-            prefix = f"tasks[{dep['task_index']}]" if "task_index" in dep else "Shared dependency"
+            prefix = "Shared dependency"
+            if "task_index" in dep:
+                idx = dep["task_index"]
+                prefix = f"tasks[{idx}]"
+                task_advice(error, prefix, tasks[idx]["batch_node_ids"], mps=mps)
             error["message"] = f"{prefix}: {error.get('message') or ''}"
             return error, False
         result["warnings"].extend(dep["warnings"])
@@ -1242,18 +1366,40 @@ def preflight_tasks(tasks: list[dict], result: dict, *, time_limit: Optional[str
     return None, requests_gpu
 
 
-def tasks_path_error(tasks: list[dict], out_dir: Path) -> Optional[dict]:
+def _task_path_advice(tasks, idx, error, mps, field="command"):
+    task = tasks[idx]
+    if not task["batch_node_ids"]:
+        error["next_action"] = f"submit_array_job tasks[{idx}].external: " + error["next_action"]
+        return error
+    return task_advice(error, f"tasks[{idx}].{field}", task["batch_node_ids"], mps=mps)
+
+
+def tasks_path_error(tasks: list[dict], out_dir: Path, *, mps=False, host=True) -> Optional[dict]:
     """``submission_path_not_shared`` for the first task path a compute node
     cannot see (output directory, working directory, job directories and
     the commands' path arguments)."""
     from mdclaw.slurm.paths import check_paths
 
-    items: list = []
-    seen: set = set()
-    for task in tasks:
-        for item in submission_paths(str(task["command"]), out_dir, [task["job_dir"]]):
-            key = (item[0], str(item[1]))
-            if key not in seen:
-                seen.add(key)
-                items.append(item)
-    return check_paths(items)
+    owners = {}
+    for idx, task in enumerate(tasks):
+        for item in submission_paths(task["command"], out_dir, [task["job_dir"]], host=host):
+            owners.setdefault(item, idx)
+
+    def advise(item, error):
+        role = item[0]
+        if role in {"output_dir", "working directory"}:
+            return error
+        idx = owners[item]
+        field = "job_dir" if role == "job_dir" else "command"
+        return _task_path_advice(tasks, idx, error, mps, field)
+
+    return check_paths(owners, on_error=advise)
+
+
+def tasks_bind_error(tasks, container, warnings, *, mps=False, out_dir=None):
+    """Keep shared container settings separate from command-specific binds."""
+    def advise(idx, error):
+        return _task_path_advice(tasks, idx, error, mps)
+
+    return container_bind_error([(t["command"], t["job_dir"] or str(out_dir)) for t in tasks], container, warnings,
+                                on_command_error=advise)

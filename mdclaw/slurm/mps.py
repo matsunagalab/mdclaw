@@ -37,7 +37,6 @@ from mdclaw._common import (
 
 from mdclaw.slurm import _base, mps_group
 from mdclaw.slurm.config import (
-    container_bind_error,
     ensure_gpu_passthrough,
     normalize_partition,
     resolve_container_runtime,
@@ -62,9 +61,11 @@ from mdclaw.slurm.node_sync import (
     _try_scancel_submitted_job,
     submission_marker,
 )
+from mdclaw.slurm.execution import render_command
 from mdclaw.slurm.sbatch import _generate_mps_sbatch_script, _mps_task_log_paths, write_submission_script
 from mdclaw.slurm.submit import (
-    _SchedulerReply, _check_container_command, _submit_sbatch, preflight_tasks, tasks_path_error,
+    _SchedulerReply, allocation_gpus, require_gpu, normalize_tasks, _submit_sbatch, preflight_tasks, tasks_path_error,
+    tasks_bind_error,
 )
 from mdclaw.slurm.tracker import _append_job_record
 
@@ -157,8 +158,8 @@ def submit_mps_job(
         gpus: Whole GPUs the job holds (default 1). Tasks are spread over
             them round-robin; at most 16 tasks per GPU are accepted and more
             than 8 draws a warning.
-        gres: GRES form of the GPU request (overrides ``gpus`` in the
-            directive only; ``gpus`` still sets the task distribution).
+        gres: GRES form of the GPU request. Overrides ``gpus`` for both
+            the directive and task distribution. Bare ``gpu`` means one.
         cpus_per_task: CPU cores for the whole job. ``0`` (default) means
             ``cpus_per_sim * len(tasks)``.
         cpus_per_sim: Cores reserved per simulation when ``cpus_per_task`` is
@@ -203,59 +204,16 @@ def submit_mps_job(
         "warnings": [],
     }
 
-    if not isinstance(tasks, list) or not tasks:
-        return {
-            **result,
-            **create_validation_error(
-                "tasks",
-                "tasks must be a non-empty list",
-                actual=str(type(tasks).__name__) if not isinstance(tasks, list) else "[]",
-                expected="list[dict] with at least one entry",
-                hints=['Pass e.g. [{"job_dir": "/abs/jd", "node_id": "prod_001", "command": "mdclaw ... --platform CUDA"}]'],
-            ),
-        }
+    normalized_tasks, invalid = normalize_tasks(tasks, result, allow_container_command, mps=True)
+    if invalid:
+        return {**result, **invalid}
 
-    for idx, task in enumerate(tasks):
-        for field in ("job_dir", "node_id", "command"):
-            if not task.get(field):
-                return {
-                    **result,
-                    **create_validation_error(
-                        f"tasks[{idx}].{field}",
-                        f"tasks[{idx}] is missing required field '{field}'",
-                        actual=json.dumps(task, default=str),
-                        expected="dict with keys job_dir, node_id, command",
-                        hints=["Provide all three fields for every task."],
-                    ),
-                }
-        members = task.get("batch_node_ids", [task["node_id"]])
-        if (not isinstance(members, list) or not members or members[0] != task["node_id"]
-                or not all(isinstance(n, str) and n and Path(n).name == n and n != ".." for n in members)
-                or len(set(members)) != len(members)):
-            return {**result, **create_validation_error(
-                f"tasks[{idx}].batch_node_ids",
-                "Pass an ordered list of segment IDs starting with this task's node_id.",
-                code="rounds_batch_invalid",
-            )}
-        command = str(task["command"])
-        container_error, container_message = _check_container_command(
-            f"tasks[{idx}].command",
-            command,
-            allow_container_command=allow_container_command,
-        )
-        if container_error:
-            return {**result, **container_error}
-        if container_message:
-            scoped_message = f"tasks[{idx}].command: {container_message}"
-            result["message"] = scoped_message
-            result["warnings"].append(scoped_message)
-
-    if gpus < 1:
-        gpus = 1
-        result["warnings"].append(
-            "MPS shares GPUs, so --gpus 0 makes no sense; using --gpus 1."
-        )
-    n_tasks = len(tasks)
+    gpus, error = allocation_gpus(gpus, gres, extra_sbatch, environment=environment)
+    if not error:
+        gpus, error = require_gpu(gpus, gres, result)
+    if error:
+        return {**result, **error}
+    n_tasks = len(normalized_tasks)
     tasks_per_gpu = math.ceil(n_tasks / gpus)
     if tasks_per_gpu > MPS_MAX_TASKS_PER_GPU:
         return {
@@ -288,24 +246,16 @@ def submit_mps_job(
             "sbatch", "SLURM is not installed or not in PATH."
         )}
 
-    normalized_tasks: list[dict] = []
-    task_error, _ = preflight_tasks(tasks, result, time_limit=time_limit, dependency=dependency, mps=True)
+    task_error, _ = preflight_tasks(normalized_tasks, result, time_limit=time_limit, dependency=dependency, mps=True)
     if task_error:
         return {**result, **task_error}
     dependency = result.get("dependency", dependency)
-    for task in tasks:
-        normalized_tasks.append({
-            "job_dir": str(Path(task["job_dir"]).resolve()),
-            "node_id": task["node_id"],
-            "command": str(task["command"]),
-        })
-
     if not job_name:
         job_name = f"mdclaw_mps_{generate_job_id(6)}"
     result["job_name"] = job_name
 
     out_dir = Path(output_dir) if output_dir else Path.cwd()
-    path_error = tasks_path_error(normalized_tasks, out_dir)
+    path_error = tasks_path_error(normalized_tasks, out_dir, mps=True)
     if path_error:
         return {**result, **path_error}
     ensure_directory(out_dir)
@@ -423,8 +373,7 @@ def submit_mps_job(
         if runtime_error:
             return {**result, **runtime_error}
         ensure_gpu_passthrough(container, gpus, gres, result["warnings"])
-        bind_error = container_bind_error([(t["command"], t["job_dir"]) for t in normalized_tasks],
-                                          container, result["warnings"])
+        bind_error = tasks_bind_error(normalized_tasks, container, result["warnings"], mps=True)
         if bind_error:
             return {**result, **bind_error}
     if not result.get("notes"):
@@ -434,8 +383,8 @@ def submit_mps_job(
     if uncontained:
         result.setdefault("warnings", []).append(uncontained)
 
-    slots = [{"job_dir": task["job_dir"], "members": original.get("batch_node_ids", [task["node_id"]])}
-             for task, original in zip(normalized_tasks, tasks)]
+    slots = [{"job_dir": task["job_dir"], "members": task["batch_node_ids"]}
+             for task in normalized_tasks]
     member_count = sum(len(slot["members"]) for slot in slots)
     if not mps_group.has_registration_capacity(member_count):
         return {**result, **create_validation_error(
@@ -525,7 +474,7 @@ def submit_mps_job(
                     "partition": partition,
                     "gpus": gpus,
                     "time_limit": time_limit,
-                    "script": task["command"],
+                    "script": render_command(task["command"]),
                     "script_file": str(script_file),
                     "output_dir": str(out_dir),
                     "parent_job_id": slurm_job_id,

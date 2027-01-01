@@ -27,6 +27,17 @@ def allocation(tmp_path, monkeypatch):
     return jd, ids, slurm
 
 
+def _assert_invalid_script(allocation, submit, *args, **kwargs):
+    """Unsupported shell input must fail before writing or reserving any slot."""
+    job, ids, slurm = allocation
+    before = [_node.read_node(job, nid) for nid in ids]
+    result = submit(*args, **kwargs)
+    assert not result["success"] and not slurm.scripts, result
+    assert result["code"] == "script_arguments_invalid" and result["next_action"], result
+    assert not list(Path(job).glob("*.sbatch"))
+    assert [_node.read_node(job, nid) for nid in ids] == before
+
+
 @pytest.mark.parametrize("kind", ["job", "array", "mps"])
 @pytest.mark.parametrize("arguments,gpu", [
     ("--platform CUDA", True), ("--platform 'CUDA'", True),
@@ -40,13 +51,19 @@ def allocation(tmp_path, monkeypatch):
 def test_effective_platform(allocation, kind, arguments, gpu):
     job, ids, slurm = allocation
     cmd = f"mdclaw --job-dir {job} --node-id {ids[0]} run_production {arguments}"
-    task = {"command": cmd, "job_dir": job, "node_id": ids[0]}
-    if kind == "job":
-        result = submit_job(script=cmd, job_dir=job, node_id=ids[0], output_dir=job)
-    elif kind == "array":
-        result = submit_array_job(tasks=[task], output_dir=job)
-    else:
-        result = submit_mps_job(tasks=[task], output_dir=job)
+
+    def submit(command, **options):
+        if kind == "job":
+            return submit_job(script=command, job_dir=job, node_id=ids[0], output_dir=job, **options)
+        task = {"command": command, "job_dir": job, "node_id": ids[0]}
+        dispatch = submit_array_job if kind == "array" else submit_mps_job
+        return dispatch(tasks=[task], output_dir=job, **options)
+
+    if "$CUDA_VISIBLE_DEVICES" in arguments:
+        _assert_invalid_script(allocation, submit, cmd)
+        _assert_invalid_script(allocation, submit, cmd, gpus=1)
+        cmd = cmd.replace("$CUDA_VISIBLE_DEVICES", "0")
+    result = submit(cmd)
     if kind == "mps" and not gpu:
         assert not slurm.scripts
         assert result["code"] == "mps_task_requires_cuda_platform"
@@ -160,8 +177,12 @@ def test_mps_worker_matches_registration_before_any_execution(allocation, monkey
 def test_shell_syntax_keeps_resource_requests(allocation, suffix):
     job, ids, slurm = allocation
     script = f"mdclaw --job-dir {job} --node-id {ids[0]} run_production --platform CUDA{suffix}"
+    if "$CUDA_VISIBLE_DEVICES" in suffix:
+        _assert_invalid_script(allocation, submit_job, script=script, job_dir=job, node_id=ids[0], output_dir=job)
+        script = script.replace("$CUDA_VISIBLE_DEVICES", "0")
     result = submit_job(script=script, job_dir=job, node_id=ids[0], output_dir=job)
     assert result["success"] and "#SBATCH --gpus=1" in slurm.scripts[0]
+    assert result["condition_preflight"]["status"] == "checked"
 
 
 @pytest.mark.parametrize("damage", ["none", "absent", "missing_index", "invalid", "temporary"])

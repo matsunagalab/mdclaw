@@ -11,13 +11,12 @@ having been swallowed. The parser the CLI builds runs here, before sbatch;
 its message comes back with the corrected command when the fix is
 unambiguous.
 
-Only literal command lines establish a node's conditions. A line with
-shell expressions can supply resource hints without being executed.
+All fixed invocations use the same CLI and node checks. An unresolved
+dispatch cannot establish a resource request or a node grant.
 """
 
 from __future__ import annotations
 
-import argparse
 import contextlib
 import difflib
 import inspect
@@ -30,10 +29,10 @@ from pathlib import Path
 from typing import Any, Optional
 
 from mdclaw._common import create_validation_error
-from mdclaw.slurm.shell import mdclaw_argv, shell_commands
+from mdclaw.slurm.execution import PayloadKind
+from mdclaw.slurm.shell import Expansion, literal_prefix, shell_commands, variable_width
 
 
-_SHELL_EVAL = set("$`;&|<>()")
 _INFORMATIONAL = {"--help", "-h", "--version", "--list", "--list-json", "--workflow"}
 _NUMBER = re.compile(r"^[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?$")
 
@@ -74,22 +73,6 @@ def script_lines(command: str) -> list[str]:
         if line and not line.startswith("#"):
             lines.append(line)
     return lines
-
-
-def literal_mdclaw_tokens(line: str) -> Optional[tuple[list[str], list[str]]]:
-    """``(prefix, argv)`` of a literal ``mdclaw ...`` or ``python -m mdclaw._cli
-    ...`` line, or None for anything the shell would evaluate.
-
-    ``prefix`` is what stands in front of the CLI's own arguments (the
-    executable, and wrapper words or ``NAME=value`` assignments before it), so
-    a corrected command keeps it.
-    """
-    if any(c in line for c in _SHELL_EVAL) or "\n" in line:
-        return None
-    try:
-        return mdclaw_argv(shlex.split(line))
-    except ValueError:
-        return None
 
 
 _TOOLS_CACHE: Optional[dict] = None
@@ -231,8 +214,7 @@ def _suggest(tool: str, group: list[str], tool_flags: set[str]) -> Suggestion:
                 return Suggestion(group, None, False, f"{tool} takes {target} (in {other})", [target])
     if flag == "--time" and values and re.match(r"^\d+(?:-\d+)?:\d", values[0]):
         return Suggestion(group, None, True,
-                          "--time HH:MM:SS is the job's wall time: pass --time-limit to submit_job, "
-                          "not inside --script")
+                          "--time HH:MM:SS is the job's wall time: set --time-limit on the submission")
     for target, stems in _FLAG_STEMS.items():
         if stem not in stems or target not in tool_flags:
             continue
@@ -257,7 +239,7 @@ def _suggest(tool: str, group: list[str], tool_flags: set[str]) -> Suggestion:
                               f"{tool} sets each stage on its own: {' and/or '.join(options)}", options)
     if flag in _SUBMIT_JOB_FLAGS:
         return Suggestion(group, None, True,
-                          f"{flag} is a submit_job option: pass it to submit_job, not inside --script")
+                          f"{flag} is a scheduler option. Remove it from the stage arguments")
     if flag in _CREATE_NODE_FLAGS:
         return Suggestion(group, None, True,
                           f"{flag} belongs to create_node (it fixes the node's parents and conditions); "
@@ -335,7 +317,7 @@ class CommandCheck:
     target_job_dir: Optional[str] = None
     target_node_id: Optional[str] = None
     informational: bool = False
-    platform_unresolved: bool = False
+    log_file: Optional[str] = None
     error: Optional[str] = None           # the parser's own message
     problems: list[str] = field(default_factory=list)
     suggestions: list[Suggestion] = field(default_factory=list)
@@ -376,11 +358,15 @@ class CommandCheck:
     def command(self) -> str:
         return shlex.join([*self.prefix, *self.argv])
 
+    def literal_rewrite(self, argv) -> Optional[str]:
+        """A dynamic launcher cannot be re-quoted as literal CLI words."""
+        if argv is None or not literal_prefix(self.prefix):
+            return None
+        return shlex.join([*self.prefix, *argv])
+
     @property
     def corrected_command(self) -> Optional[str]:
-        if self.corrected_argv is None:
-            return None
-        return shlex.join([*self.prefix, *self.corrected_argv])
+        return self.literal_rewrite(self.corrected_argv)
 
     @property
     def ok(self) -> bool:
@@ -395,13 +381,15 @@ def _argparse_message(text: str) -> str:
     return lines[-1] if lines else "the command line could not be parsed"
 
 
-def _parse_argv(argv: list[str], tool: str, info: dict):
-    """``(namespace, extras, error_message)`` from the CLI's own parser."""
+def _parse_argv(argv: list[str], tool: str | None = None, info: dict | None = None):
+    """Parse global and optional tool arguments with the CLI's own parser."""
     from mdclaw import _cli
 
-    specs = _cli._tool_param_specs(info["fn"], requires_node=bool(info.get("requires_node")))
-    hoisted = _cli._hoist_global_options(argv, {spec.cli_flag for spec in specs})
-    parser = _cli._build_parser({tool: info})
+    hoisted = argv
+    if info is not None:
+        specs = _cli._tool_param_specs(info["fn"], requires_node=bool(info.get("requires_node")))
+        hoisted = _cli._hoist_global_options(argv, {spec.cli_flag for spec in specs})
+    parser = _cli._build_parser({tool: info} if info is not None else {})
     buffer = io.StringIO()
     try:
         with contextlib.redirect_stderr(buffer), contextlib.redirect_stdout(io.StringIO()):
@@ -432,8 +420,7 @@ def _repair_value(argv: list[str], message: str) -> Optional[tuple[list[str], Su
             if argv[i + 1] == value and token.startswith("--") and flag.startswith(token):
                 out = argv[:i] + argv[i + 2:]
                 return out, Suggestion([token, value], None, True,
-                                       f"{token} {value} is the job's wall time: pass --time-limit to "
-                                       "submit_job, not inside --script")
+                                       f"{token} {value} is the job's wall time: set --time-limit on the submission")
         return None
     unit_match = _UNIT_SUFFIX.match(flag[2:])
     if not unit_match:
@@ -454,27 +441,6 @@ def _repair_value(argv: list[str], message: str) -> Optional[tuple[list[str], Su
     return None
 
 
-def _command_values(namespace, info, specs, argv, json_payload):
-    from mdclaw import _cli
-
-    values: dict[str, Any] = {}
-    raw = vars(namespace)
-    for spec in specs:
-        default = None if spec.default is inspect.Parameter.empty else spec.default
-        if json_payload is not None:
-            value = json_payload.get(spec.name, default)
-            if value is not None and spec.name in json_payload:
-                try:
-                    value = _cli._coerce_value(value, spec.hint)
-                except (TypeError, ValueError, json.JSONDecodeError):
-                    pass
-        else:
-            value = raw.get(spec.name, default)
-        values[spec.name] = value
-    explicit = _cli._explicit_parameter_names(argv, specs, list(json_payload or {}))
-    return values, explicit
-
-
 def check_command(line: str, prefix: list[str], argv: list[str], *,
                   job_dir: Optional[str] = None, node_id: Optional[str] = None,
                   _depth: int = 0) -> CommandCheck:
@@ -490,14 +456,25 @@ def check_command(line: str, prefix: list[str], argv: list[str], *,
         if _depth >= 4 or list(candidate) == list(argv):
             return None
         return check_command(line, prefix, candidate, job_dir=job_dir, node_id=node_id, _depth=_depth + 1)
-    if any(a.split("=", 1)[0] in _INFORMATIONAL for a in argv):
+    def query():
+        # The CLI configures logging before it prints a list or workflow.
         check.informational = True
+        namespace, *_ = _parse_argv(argv, tool, tools.get(tool))
+        check.log_file = getattr(namespace, "_log_file", None)
         return check
-    tool = _cli._detect_subcommand(argv)
-    if tool is None:
-        check.informational = True
-        return check
+
     tools = tool_registry()
+    tool = _cli._detect_subcommand(argv)
+    sub = _cli.subcommand_index(argv, _cli.GLOBAL_VALUE_OPTIONS)
+    if (any(a.split("=", 1)[0] in _INFORMATIONAL for a in argv[:sub])
+            or any(a in {"--help", "-h"} for a in argv)):
+        return query()
+    problem = _cli.node_id_value_problem(argv, tools)
+    if problem:
+        check.error = f"--node-id has no value: {problem['reason']}"
+        return check
+    if tool is None:
+        return query()
     if tool not in tools:
         check.tool = tool
         replacement = _cli._RENAMED_TOOLS.get(tool)
@@ -561,42 +538,34 @@ def check_command(line: str, prefix: list[str], argv: list[str], *,
                 check.corrected_argv = again.argv if again.ok else again.corrected_argv
         return check
 
-    json_payload = None
-    if namespace.json_input:
-        try:
-            json_payload = json.loads(namespace.json_input)
-        except json.JSONDecodeError as exc:
-            check.error = f"--json-input is not valid JSON: {exc.msg}"
-            return check
-        if not isinstance(json_payload, dict):
-            check.error = "--json-input must be a JSON object of parameter names to values"
-            return check
-        unknown = sorted(str(k) for k in json_payload if k not in spec_by_name)
-        if unknown:
-            check.error = f"{tool} does not accept: {', '.join(unknown)}"
-            for key in unknown:
-                close = difflib.get_close_matches(key, list(spec_by_name), n=2, cutoff=0.6)
-                if close:
-                    check.problems.append(f"{key!r}: did you mean {' or '.join(repr(c) for c in close)}?")
-            return check
-    check.json_payload = json_payload
-    values, explicit = _command_values(namespace, info, specs, working, json_payload)
-    check.values, check.explicit = values, explicit
-    check.target_job_dir = namespace._global_job_dir or values.get("job_dir")
-    check.target_node_id = namespace._global_node_id or values.get("node_id")
-    if check.target_job_dir:
-        values["job_dir"] = check.target_job_dir
-    if check.target_node_id:
-        values["node_id"] = check.target_node_id
-
-    missing = [spec.cli_flag for spec in specs
-               if values.get(spec.name) is None and spec.default is inspect.Parameter.empty
-               and not spec.optional]
+    requires_node = bool(info.get("requires_node"))
+    try:
+        decoded = _cli._decode_tool_arguments(
+            namespace, spec_by_name, requires_node=requires_node,
+            job_dir_is_data=info.get("job_dir_is_data", _cli.tool_job_dir_is_data(info["fn"])),
+        )
+    except _cli._CliValueError as exc:
+        check.error = str(exc)
+        if exc.error["code"] == "unknown_parameter":
+            check.problems.extend(exc.error["hints"])
+        return check
+    check.log_file = namespace._log_file
+    check.json_payload = decoded.json_payload
+    check.explicit = decoded.explicit
+    check.target_job_dir, check.target_node_id = decoded.job_dir, decoded.node_id
+    if any("\0" in str(x) for x in (decoded.job_dir, decoded.node_id)):
+        check.error = "NUL in job directory or node id"
+        return check
+    # Model what the function receives after Python fills omitted defaults.
+    check.values = {
+        spec.name: decoded.kwargs.get(spec.name, None if spec.default is inspect.Parameter.empty else spec.default)
+        for spec in specs
+    }
+    missing = decoded.missing
     if missing:
         check.problems.append(f"{tool} is missing required arguments: {', '.join(missing)}")
 
     fixed = list(working)
-    requires_node = bool(info.get("requires_node"))
     takes_context = "job_dir" in spec_by_name or "node_id" in spec_by_name
     if requires_node:
         absent = [flag for flag, have in (("--job-dir", check.target_job_dir), ("--node-id", check.target_node_id))
@@ -625,10 +594,12 @@ def check_command(line: str, prefix: list[str], argv: list[str], *,
                                          node_id if check.target_node_id != node_id else None)
                 else:
                     fixed = None
-    elif (namespace._global_job_dir or namespace._global_node_id) and not takes_context:
+    elif (namespace._global_job_dir is not None or namespace._global_node_id is not None) and not takes_context:
         check.problems.append(
             f"{tool} is a standalone helper: --job-dir/--node-id do not apply and the CLI refuses them")
         fixed = _set_context(fixed, None, None, drop=True)
+    elif check.target_node_id and not check.target_job_dir:
+        check.problems.append("--node-id requires --job-dir")
     if check.problems and fixed is not None and not missing:
         again = recheck(fixed)
         if again is not None and again.ok:
@@ -668,57 +639,25 @@ def _set_context(argv: list[str], job_dir: Optional[str], node_id: Optional[str]
 # ---------------------------------------------------------------------------
 
 
-def _shell_resources(line: str, prefix: list[str], argv: list[str]) -> Optional[CommandCheck]:
-    """Read resource selectors without type-checking unrelated shell expressions.
-
-    Only literal commands go through the full parser. This projection cannot
-    authorize a batch or supply a node's condition values. It uses the same
-    tool defaults and whole-payload JSON precedence as a literal command.
-    """
-    from mdclaw import _cli
-
-    tool = _cli._detect_subcommand(argv)
-    info = tool_registry().get(tool)
-    if not info or info.get("contract_error") or any(a in _INFORMATIONAL for a in argv):
-        return None
-    specs = _cli._tool_param_specs(info["fn"], requires_node=bool(info.get("requires_node")))
-    selectors = [s for s in specs if s.name in {"platform", "device_index"}]
-    parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False, exit_on_error=False)
-    for spec in selectors:
-        parser.add_argument(spec.cli_flag, default=argparse.SUPPRESS)
-    parser.add_argument("--json-input")
-    parser.add_argument("--job-dir")
-    parser.add_argument("--node-id")
-    check = CommandCheck(line=line, prefix=prefix, argv=argv, tool=tool, info=info)
-    try:
-        args, _ = parser.parse_known_args(argv)
-        payload = json.loads(args.json_input) if args.json_input else None
-        if payload is not None and not isinstance(payload, dict):
-            raise ValueError("not a JSON object")
-    except (argparse.ArgumentError, ValueError):
-        # An opaque payload could replace every flag, including --platform.
-        if any(s.name == "platform" for s in selectors):
-            check.platform_unresolved = True
-        return check
-    check.target_job_dir = args.job_dir or (payload or {}).get("job_dir")
-    check.target_node_id = args.node_id or (payload or {}).get("node_id")
-    check.json_payload = payload
-    check.values, check.explicit = _command_values(args, info, selectors, argv, payload)
-    platform = str(check.values.get("platform", ""))
-    check.platform_unresolved = "$" in platform or "`" in platform
-    return check
-
-
 @dataclass
 class ScriptCheck:
     commands: list[CommandCheck]
     error: Optional[dict] = None
     shell_commands: list[CommandCheck] = field(default_factory=list)
-    unresolved_shell: bool = False
+    kind: PayloadKind = PayloadKind.STRUCTURED
+    reason: str = ""
+
+    @property
+    def unresolved_shell(self) -> bool:
+        return self.kind is PayloadKind.UNKNOWN
+
+    @property
+    def all_commands(self) -> list[CommandCheck]:
+        return self.commands + self.shell_commands
 
     @property
     def resource_commands(self) -> list[CommandCheck]:
-        return [c for c in self.commands + self.shell_commands if not c.informational]
+        return [c for c in self.all_commands if not c.informational]
 
     @property
     def platforms(self) -> set[str]:
@@ -733,14 +672,8 @@ def _quote_script(command: str) -> str:
 def placeholder_error(field_name: str, found: list[str], *, command: Optional[str] = None,
                       corrected: Optional[str] = None) -> dict:
     listed = ", ".join(repr(p) for p in found)
-    message = (f"{field_name} still holds placeholder text from an example ({listed}); the job would "
-               "pass it to the CLI literally and fail on the compute node")
-    hints = ["Replace each placeholder with the real value: the node's --job-dir and --node-id, the "
-             "tool's own arguments (mdclaw --list-json <tool>) in place of '...', the job id an "
-             "earlier submit_job returned in place of <job>."]
-    if "..." in found or "…" in found:
-        hints.append("'...' stands for the stage tool's arguments; drop it to run with the defaults, "
-                     "or put the arguments the node declares there.")
+    message = f"{field_name} still holds example text ({listed}). Replace it with the intended values."
+    hints = ["Replace each placeholder with the actual value for the indicated field."]
     error = create_validation_error(
         field_name, message,
         expected="literal values only", actual=listed,
@@ -755,7 +688,7 @@ def placeholder_error(field_name: str, found: list[str], *, command: Optional[st
                                 "the parent's submit_job returned, or without --dependency: submit_job adds "
                                 "the afterok on a queued parent's job itself")
     else:
-        error["next_action"] = "Replace the placeholders in --script with real values and resubmit"
+        error["next_action"] = "Replace the placeholders in the submitted command with real values and resubmit"
     return error
 
 
@@ -777,62 +710,99 @@ def _placeholder_fix(command: str, found: list[str], job_dir: Optional[str], nod
             text = text.replace(placeholder, " ").strip()
         else:
             return None
-    text = " ".join(text.split())
+    text = text.strip()
     if find_placeholders(text):
         return None
-    parsed = literal_mdclaw_tokens(text)
-    if parsed is None:
+    checked = check_script(text, job_dir=job_dir, node_id=node_id)
+    if len(checked.commands) != 1 or checked.shell_commands:
         return None
-    again = check_command(text, parsed[0], parsed[1], job_dir=job_dir, node_id=node_id)
+    again = checked.commands[0]
     if again.informational or not again.tool:
         return None
-    return again.command if again.ok else again.corrected_command
+    return again.literal_rewrite(again.argv) if again.ok else again.corrected_command
 
 
-def check_script(command: str, *, job_dir: Optional[str] = None, node_id: Optional[str] = None,
+class ManualScript:
+    """One lexical pass supplies the container guard and the CLI adapter."""
+
+    @staticmethod
+    def possible_cli(entry, argv):
+        """Only the child argv can select a tool. Never inspect preceding data."""
+        from mdclaw._cli_names import (
+            GLOBAL_VALUE_OPTIONS, PREFIX_WORDS, canonical_tool_name, first_tool_option, subcommand_index,
+        )
+
+        pos = subcommand_index(argv, GLOBAL_VALUE_OPTIONS)
+        if variable_width(argv[:pos]):
+            return True
+        if pos is None:
+            return False
+        # The CLI can move a misplaced tool option behind a later tool.
+        # Its value is not itself a tool selector.
+        if first_tool_option(argv, pos) is not None:
+            candidates = argv[pos + 1:]
+        else:
+            candidates = argv[pos:pos + (2 if argv[pos].lower() in PREFIX_WORDS else 1)]
+        return any((entry == "mdclaw" and isinstance(w, Expansion)) or canonical_tool_name(w, tool_registry())
+                   for w in candidates if not w.startswith("-"))
+
+    def __init__(self, text: str):
+        self.text = text
+        self.containers = []
+        self.changes_identity = False
+        self.external = []
+        self.reason = ""
+        self.cli_context = False
+        self.calls = []
+        try:
+            self.calls = shell_commands(self)
+        except ValueError as exc:
+            self.reason = str(exc)
+            self.kind = PayloadKind.UNKNOWN
+        else:
+            self.kind = self._kind()
+
+    def _kind(self):
+        if self.calls:
+            return PayloadKind.MIXED if self.external else PayloadKind.MDCLAW
+        return PayloadKind.EXTERNAL
+
+
+def check_script(command: str | ManualScript, *, job_dir: Optional[str] = None, node_id: Optional[str] = None,
                  field_name: str = "script", script_file: Optional[str] = None) -> ScriptCheck:
-    """Every literal mdclaw line of ``command``, parsed as the CLI would;
-    ``error`` is the refusal for the first line the CLI would reject."""
+    """Feed exact argv from either input adapter to one CLI and context check."""
+    from mdclaw.slurm.execution import MdclawCommand
+
+    if isinstance(command, MdclawCommand):
+        words = command.argv
+        if (len(words) < 2 or words[0] != "mdclaw"
+                or any(type(w) is not str or "\0" in w for w in words)):
+            return ScriptCheck([], create_validation_error(
+                field_name, "Expected mdclaw and a nonempty argument vector without NUL bytes.",
+                code="script_arguments_invalid"))
+        check = check_command("", ["mdclaw"], list(words[1:]), job_dir=job_dir, node_id=node_id)
+        if check.informational:
+            check.error = "An automatic task must specify an executable MDClaw tool."
+        return ScriptCheck([check], None if check.ok else _arguments_error(check, field_name, None, 1))
+
+    source = command if isinstance(command, ManualScript) else ManualScript(command)
+    command = source.text
     found = find_placeholders(command)
     if found:
-        corrected = _placeholder_fix(command, found, job_dir, node_id) if not script_file else None
-        return ScriptCheck([], placeholder_error(field_name, found, command=command, corrected=corrected))
-    result = ScriptCheck([])
-    command = (command or "").replace("\\\n", "")
-    try:
-        invocations = shell_commands(command)
-    except ValueError:
-        result.unresolved_shell = "mdclaw" in command
-        return result
-    # A command can reference a module name assigned elsewhere in this
-    # script. Inspect its entry point even if the variable has another name.
-    may_expand = "mdclaw" in command
-    for invocation in invocations:
-        if not any("mdclaw" in word or (may_expand and "$" in word) for word in invocation.words):
-            continue
-        try:
-            cli = mdclaw_argv(invocation.words)
-        except ValueError:
-            result.unresolved_shell = True
-            continue
-        if cli is None:
-            continue
-        if invocation.indirect:
-            result.unresolved_shell = True
-            continue
-        line = invocation.line
-        if line is None or any(c in _SHELL_EVAL for c in line):
-            hint = _shell_resources(line or shlex.join(invocation.words), *cli)
-            if hint is not None:
-                result.shell_commands.append(hint)
-            elif not any(arg in _INFORMATIONAL for arg in cli[1]):
-                result.unresolved_shell = True
-            continue
-        check = check_command(line, *cli, job_dir=job_dir, node_id=node_id)
-        result.commands.append(check)
-        if not check.ok and not check.informational:
+        corrected = (_placeholder_fix(command, found, job_dir, node_id)
+                     if not script_file and source.cli_context else None)
+        return ScriptCheck([], placeholder_error(field_name, found, command=command, corrected=corrected),
+                           kind=source.kind)
+    if job_dir and node_id and source.changes_identity:
+        return ScriptCheck([], kind=PayloadKind.UNKNOWN,
+                           reason="Keep scheduler identity names and the inherited worker environment intact")
+    result = ScriptCheck([], kind=source.kind, reason=source.reason)
+    for line, prefix, argv in source.calls:
+        check = check_command(line or "", prefix, argv, job_dir=job_dir, node_id=node_id)
+        direct = line is not None
+        (result.commands if direct else result.shell_commands).append(check)
+        if not check.ok and not check.informational and result.error is None:
             result.error = _arguments_error(check, field_name, script_file, len(script_lines(command)))
-            break
     return result
 
 
