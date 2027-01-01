@@ -14,6 +14,22 @@ add the correction and say what it overturns.
 ---
 
 
+## 2027-01-01 — Keep crystal-water sites intact across assembly and XML loading
+
+In a two-copy assembly, an independent water and two alternate oxygen
+positions reused the same residue number. PDB output split the alternatives
+with TER, retaining six waters where mmCIF retained four. Checking all
+identities in each subchain before writing its boundary restored four for
+both SOL and OPC. All 126 assembly comparisons then agreed.
+
+Rigid crystal waters keep their ordinary hydrogen masses when solute
+hydrogens are repartitioned. Sampling the first hydrogen inverted the
+runtime check when water preceded the peptide. The XML contract now
+checks all eligible hydrogen masses and exempts only a constrained OHH
+triangle in a water residue. Small Reference runs with Amber and OpenMM
+topologies agreed in both residue orders and rejected conflicting HMR
+requests. These short runs tested dispatch and mass checks only.
+
 ## 2027-01-01 — Validate container destinations before Slurm reservation
 
 Single and array probes reproduced two conflicting sources for the working

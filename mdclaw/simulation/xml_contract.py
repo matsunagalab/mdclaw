@@ -45,19 +45,33 @@ def _system_has_implicit_solvent_force(system) -> bool:
     return False
 
 
-def _system_hydrogen_mass_amu(system, topology) -> Optional[float]:
-    """Sample the mass of the first hydrogen atom from a System+Topology pair.
+def _hmr_masses(system, topology) -> set[float]:
+    """Measure HMR on hydrogens outside rigid water, independent of atom order."""
+    from itertools import combinations
 
-    Returns ``None`` when the topology has no hydrogen atoms (e.g. heavy-atom-
-    only test stub). HMR systems put ``~4 amu`` on hydrogens; non-HMR systems
-    keep ``~1.008 amu``.
-    """
     from openmm.unit import dalton
-    for atom in topology.atoms():
-        if atom.element is not None and atom.element.symbol == "H":
-            mass = system.getParticleMass(atom.index)
-            return float(mass.value_in_unit(dalton))
-    return None
+
+    from mdclaw.chemistry_constants import is_water_residue
+
+    pairs = None
+    masses = set()
+    for residue in topology.residues():
+        atoms = list(residue.atoms())
+        hydrogens = [a.index for a in atoms if a.element and a.element.symbol == "H"]
+        if not hydrogens:
+            continue
+        if is_water_residue(residue.name, (a.element.symbol if a.element else "" for a in atoms)):
+            oxygen = [a.index for a in atoms if a.element and a.element.symbol == "O"]
+            # HBonds alone leaves the angle flexible. Only the rigid OHH
+            # triangle is exempt, even for an ion box with no other H.
+            if len(oxygen) == 1 and len(hydrogens) == 2:
+                if pairs is None:
+                    pairs = {tuple(sorted(system.getConstraintParameters(i)[:2]))
+                             for i in range(system.getNumConstraints())}
+                if all(pair in pairs for pair in combinations(sorted(oxygen + hydrogens), 2)):
+                    continue
+        masses.update(float(system.getParticleMass(i).value_in_unit(dalton)) for i in hydrogens)
+    return masses
 
 
 class _XMLTopologyInputs:
@@ -184,8 +198,8 @@ def _validate_xml_system_contract(
 
       - ``modern_system_hmr_mismatch`` — runtime ``hmr`` opts in but the
         deserialized System has standard hydrogen masses (or vice
-        versa). Hydrogen mass is sampled from the first H atom in the
-        topology; tolerance 0.05 amu.
+        versa). Rigid water is exempt from repartitioning. All eligible
+        hydrogens must agree on the same side of the 2 amu threshold.
       - ``modern_system_implicit_solvent_unsupported`` — runtime asked
         for implicit GB but the saved System carries no
         ``GBSAOBCForce`` / ``CustomGBForce`` /
@@ -197,25 +211,16 @@ def _validate_xml_system_contract(
     them — rebuilding the topo node is the only way to alter those.
     """
     if hmr_request is not None:
-        actual_amu = _system_hydrogen_mass_amu(system, topology)
-        # 4.0 amu is HMR; 1.008 amu is standard. Use 2.0 amu as a
-        # decision boundary so a small numerical drift on either side
-        # does not flip classification.
-        if actual_amu is not None:
-            actual_is_hmr = actual_amu > 2.0
-            if actual_is_hmr != bool(hmr_request):
-                raise _ModernSystemContractError(
-                    code="modern_system_hmr_mismatch",
-                    message=(
-                        f"run_* requested hmr={bool(hmr_request)} but the "
-                        f"saved system.xml has H={actual_amu:.3f} amu "
-                        f"({'HMR' if actual_is_hmr else 'standard'} mass). "
-                        f"HMR is a build-time decision — rebuild via "
-                        f"build_amber_system(hmr={bool(hmr_request)}) to "
-                        f"bake the matching mass into system.xml, or pass "
-                        f"hmr={not bool(hmr_request)} at run time."
-                    ),
-                )
+        masses = _hmr_masses(system, topology)
+        modes = {mass > 2.0 for mass in masses}
+        if modes and modes != {bool(hmr_request)}:
+            action = ("Rebuild with a consistent HMR setting." if len(modes) > 1 else
+                      f"Rebuild with hmr={bool(hmr_request)} or pass hmr={not bool(hmr_request)} at run time.")
+            raise _ModernSystemContractError(
+                code="modern_system_hmr_mismatch",
+                message=(f"run_* requested hmr={bool(hmr_request)} but system.xml has "
+                         f"hydrogen masses {sorted(masses)} amu outside rigid water. {action}"),
+            )
 
     if implicit_solvent_request is not None and not _system_has_implicit_solvent_force(system):
         raise _ModernSystemContractError(

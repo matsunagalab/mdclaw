@@ -216,22 +216,28 @@ def _write_structure(structure, out_file: Path, *, quality, polymer_scheme=None)
         # A PDB has no label_asym_id. Start a new TER partition if a
         # distinct label would reuse a residue identity within this chain.
         sites = {}
-        for residue in chain:
-            name = residue.name
-            # Labelled ions and waters compete across aliases on PDB input. Their TER
-            # partition must therefore not depend on the residue spelling.
-            identities = [(name, str(residue.seqid))]
-            if labelled_water(residue) or (is_ion_site(residue) and all(a.altloc.strip("\0 ") for a in residue)):
-                identities.append((None, str(residue.seqid)))
-            if any(key in sites and sites[key] != residue.subchain for key in identities):
-                boundaries.add(offset)
+        for span in chain.subchains():
+            # A later alias can reuse a name from a previous subchain.
+            # Place the TER before the entire span so it cannot separate
+            # the alternative positions of one deposited site.
+            start = offset
+            identities = set()
+            for residue in span:
+                name = residue.name
+                seqid = str(residue.seqid)
+                identities.add((name, seqid))
+                if labelled_water(residue) or (is_ion_site(residue) and all(a.altloc.strip("\0 ") for a in residue)):
+                    identities.add((None, seqid))
+                if len(name) == 4 and is_water_residue(name, (a.element.name for a in residue)):
+                    if len(chain.name) > 1:
+                        raise ValueError(f"Water {name} on chain {chain.name} needs mmCIF output.")
+                    extended.update(dict.fromkeys(range(offset, offset + len(residue)), name))
+                offset += len(residue)
+            label = span.subchain_id()
+            if any(key in sites and sites[key] != label for key in identities):
+                boundaries.add(start)
                 sites.clear()
-            sites.update(dict.fromkeys(identities, residue.subchain))
-            if len(name) == 4 and is_water_residue(name, (a.element.name for a in residue)):
-                if len(chain.name) > 1:
-                    raise ValueError(f"Water {name} on chain {chain.name} needs mmCIF output.")
-                extended.update(dict.fromkeys(range(offset, offset + len(residue)), name))
-            offset += len(residue)
+            sites.update(dict.fromkeys(identities, label))
     # Repeated chain identifiers require TER boundaries even after waters.
     names = [chain.name for chain in model]
     structure.write_pdb(str(out_file), ter_ignores_type=len(set(names)) < len(names))
