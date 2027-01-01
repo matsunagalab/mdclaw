@@ -14,6 +14,20 @@ add the correction and say what it overturns.
 ---
 
 
+## 2027-01-01 — Release v0.6.17 with crystal-water retention
+
+This release packages metal-site water retention, the rigid-water HMR
+check, Slurm execution and recovery changes, and per-task container mounts.
+Use `--keep-waters none` to disable retention. Move extra container mounts
+to `bind_paths` as described in [Slurm execution](developer/slurm-execution.md).
+The Pixi lock, recipes and container definitions are unchanged from v0.6.16.
+
+The parent commit 5dc5c49d passed [CI on all three hosts](https://github.com/matsunagalab/mdclaw/actions/runs/53074479462).
+The release checkout passed version checks, the runtime doctor, lint and
+94 deployment-related tests. The tag builds amd64, arm64 and RIKYU images.
+GPU acceptance on the target hardware remains a separate step before
+replacing shared SIFs.
+
 ## 2027-01-01 — Make the wrapper tests portable across coreutils builds
 
 The Ubuntu x86-64 run on 51f6d832 repeated the eight wrapper failures noted
