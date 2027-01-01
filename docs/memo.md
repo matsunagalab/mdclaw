@@ -14,6 +14,18 @@ add the correction and say what it overturns.
 ---
 
 
+## 2027-01-01 — Make the wrapper tests portable across coreutils builds
+
+The Ubuntu x86-64 run on 51f6d832 repeated the eight wrapper failures noted
+at v0.6.16. The tests renamed the system echo executable via symlinks.
+Multi-call binaries dispatch on the invoked name. Using BusyBox for echo
+reproduced the same eight failures locally. A shell recorder now captures
+the arguments passed to each runtime, and routing checks require a successful
+command and a recognized invocation. All 13 wrapper tests passed with both
+echo implementations and with the recorder's executable bit removed from
+a test copy. The deployment, runtime-selection and wrapper suite passed
+all 86 tests. No launcher or CI selection changed.
+
 ## 2027-01-01 — Keep crystal-water sites intact across assembly and XML loading
 
 In a two-copy assembly, an independent water and two alternate oxygen

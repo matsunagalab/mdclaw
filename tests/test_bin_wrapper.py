@@ -27,21 +27,26 @@ def _host_free_env() -> dict[str, str]:
             if not key.startswith(("MDCLAW_", "CLAUDE_PLUGIN_"))}
 
 
+def _stub_runtime(path: Path) -> None:
+    """Record the wrapper's arguments even on hosts with multi-call coreutils."""
+    recorder = REPO_ROOT / "tests/data/record-wrapper-args.sh"
+    if os.access(recorder, os.X_OK):
+        path.symlink_to(recorder)  # Also works on a noexec temporary filesystem.
+    else:
+        # The checkout may be noexec or unpacked without executable bits.
+        shutil.copyfile(recorder, path)
+        path.chmod(0o755)
+
+
 def _run_wrapper(
     tmp_path: Path,
     *,
     user_namespace: bool,
 ) -> subprocess.CompletedProcess:
-    """Run against a system executable with a deterministic simulated uid_map."""
+    """Run with a deterministic simulated uid_map."""
     stub_bin = tmp_path / "bin"
     stub_bin.mkdir()
-    stub = stub_bin / "singularity"
-    echo = shutil.which("echo")
-    if echo is None:
-        pytest.skip("echo is unavailable on this host")
-    # A symlink to a system executable still works when tmp_path is on a
-    # noexec mount; a generated executable stub would not.
-    stub.symlink_to(echo)
+    _stub_runtime(stub_bin / "singularity")
 
     sif = tmp_path / "mdclaw.sif"
     sif.write_text("stub sif")
@@ -108,22 +113,25 @@ def test_agent_guides_warn_against_user_namespaces():
 
 def _route(tmp_path: Path, args: list[str]) -> str:
     """"native" or "container" for one wrapper invocation, with both stubbed."""
-    echo, bash = shutil.which("echo"), shutil.which("bash")
-    if echo is None or bash is None:
-        pytest.skip("echo/bash unavailable on this host")
+    bash = shutil.which("bash")
+    if bash is None:
+        pytest.skip("bash is unavailable on this host")
     stub_bin = tmp_path / "bin"
     stub_bin.mkdir(exist_ok=True)
     for name in ("singularity", "python3"):
         if not (stub_bin / name).exists():
-            (stub_bin / name).symlink_to(echo)
+            _stub_runtime(stub_bin / name)
     sif = tmp_path / "mdclaw.sif"
     sif.write_text("stub sif")
     env = _host_free_env()
     env.update(PATH=f"{stub_bin}{os.pathsep}{env['PATH']}", MDCLAW_RUNTIME="singularity",
                MDCLAW_SIF=str(sif))
     out = subprocess.run([bash, str(WRAPPER), *args], env=env, text=True,
-                         capture_output=True, timeout=10, check=False).stdout
-    return "native" if out.startswith("-m mdclaw._cli") else "container"
+                         capture_output=True, timeout=10, check=True).stdout
+    if out.startswith("-m mdclaw._cli"):
+        return "native"
+    assert out.startswith("exec "), out
+    return "container"
 
 
 @pytest.mark.parametrize("args,expected", [
@@ -142,9 +150,6 @@ def test_slurm_tools_run_natively_wherever_global_options_sit(tmp_path, args, ex
 
 def _pixi_fixture(tmp_path: Path) -> tuple[Path, dict]:
     """A wrapper copy whose PKG_ROOT is tmp_path, with a stub pixi on PATH."""
-    echo = shutil.which("echo")
-    if echo is None:
-        pytest.skip("echo is unavailable on this host")
     wrapper_dir = tmp_path / "bin"
     wrapper_dir.mkdir()
     wrapper_copy = wrapper_dir / "mdclaw"
@@ -154,7 +159,7 @@ def _pixi_fixture(tmp_path: Path) -> tuple[Path, dict]:
     (tmp_path / ".pixi" / "envs" / "default").mkdir(parents=True)
     stub_bin = tmp_path / "stubs"
     stub_bin.mkdir()
-    (stub_bin / "pixi").symlink_to(echo)
+    _stub_runtime(stub_bin / "pixi")
     env = _host_free_env()
     env["PATH"] = f"{stub_bin}{os.pathsep}{env['PATH']}"
     # Hide the host's NVIDIA driver: the pixi environment choice depends on it.
