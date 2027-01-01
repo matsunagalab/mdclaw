@@ -141,6 +141,14 @@ runtime binaries, package metadata/version, or release artifacts.
 If touching tool execution paths, also run the relevant smoke or pipeline tests
 from `docs/developer/testing.md`.
 
+## Review And Fix Loops
+
+- Fix only serious problems that occur in real use. Record the rest in
+  `docs/developer/roadmap-and-known-issues.md` instead of fixing them.
+- Stop fixing when the number of findings has not gone down for two rounds in a
+  row, or when a fix has caused a new defect. Then show the user a proposal to
+  rethink the design, and wait for an answer.
+
 ## Recording Work
 
 `docs/memo.md` is the running record of benchmark and investigation work: what
